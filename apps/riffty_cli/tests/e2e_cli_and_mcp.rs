@@ -1221,7 +1221,7 @@ public class OrderSerializer {
     let jackson_url =
         "https://fasterxml.github.io/jackson-databind/javadoc/2.18/com/fasterxml/jackson/databind/ObjectMapper.html";
 
-    // 1. Text output includes (ref: <url>)
+    // 1. Text output includes indented `  ref: <url>` and elapsed timing (`in ...`)
     let text_out = Command::new(bin)
         .args(["check", "--java-tier1-only", "--no-type-oracle", repo.to_str().unwrap()])
         .output()
@@ -1229,8 +1229,12 @@ public class OrderSerializer {
     assert_eq!(text_out.status.code(), Some(1));
     let text_stdout = String::from_utf8_lossy(&text_out.stdout);
     assert!(
-        text_stdout.contains(&format!("(ref: {jackson_url})")),
-        "expected official Jackson URL in text output:\n{text_stdout}"
+        text_stdout.contains(&format!("\n  ref: {jackson_url}\n")),
+        "expected indented official Jackson URL in text output:\n{text_stdout}"
+    );
+    assert!(
+        text_stdout.contains("file(s) in "),
+        "expected elapsed timing in summary line:\n{text_stdout}"
     );
 
     // 2. JSON output includes reference_url and type_proof.reference_url

@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 mod commands;
 mod config;
@@ -303,6 +305,7 @@ pub(crate) struct JsonDiagnosticEntry {
 #[derive(Debug, Serialize)]
 struct JsonCheckReport {
     files_checked: usize,
+    elapsed_ms: u64,
     auto_healed_count: usize,
     diagnostics_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -524,6 +527,7 @@ async fn main() -> ExitCode {
 }
 
 fn run_check(args: CheckArgs) -> Result<bool, String> {
+    let started_at = Instant::now();
     let resolved_ws = WorkspaceResolver::resolve(&args.path);
     let workspace_root_dir: &Path = &resolved_ws.root;
     let toml_cfg = RifftyTomlConfig::discover(workspace_root_dir)?;
@@ -666,11 +670,23 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
                     .collect()
             })
             .unwrap_or_default();
+        let effective_java_daemon =
+            args.java_daemon || toml_cfg.java_daemon || toml_cfg.java.daemon;
+        let effective_daemon_socket = args.java_daemon_socket.clone().or_else(|| {
+            if effective_java_daemon {
+                Some(std::env::temp_dir().join(format!(
+                    "riffty-java-daemon-v{}.sock",
+                    env!("CARGO_PKG_VERSION")
+                )))
+            } else {
+                None
+            }
+        });
         registry.register(JavaPluginAdapter {
             bundle,
             extra_classpath,
-            use_daemon: args.java_daemon,
-            daemon_socket: args.java_daemon_socket.clone(),
+            use_daemon: effective_java_daemon,
+            daemon_socket: effective_daemon_socket,
             architecture_forbid: toml_cfg.java.architecture.forbid.clone(),
             allow_build_tool: args.allow_build_tool,
         });
@@ -728,6 +744,18 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
     } else {
         None
     };
+
+    let show_tty_progress = matches!(args.format, OutputFormat::Text)
+        && std::io::stderr().is_terminal()
+        && workspace_files.len() >= 100;
+    if show_tty_progress {
+        let _ = write!(
+            std::io::stderr(),
+            "\rriffty: analyzing {} file(s)...",
+            workspace_files.len()
+        );
+        let _ = std::io::stderr().flush();
+    }
 
     let orchestrator = WorkspaceOrchestrator {
         registry: &registry,
@@ -921,6 +949,13 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
         }
     }
 
+    let elapsed = started_at.elapsed();
+    let elapsed_ms = elapsed.as_millis() as u64;
+    if show_tty_progress {
+        let _ = write!(std::io::stderr(), "\r\x1b[2K");
+        let _ = std::io::stderr().flush();
+    }
+
     match args.format {
         OutputFormat::Text => {
             for diff in &dry_run_diffs {
@@ -932,15 +967,13 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
                     .as_deref()
                     .map(|a| format!(" [fix:{a}]"))
                     .unwrap_or_default();
-                let ref_tag = d
-                    .reference_url
-                    .as_deref()
-                    .map(|u| format!(" (ref: {u})"))
-                    .unwrap_or_default();
                 println!(
-                    "{}:{}:{}: {} [{}]{} {}{}",
-                    d.file, d.line, d.column, d.rule_id, d.severity, app_tag, d.message, ref_tag
+                    "{}:{}:{}: {} [{}]{} {}",
+                    d.file, d.line, d.column, d.rule_id, d.severity, app_tag, d.message
                 );
+                if let Some(ref url) = d.reference_url {
+                    println!("  ref: {url}");
+                }
             }
             if args.summary {
                 print_summary(&run_output.provenance, &all_healed, &json_diags);
@@ -963,8 +996,9 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
                 _ => String::new(),
             };
             println!(
-                "riffty: checked {} file(s), auto-healed {} fix(es){}, {} remaining diagnostic(s){}.",
+                "riffty: checked {} file(s) in {}, auto-healed {} fix(es){}, {} remaining diagnostic(s){}.",
                 run_output.files.len(),
+                format_elapsed(elapsed),
                 all_healed.len(),
                 mode_note,
                 json_diags.len(),
@@ -982,6 +1016,7 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
         OutputFormat::Json => {
             let report = JsonCheckReport {
                 files_checked: run_output.files.len(),
+                elapsed_ms,
                 auto_healed_count: all_healed.len(),
                 diagnostics_count: json_diags.len(),
                 baseline_suppressed,
@@ -1045,6 +1080,15 @@ fn print_summary(
     }
     if !healed.is_empty() {
         println!("  Auto-healed fixes: {}", healed.len());
+    }
+}
+
+fn format_elapsed(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.2}s", d.as_secs_f64())
     }
 }
 

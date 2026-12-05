@@ -16,6 +16,7 @@ pub struct ArchitectureTomlConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct JavaTomlConfig {
+    pub daemon: bool,
     pub architecture: ArchitectureTomlConfig,
 }
 
@@ -47,6 +48,7 @@ pub struct RifftyTomlConfig {
     pub rules: Option<PathBuf>,
     pub python_venv: Option<PathBuf>,
     pub baseline: Option<PathBuf>,
+    pub java_daemon: bool,
     pub exclude: Vec<String>,
     pub architecture: ArchitectureConfig,
     pub java: JavaTomlConfig,

@@ -252,11 +252,15 @@ pub fn execute_review_request_with_venv(
     let (java_arch_forbid, jsts_arch_forbid) = load_arch_rules_from_toml(workspace_root);
 
     if let Some(bundle) = discover_java_sidecar_bundle() {
+        let mcp_daemon_sock = std::env::temp_dir().join(format!(
+            "riffty-java-daemon-mcp-{}.sock",
+            std::process::id()
+        ));
         registry.register(JavaPluginAdapter {
             bundle,
             extra_classpath: Vec::new(),
-            use_daemon: false,
-            daemon_socket: None,
+            use_daemon: cfg!(unix),
+            daemon_socket: Some(mcp_daemon_sock),
             architecture_forbid: java_arch_forbid,
             allow_build_tool: false,
         });
