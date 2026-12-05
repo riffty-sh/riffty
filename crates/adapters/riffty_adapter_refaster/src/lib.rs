@@ -79,6 +79,12 @@ struct RawRefasterRuleSpec {
     #[serde(default)]
     pub conflict_group: Option<String>,
     #[serde(default)]
+    pub manual_reason: Option<String>,
+    #[serde(default)]
+    pub checklist: Vec<String>,
+    #[serde(default)]
+    pub reference_url: Option<String>,
+    #[serde(default)]
     pub tests: InlineRuleTests,
 }
 
@@ -154,6 +160,12 @@ pub struct RefasterRuleSpec {
     pub priority: i32,
     #[serde(default)]
     pub conflict_group: Option<String>,
+    #[serde(default)]
+    pub manual_reason: Option<String>,
+    #[serde(default)]
+    pub checklist: Vec<String>,
+    #[serde(default)]
+    pub reference_url: Option<String>,
     #[serde(default)]
     pub tests: InlineRuleTests,
 }
@@ -400,6 +412,9 @@ impl RefasterYamlRule {
                 finops_impact: None,
                 priority: default_priority(),
                 conflict_group: None,
+                manual_reason: None,
+                checklist: Vec::new(),
+                reference_url: None,
                 tests: InlineRuleTests::default(),
             });
         }
@@ -448,6 +463,9 @@ impl RefasterYamlRule {
                 finops_impact: None,
                 priority: default_priority(),
                 conflict_group: None,
+                manual_reason: None,
+                checklist: Vec::new(),
+                reference_url: None,
                 tests: InlineRuleTests::default(),
             });
         }
@@ -471,6 +489,9 @@ impl RefasterYamlRule {
                 finops_impact: raw.finops_impact,
                 priority: raw.priority,
                 conflict_group: raw.conflict_group,
+                manual_reason: raw.manual_reason,
+                checklist: raw.checklist,
+                reference_url: raw.reference_url,
                 tests: raw.tests,
             });
         }
@@ -1038,7 +1059,9 @@ impl RulePlugin for RefasterYamlRule {
                 continue;
             };
 
-            let message = interpolate_template(&self.spec.message, &m.captures, &view.tree.source);
+            let base_message =
+                interpolate_template(&self.spec.message, &m.captures, &view.tree.source);
+            let message = format_audit_card_message(&self.spec, &base_message);
             let mut fix = self
                 .spec
                 .replace
@@ -1064,6 +1087,29 @@ impl RulePlugin for RefasterYamlRule {
         }
         diagnostics
     }
+}
+
+fn format_audit_card_message(spec: &RefasterRuleSpec, base_message: &str) -> String {
+    let mut out = base_message.to_string();
+    if let Some(ref reason) = spec.manual_reason {
+        if !reason.trim().is_empty() {
+            out.push_str("\n  Why Manual:  ");
+            out.push_str(reason.trim());
+        }
+    }
+    if !spec.checklist.is_empty() {
+        out.push_str("\n  Dev Checks:");
+        for (idx, item) in spec.checklist.iter().enumerate() {
+            out.push_str(&format!("\n               [{}] {}", idx + 1, item.trim()));
+        }
+    }
+    if let Some(ref url) = spec.reference_url {
+        if !url.trim().is_empty() {
+            out.push_str("\n  Reference:   ");
+            out.push_str(url.trim());
+        }
+    }
+    out
 }
 
 fn resolve_target_range(target: Option<&str>, m: &PatternMatch) -> Option<TextRange> {

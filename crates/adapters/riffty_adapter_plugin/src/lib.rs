@@ -617,27 +617,39 @@ impl LanguageAnalyzerPort for JavaPluginAdapter {
         let diagnostics: Vec<Diagnostic> = wire
             .diagnostics
             .into_iter()
-            .map(|wd| Diagnostic {
-                rule_id: wd.rule_id,
-                rule_name: wd.rule_name,
-                severity: wd.severity,
-                file_id: FileId(wd.file_id),
-                range: TextRange::new(wd.range.start, wd.range.end),
-                message: wd.message,
-                type_proof: wd.type_proof,
-                fix: wd.fix.map(|wf| Fix {
-                    title: wf.title,
-                    edits: wf
-                        .edits
-                        .into_iter()
-                        .map(|e| Edit {
-                            range: TextRange::new(e.range.start, e.range.end),
-                            replacement: e.replacement,
-                        })
-                        .collect(),
-                    required_imports: Vec::new(),
-                    applicability: wf.applicability,
-                }),
+            .map(|wd| {
+                let is_manual_objmap = wd.rule_id == "JAVA-OBJMAP-001"
+                    && wd
+                        .fix
+                        .as_ref()
+                        .is_some_and(|f| f.applicability == Applicability::ManualOnly);
+                let message = if is_manual_objmap {
+                    "Mutable or escaping `new ObjectMapper()` detected (refused fail-closed to prevent CWE-362/662 shared-state race).\n  Why Manual:  Tier 2 escape/mutation analysis detected configuration mutation (e.g. .enable()/.setFilterProvider()) or return/field escape.\n  Dev Checks:\n               [1] Verify whether callers mutate the ObjectMapper after creation\n               [2] If configuration is fixed at startup, build an immutable JsonMapper.builder()...build() or ObjectWriter\n               [3] If mutated per request, preserve per-call isolation or use mapper.copy()\n  Reference:   https://cwe.mitre.org/data/definitions/362.html".to_string()
+                } else {
+                    wd.message
+                };
+                Diagnostic {
+                    rule_id: wd.rule_id,
+                    rule_name: wd.rule_name,
+                    severity: wd.severity,
+                    file_id: FileId(wd.file_id),
+                    range: TextRange::new(wd.range.start, wd.range.end),
+                    message,
+                    type_proof: wd.type_proof,
+                    fix: wd.fix.map(|wf| Fix {
+                        title: wf.title,
+                        edits: wf
+                            .edits
+                            .into_iter()
+                            .map(|e| Edit {
+                                range: TextRange::new(e.range.start, e.range.end),
+                                replacement: e.replacement,
+                            })
+                            .collect(),
+                        required_imports: Vec::new(),
+                        applicability: wf.applicability,
+                    }),
+                }
             })
             .collect();
 
