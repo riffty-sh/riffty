@@ -1,0 +1,13 @@
+[package]
+name = "riffty_verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic 5-gate issue verification engine (reachability, target runtime, real-input repro, riffty --fix, upstream regression)"
+
+[dependencies]
+ignore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

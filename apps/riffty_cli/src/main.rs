@@ -7,6 +7,7 @@ mod config;
 mod infra_cmd;
 mod plugin_cmd;
 mod sarif;
+mod verify_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use config::{RifftyTomlConfig, is_excluded};
@@ -61,6 +62,8 @@ enum Commands {
     Plugin(plugin_cmd::PluginArgs),
     /// Validate declarative Refaster YAML rule packs for duplicates and conflicts
     Rules(RulesArgs),
+    /// Deterministically verify whether a candidate issue is a real production bug (5-gate workflow)
+    Verify(verify_cmd::VerifyArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -316,6 +319,7 @@ async fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Commands::Verify(args) => verify_cmd::run_verify(args),
         Commands::Rules(args) => match args.command {
             RulesCommand::Validate { paths } => match validate_yaml_paths(&paths) {
                 Ok((count, issues)) => {

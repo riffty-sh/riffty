@@ -68,6 +68,8 @@ cargo install --git https://github.com/riffty-sh/riffty --tag v0.4.1 riffty_cli 
 - **Infrastructure Efficiency & Cost Intelligence (`riffty infra`, `riffty efficiency`):**
   - `riffty infra providers`: inspect registered provider plugins (`local-jfr-metrics`, `kubernetes-hpa`, `public-pricing`, `prometheus-metrics`, `opencost-billing`) and runtime health.
   - `riffty efficiency analyze`: operates in **`CoreOnly`** mode (zero external infra) or **`Connected`** mode (Prometheus cumulative CPU/memory + K8s HPA + OpenCost allocation with explicit `__idle__` & shared overhead separation).
+- **Deterministic 5-Gate Issue Verification (`riffty verify`, `riffty_verify`):**
+  - Verifies whether a candidate finding (from an LLM audit or static scan) is a real production bug across 5 deterministic gates: production reachability (`src/main` vs. tests/benchmarks), target-runtime applicability (`pom.xml`/`build.gradle`/`pyproject.toml`/`package.json`), finite real-domain hazard checks (enums & `switch` tables), Anti-Potemkin `FAIL → riffty --fix → PASS` reproduction, and upstream regression test execution — outputting structured `P0`/`P1`/`P2`/`REJECT` verdicts (`--format text|json`, `--restore`, `--strict`).
 - **MCP Diff Reviewer (`riffty mcp`):**
   - Exposes `riffty_review_changes` over stdio JSON-RPC (`rmcp`) with `git diff` scoping and reverse-dependent blast-radius analysis.
 
@@ -90,7 +92,10 @@ riffty-ab compare-metrics --input metrics_input.json --out-json ab_report.json -
 riffty infra providers
 riffty efficiency analyze --baseline metrics.json --pricing aws-us-east-1 --format markdown
 
-# 6. Launch the stdio MCP server for AI coding agents
+# 6. Deterministically verify a candidate issue (5-gate workflow)
+riffty verify --repo path/to/repo --target src/main/App.java --symbol parse --rule-id JAVA-YAML-LOCALE-UPPER-001 --repro-cmd "<failing repro>" --restore --format json
+
+# 7. Launch the stdio MCP server for AI coding agents
 riffty mcp
 ```
 
@@ -103,6 +108,7 @@ riffty/
 │   ├── riffty_core/                  # Pure Remediation Domain Core (zero parser/type-checker deps)
 │   ├── riffty_infra_core/            # Pure Infra Efficiency & Cost Core (serde + serde_json only)
 │   ├── riffty_ab_core/               # Pure A/B statistical engine & SHA-256 attestation
+│   ├── riffty_verify/                # Deterministic 5-gate issue verifier (reachability, runtime, real-domain, repro, regression)
 │   ├── riffty_pipeline/              # Single-pass runner, conflict resolver, 10-pass fixpoint
 │   ├── riffty_rules_builtin/         # Native Rust BugCheckers
 │   └── adapters/
@@ -119,7 +125,7 @@ riffty/
 ├── plugins/
 │   └── riffty-java/                  # Bundled JDK 25 / Leyden AOT / javac Trees / Error Prone / Picnic runner
 ├── apps/
-│   ├── riffty_cli/                   # Driving CLI (`check`, `doctor`, `explain`, `infra`, `efficiency`, `mcp`)
+│   ├── riffty_cli/                   # Driving CLI (`check`, `verify`, `doctor`, `explain`, `infra`, `efficiency`, `rules`, `plugin`, `mcp`)
 │   ├── riffty_ab/                    # Empirical A/B runner & `compare-metrics` CLI
 │   └── riffty_mcp/                   # Driving MCP stdio server (`riffty_review_changes`)
 └── tests/

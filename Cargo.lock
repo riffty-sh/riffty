@@ -1932,6 +1932,7 @@ dependencies = [
  "riffty_mcp",
  "riffty_pipeline",
  "riffty_rules_builtin",
+ "riffty_verify",
  "serde",
  "serde_json",
  "tokio",
@@ -2017,6 +2018,16 @@ dependencies = [
  "riffty_core",
  "riffty_pipeline",
  "serde_json",
+]
+
+[[package]]
+name = "riffty_verify"
+version = "0.4.1"
+dependencies = [
+ "ignore",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
