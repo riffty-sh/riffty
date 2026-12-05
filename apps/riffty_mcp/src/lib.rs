@@ -4,7 +4,9 @@ use std::sync::Arc;
 use riffty_adapter_ast_grep::AstGrepAdapter;
 use riffty_adapter_fs::FsWorkspaceAdapter;
 use riffty_adapter_java_fast::JavaFastAnalyzer;
-use riffty_adapter_plugin::{JavaPluginAdapter, discover_java_sidecar_bundle};
+use riffty_adapter_plugin::{
+    ArchitectureForbidRule, JavaPluginAdapter, discover_java_sidecar_bundle,
+};
 use riffty_adapter_refaster::RefasterYamlRule;
 use riffty_adapter_ruff_ast::{RuffAstAdapter, RuffImportAdapter};
 use riffty_adapter_tsrs::{JsTsArchitectureForbidRule, TsrsSemanticAnalyzer};
@@ -107,11 +109,11 @@ impl RifftyMcpServer {
 
         Tool::new(
             REVIEW_TOOL_NAME,
-            "Deterministic type-aware Python & Java diff reviewer and surgical byte-offset auto-healer. Extracts touched git diff spans, expands blast radius via reverse_dependents, suppresses baseline noise, optionally heals Safe fixes on disk, and returns a compact APPROVED/REQUEST_CHANGES JSON verdict with provenance.",
+            "Deterministic type-aware Python, Java & JS/TS diff reviewer and surgical byte-offset auto-healer. Extracts touched git diff spans, expands blast radius via reverse_dependents, suppresses baseline noise, optionally heals Safe fixes on disk, and returns a compact APPROVED/REQUEST_CHANGES JSON verdict with provenance.",
             schema_obj,
         )
         .with_annotations(
-            ToolAnnotations::with_title("Review & Auto-Heal Python & Java Diff")
+            ToolAnnotations::with_title("Review & Auto-Heal Python, Java & JS/TS Diff")
                 .read_only(false)
                 .destructive(false)
                 .idempotent(true)
@@ -170,7 +172,20 @@ pub fn execute_review_request(
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct McpRifftyToml {
+    java: McpJavaToml,
     jsts: McpJsTsToml,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct McpJavaToml {
+    architecture: McpJavaArchToml,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct McpJavaArchToml {
+    forbid: Vec<ArchitectureForbidRule>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -185,13 +200,15 @@ struct McpJsTsArchToml {
     forbid: Vec<JsTsArchitectureForbidRule>,
 }
 
-fn load_jsts_arch_rules_from_toml(workspace_root: &Path) -> Vec<JsTsArchitectureForbidRule> {
+fn load_arch_rules_from_toml(
+    workspace_root: &Path,
+) -> (Vec<ArchitectureForbidRule>, Vec<JsTsArchitectureForbidRule>) {
     let toml_path = workspace_root.join("riffty.toml");
     let Ok(raw) = std::fs::read_to_string(&toml_path) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     toml::from_str::<McpRifftyToml>(&raw)
-        .map(|cfg| cfg.jsts.architecture.forbid)
+        .map(|cfg| (cfg.java.architecture.forbid, cfg.jsts.architecture.forbid))
         .unwrap_or_default()
 }
 
@@ -232,20 +249,21 @@ pub fn execute_review_request_with_venv(
         runtime_detail: Some("ruff-ast + ty".to_string()),
     });
 
+    let (java_arch_forbid, jsts_arch_forbid) = load_arch_rules_from_toml(workspace_root);
+
     if let Some(bundle) = discover_java_sidecar_bundle() {
         registry.register(JavaPluginAdapter {
             bundle,
             extra_classpath: Vec::new(),
             use_daemon: false,
             daemon_socket: None,
-            architecture_forbid: Vec::new(),
+            architecture_forbid: java_arch_forbid,
             allow_build_tool: false,
         });
     } else {
         registry.register(JavaFastAnalyzer);
     }
 
-    let jsts_arch_forbid = load_jsts_arch_rules_from_toml(workspace_root);
     registry.register(TsrsSemanticAnalyzer {
         refaster_rules: jsts_rules,
         tier1_only: false,
@@ -267,7 +285,7 @@ impl ServerHandler for RifftyMcpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("riffty", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Call `riffty_review_changes` after editing Python files to auto-heal deterministic bugs and obtain a compact review verdict.",
+                "Call `riffty_review_changes` after editing Python, Java, or JS/TS files to auto-heal deterministic bugs and obtain a compact review verdict.",
             )
     }
 
@@ -502,5 +520,42 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn mcp_loads_both_java_and_jsts_architecture_forbid_rules_and_advertises_all_languages() {
+        let root = make_temp_dir("mcp_arch_toml");
+        std::fs::write(
+            root.join("riffty.toml"),
+            r#"[[java.architecture.forbid]]
+id = "ARCH-IO-001"
+from = "com.example.domain.**"
+target = ["java.nio.file.Files"]
+message = "Domain layer must not touch java.nio.file.Files directly."
+
+[[jsts.architecture.forbid]]
+id = "JSTS-ARCH-001"
+from = "src/domain/**"
+target = ["@prisma/client"]
+message = "Domain layer must not import Prisma."
+"#,
+        )
+        .unwrap();
+
+        let (java_rules, jsts_rules) = load_arch_rules_from_toml(&root);
+        assert_eq!(java_rules.len(), 1);
+        assert_eq!(java_rules[0].id, "ARCH-IO-001");
+        assert_eq!(java_rules[0].target, vec!["java.nio.file.Files"]);
+        assert_eq!(jsts_rules.len(), 1);
+        assert_eq!(jsts_rules[0].id, "JSTS-ARCH-001");
+
+        let server = RifftyMcpServer::new(root.clone(), None);
+        let info = server.get_info();
+        let instructions = info.instructions.unwrap_or_default();
+        assert!(instructions.contains("Python"));
+        assert!(instructions.contains("Java"));
+        assert!(instructions.contains("JS/TS"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
