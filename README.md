@@ -52,7 +52,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://github.com/riffty-sh/riffty/r
 ### From Source (Cargo)
 
 ```bash
-cargo install --git https://github.com/riffty-sh/riffty --tag v0.4.1 riffty_cli riffty_ab # x-release-please-version
+cargo install --git https://github.com/riffty-sh/riffty --tag v0.4.2 riffty_cli riffty_ab # x-release-please-version
 ```
 
 ---
@@ -64,6 +64,7 @@ cargo install --git https://github.com/riffty-sh/riffty --tag v0.4.1 riffty_cli 
   - **Java (`riffty_adapter_java_fast`, `plugins/riffty-java`):** Zero-JVM Tier 1 (`tree-sitter-java`) + Tier 2 semantic engine (bundled `jlink` JDK 25, Leyden AOT, `javac` `Trees`, Class-File API, shaded Error Prone & Picnic rules, `[[java.architecture.forbid]]` covering imports and fully-qualified type/static-call/throws/cast/instanceof/generic/method-ref references).
   - **JavaScript / TypeScript (`riffty_adapter_jsts_fast`, `riffty_adapter_tsrs`):** Pure-Rust Tier 1 (`oxc_parser`/`oxc_semantic`) + Tier 2 (`tsrs`) with zero Node.js runtime dependency.
   - **Violation Baseline Freezing (`--baseline`, `--update-baseline`, `baseline` in `riffty.toml`):** Line-shift-tolerant JSON baseline ratcheting across all languages and rules so legacy repos can adopt `riffty` immediately and fail CI only on *new* regressions.
+  - **Official Reference Links (`(ref: <url>)`, `type_proof.reference_url`, SARIF `helpUri`, `riffty explain`):** Every built-in Python, Java, and JS/TS rule links directly to authoritative vendor/spec documentation (Jackson Javadoc, Oracle JDK Javadocs, Python 3, SQLAlchemy 2.0, MDN, typescript-eslint).
 - **Empirical A/B Verification (`riffty-ab`):**
   - `riffty-ab compare-metrics`: multi-metric baseline vs. fixed comparison with alternating execution order, median/mean/p95/p99/max, Student-t 95% CI, paired win counts, and cryptographic SHA-256 attestation.
 - **Infrastructure Efficiency & Cost Intelligence (`riffty infra`, `riffty efficiency`):**

@@ -43,6 +43,7 @@ pub fn jsts_tier2_rule_catalog() -> &'static [JsTsRuleDoc] {
             rationale: "JavaScript's default `.sort()` converts elements to UTF-16 strings before comparing, silently corrupting numeric rankings, prices, and metrics. Tier 2 `tsrs` proves the receiver is `number[]` / `readonly number[]` and safely inserts `(a, b) => a - b`.",
             bad_example: "const prices: number[] = [100, 20, 3];\nprices.sort();",
             good_example: "const prices: number[] = [100, 20, 3];\nprices.sort((a, b) => a - b);",
+            reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/sort"),
         },
         JsTsRuleDoc {
             id: "JSTS-FLOAT-PROMISE-001",
@@ -54,6 +55,7 @@ pub fn jsts_tier2_rule_catalog() -> &'static [JsTsRuleDoc] {
             rationale: "Unawaited Promises execute concurrently and silently swallow or crash the process on rejection (`UnhandledPromiseRejection`). Await the promise, attach `.catch(...)`, or explicitly mark fire-and-forget calls with `void`.",
             bad_example: "async function handler() {\n  sendAuditLog(event);\n}",
             good_example: "async function handler() {\n  await sendAuditLog(event);\n}",
+            reference_url: Some("https://typescript-eslint.io/rules/no-floating-promises/"),
         },
         JsTsRuleDoc {
             id: "JSTS-MISUSED-PROMISE-001",
@@ -65,6 +67,7 @@ pub fn jsts_tier2_rule_catalog() -> &'static [JsTsRuleDoc] {
             rationale: "Evaluating `if (checkAuth())` when `checkAuth()` returns `Promise<boolean>` ALWAYS takes the true branch regardless of the resolved boolean, causing severe auth/business-logic bypasses.",
             bad_example: "async function guard() {\n  if (isAuthorized(user)) { grant(); }\n}",
             good_example: "async function guard() {\n  if (await isAuthorized(user)) { grant(); }\n}",
+            reference_url: Some("https://typescript-eslint.io/rules/no-misused-promises/"),
         },
         JsTsRuleDoc {
             id: "JSTS-SDK-CLIENT-001",
@@ -76,6 +79,7 @@ pub fn jsts_tier2_rule_catalog() -> &'static [JsTsRuleDoc] {
             rationale: "Allocating heavy AI/cloud/DB SDK clients per request destroys HTTP/TLS connection pooling, leaks sockets/handles, and adds latency & GC pressure. Stateless clients are safely hoisted to module scope.",
             bad_example: "export async function handle(prompt: string) {\n  const client = new OpenAI();\n  return client.responses.create({ input: prompt });\n}",
             good_example: "const __RIFFTY_CLIENT_1 = new OpenAI();\nexport async function handle(prompt: string) {\n  const client = __RIFFTY_CLIENT_1;\n  return client.responses.create({ input: prompt });\n}",
+            reference_url: Some("https://www.prisma.io/docs/orm/prisma-client/setup-and-configuration/databases-connections#prismaclient-in-long-running-applications"),
         },
         JsTsRuleDoc {
             id: "JSTS-AWAIT-LOOP-001",
@@ -87,6 +91,7 @@ pub fn jsts_tier2_rule_catalog() -> &'static [JsTsRuleDoc] {
             rationale: "Awaiting independent network/database/LLM calls sequentially inside a loop multiplies tail latency by N. Batch independent calls with `Promise.all(...)` (or bounded concurrency).",
             bad_example: "for (const id of ids) {\n  results.push(await fetchItem(id));\n}",
             good_example: "const results = await Promise.all(ids.map((id) => fetchItem(id)));",
+            reference_url: Some("https://eslint.org/docs/latest/rules/no-await-in-loop"),
         },
     ]
 }

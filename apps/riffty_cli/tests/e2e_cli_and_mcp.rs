@@ -1199,3 +1199,88 @@ public class OrderService {
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn e2e_official_reference_url_in_text_json_sarif_and_explain() {
+    let repo = create_temp_git_repo("official_reference_urls");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/OrderSerializer.java"),
+        r#"import com.fasterxml.jackson.databind.ObjectMapper;
+
+public class OrderSerializer {
+    public String toJson(Object o) throws Exception {
+        return new ObjectMapper().writeValueAsString(o);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_riffty");
+    let jackson_url =
+        "https://fasterxml.github.io/jackson-databind/javadoc/2.18/com/fasterxml/jackson/databind/ObjectMapper.html";
+
+    // 1. Text output includes (ref: <url>)
+    let text_out = Command::new(bin)
+        .args(["check", "--java-tier1-only", "--no-type-oracle", repo.to_str().unwrap()])
+        .output()
+        .expect("riffty check text");
+    assert_eq!(text_out.status.code(), Some(1));
+    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        text_stdout.contains(&format!("(ref: {jackson_url})")),
+        "expected official Jackson URL in text output:\n{text_stdout}"
+    );
+
+    // 2. JSON output includes reference_url and type_proof.reference_url
+    let json_out = Command::new(bin)
+        .args([
+            "check",
+            "--java-tier1-only",
+            "--no-type-oracle",
+            "--format",
+            "json",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("riffty check json");
+    let json_rep: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let diag = &json_rep["diagnostics"][0];
+    assert_eq!(diag["rule_id"], "JAVA-OBJMAP-001");
+    assert_eq!(diag["reference_url"], jackson_url);
+    assert_eq!(diag["type_proof"]["reference_url"], jackson_url);
+
+    // 3. SARIF 2.1.0 includes tool.driver.rules[].helpUri and results[].properties.reference_url
+    let sarif_out = Command::new(bin)
+        .args([
+            "check",
+            "--java-tier1-only",
+            "--no-type-oracle",
+            "--format",
+            "sarif",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("riffty check sarif");
+    let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).unwrap();
+    assert_eq!(sarif["runs"][0]["tool"]["driver"]["rules"][0]["helpUri"], jackson_url);
+    assert_eq!(
+        sarif["runs"][0]["results"][0]["properties"]["reference_url"],
+        jackson_url
+    );
+
+    // 4. riffty explain JAVA-OBJMAP-001 prints Reference: <url>
+    let explain_out = Command::new(bin)
+        .args(["explain", "JAVA-OBJMAP-001"])
+        .output()
+        .expect("riffty explain");
+    assert!(explain_out.status.success());
+    let explain_stdout = String::from_utf8_lossy(&explain_out.stdout);
+    assert!(
+        explain_stdout.contains(jackson_url),
+        "expected official Jackson URL in explain output:\n{explain_stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}

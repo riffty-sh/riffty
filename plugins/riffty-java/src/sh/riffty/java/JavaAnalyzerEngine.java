@@ -567,6 +567,8 @@ public final class JavaAnalyzerEngine {
 
             Map<String, Object> proof = new LinkedHashMap<>();
             proof.put("tier", "tier2_semantic");
+            proof.put("reference_url",
+                    "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Pattern.html#compile(java.lang.String)");
             proof.put("inside_loop", inLoop);
             proof.put("constant_pattern", isConstant);
 
@@ -678,6 +680,8 @@ public final class JavaAnalyzerEngine {
 
             Map<String, Object> proof = new LinkedHashMap<>();
             proof.put("tier", "tier2_semantic");
+            proof.put("reference_url",
+                    "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Pattern.html#compile(java.lang.String)");
             proof.put("receiver_type", recvType.toString());
             proof.put("method", "java.lang.String." + methodName);
             proof.put("inside_loop", inLoop);
@@ -878,6 +882,8 @@ public final class JavaAnalyzerEngine {
 
             Map<String, Object> proof = new LinkedHashMap<>();
             proof.put("tier", "tier2_semantic");
+            proof.put("reference_url",
+                    "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/math/BigDecimal.html#%3Cinit%3E(double)");
             proof.put("resolved_arg_type", resolvedTypeStr);
             proof.put("arg_expr", argSrc);
 
@@ -952,6 +958,8 @@ public final class JavaAnalyzerEngine {
 
             Map<String, Object> proof = new LinkedHashMap<>();
             proof.put("tier", "tier2_semantic");
+            proof.put("reference_url",
+                    "https://fasterxml.github.io/jackson-databind/javadoc/2.18/com/fasterxml/jackson/databind/ObjectMapper.html");
             proof.put("fqn", "com.fasterxml.jackson.databind.ObjectMapper");
             proof.put("mutating_calls", mutatingCalls);
             proof.put("escapes_method", escapesMethod);

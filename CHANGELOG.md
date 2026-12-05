@@ -5,20 +5,21 @@ All notable changes to `riffty` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.1](https://github.com/riffty-sh/riffty/compare/v0.4.0...v0.4.1) (2026-11-23)
-
-
-### Added
-
-* add Refaster pack sugar/extends/validation and cross-language architecture engine ([51aff77](https://github.com/riffty-sh/riffty/commit/51aff771b2e994215cb07d7b5d7e2b1bc1bf8724))
-
-## [Unreleased]
+## [0.4.2](https://github.com/riffty-sh/riffty/compare/v0.4.1...v0.4.2) (2026-12-05)
 
 ### Added
+- **Authoritative Official Reference Links on Diagnostics, Reasoning, Explain & SARIF (`helpUri`)**:
+  - All 24 built-in Python, Java, and JS/TS rules now include official vendor/specification documentation URLs (e.g., FasterXML Jackson Javadoc for `JAVA-OBJMAP-001`, Oracle JDK Javadocs for `BigDecimal`/`Files`/`HttpClient`/`Pattern`, Python 3 / SQLAlchemy 2.0 / MDN / typescript-eslint docs).
+  - Surfaced automatically in CLI text output (`(ref: <url>)`), JSON (`reference_url` and `type_proof.reference_url`), SARIF 2.1.0 (`tool.driver.rules[].helpUri` and `results[].properties.reference_url`), and `riffty explain <RULE>`.
 - **Cross-Language Violation Baseline Freezing (`riffty_core::baseline`, `riffty check --baseline` / `--update-baseline`, `baseline` in `riffty.toml`)**:
   - Line-shift-tolerant `(file, rule_id, line_hash, count)` JSON ratcheting that freezes legacy violations across Java, Python, and JS/TS and fails CI only on *new* regressions, while reporting stale entries ready to ratchet out.
 - **Full Java FQN Architecture Guardrail Coverage (`JavaAnalyzerEngine.java`, `riffty_pipeline::architecture`)**:
   - Closed the no-import bypass in `[[java.architecture.forbid]]` / `[architecture]` by checking `static-call`, `member-select`, `throws`, `type-arg`, `cast`, `instanceof`, and `method-ref` AST nodes in Tier 2 `javac` (excluding `TypeKind.PACKAGE` selects) plus a single-pass FQN scanner in Tier 1.
+
+## [0.4.1](https://github.com/riffty-sh/riffty/compare/v0.4.0...v0.4.1) (2026-11-23)
+
+### Added
+- Add Refaster pack sugar/extends/validation and cross-language architecture engine ([51aff77](https://github.com/riffty-sh/riffty/commit/51aff771b2e994215cb07d7b5d7e2b1bc1bf8724))
 
 ## [0.4.0] - 2026-11-23
 

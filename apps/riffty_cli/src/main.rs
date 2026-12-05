@@ -237,6 +237,8 @@ pub(crate) struct JsonDiagnosticEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     suggested_action: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reference_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     type_proof: Option<serde_json::Value>,
 }
 
@@ -676,6 +678,25 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
             let (line, col) = line_index.line_col(&res.final_source, start);
             let applicability = diag.fix.as_ref().map(|f| format!("{:?}", f.applicability));
             let suggested_action = diag.fix.as_ref().map(|f| f.title.clone());
+            let mut type_proof = diag.type_proof.clone();
+            let reference_url = type_proof
+                .as_ref()
+                .and_then(|v| v.get("reference_url"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| commands::reference_url_for_rule(&diag.rule_id).map(str::to_string));
+            if let Some(ref url) = reference_url {
+                match type_proof {
+                    Some(serde_json::Value::Object(ref mut map)) => {
+                        map.entry("reference_url".to_string())
+                            .or_insert_with(|| serde_json::json!(url));
+                    }
+                    None => {
+                        type_proof = Some(serde_json::json!({ "reference_url": url }));
+                    }
+                    _ => {}
+                }
+            }
 
             json_diags.push(JsonDiagnosticEntry {
                 file: res.relative_path.clone(),
@@ -687,7 +708,8 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
                 message: diag.message.clone(),
                 applicability,
                 suggested_action,
-                type_proof: diag.type_proof.clone(),
+                reference_url,
+                type_proof,
             });
         }
     }
@@ -723,9 +745,14 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
                     .as_deref()
                     .map(|a| format!(" [fix:{a}]"))
                     .unwrap_or_default();
+                let ref_tag = d
+                    .reference_url
+                    .as_deref()
+                    .map(|u| format!(" (ref: {u})"))
+                    .unwrap_or_default();
                 println!(
-                    "{}:{}:{}: {} [{}]{} {}",
-                    d.file, d.line, d.column, d.rule_id, d.severity, app_tag, d.message
+                    "{}:{}:{}: {} [{}]{} {}{}",
+                    d.file, d.line, d.column, d.rule_id, d.severity, app_tag, d.message, ref_tag
                 );
             }
             if args.summary {

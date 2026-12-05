@@ -16,14 +16,21 @@ pub fn render_sarif_report(
 
     for d in diagnostics {
         rules_map.entry(d.rule_id.as_str()).or_insert_with(|| {
-            json!({
-                "id": d.rule_id,
-                "name": d.rule_name,
-                "shortDescription": { "text": d.rule_name },
-                "defaultConfiguration": {
-                    "level": sarif_level(&d.severity)
-                }
-            })
+            let mut rule_obj = serde_json::Map::new();
+            rule_obj.insert("id".to_string(), json!(d.rule_id));
+            rule_obj.insert("name".to_string(), json!(d.rule_name));
+            rule_obj.insert(
+                "shortDescription".to_string(),
+                json!({ "text": d.rule_name }),
+            );
+            if let Some(ref url) = d.reference_url {
+                rule_obj.insert("helpUri".to_string(), json!(url));
+            }
+            rule_obj.insert(
+                "defaultConfiguration".to_string(),
+                json!({ "level": sarif_level(&d.severity) }),
+            );
+            Value::Object(rule_obj)
         });
 
         let mut props = serde_json::Map::new();
@@ -32,6 +39,9 @@ pub fn render_sarif_report(
         }
         if let Some(ref action) = d.suggested_action {
             props.insert("suggested_action".to_string(), json!(action));
+        }
+        if let Some(ref url) = d.reference_url {
+            props.insert("reference_url".to_string(), json!(url));
         }
         if let Some(ref proof) = d.type_proof {
             props.insert("type_proof".to_string(), proof.clone());

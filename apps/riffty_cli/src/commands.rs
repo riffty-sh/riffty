@@ -23,6 +23,7 @@ fn python_builtin_rule_catalog() -> &'static [RuleDoc] {
             rationale: "Calling an `async def` function without `await` creates a coroutine object that is immediately discarded, silently skipping the async work and emitting `RuntimeWarning`.",
             bad_example: "async def handler():\n    send_audit_event(user_id)",
             good_example: "async def handler():\n    await send_audit_event(user_id)",
+            reference_url: Some("https://docs.python.org/3/library/asyncio-task.html#coroutines"),
         },
         RuleDoc {
             id: "RFT-015",
@@ -34,6 +35,7 @@ fn python_builtin_rule_catalog() -> &'static [RuleDoc] {
             rationale: "Type-proven disjoint membership checks (e.g. `int in set[str]`) are dead logic bugs that silently evaluate to `False` at runtime.",
             bad_example: "if user_id in allowed_usernames:  # int in set[str]",
             good_example: "if str(user_id) in allowed_usernames:",
+            reference_url: Some("https://docs.python.org/3/reference/expressions.html#membership-test-operations"),
         },
         RuleDoc {
             id: "RFT-118",
@@ -45,6 +47,7 @@ fn python_builtin_rule_catalog() -> &'static [RuleDoc] {
             rationale: "Without `stacklevel=2`, Python attributes the warning to the library/helper line instead of the caller's code, making deprecation and runtime warnings hard to trace.",
             bad_example: "warnings.warn(\"deprecated API\")",
             good_example: "warnings.warn(\"deprecated API\", stacklevel=2)",
+            reference_url: Some("https://docs.python.org/3/library/warnings.html#warnings.warn"),
         },
         RuleDoc {
             id: "RFT-301",
@@ -56,6 +59,7 @@ fn python_builtin_rule_catalog() -> &'static [RuleDoc] {
             rationale: "`np.testing.assert_warns` does not forward `match=` kwargs cleanly and is deprecated in modern NumPy/SciPy test suites.",
             bad_example: "np.testing.assert_warns(RuntimeWarning, fn, arg)",
             good_example: "with pytest.warns(RuntimeWarning):\n    fn(arg)",
+            reference_url: Some("https://docs.pytest.org/en/stable/how-to/capture-warnings.html#warns"),
         },
         RuleDoc {
             id: "RFT-302",
@@ -67,6 +71,7 @@ fn python_builtin_rule_catalog() -> &'static [RuleDoc] {
             rationale: "SQLAlchemy 2.0 deprecates the legacy `Query` API in favor of typed `select()` statements.",
             bad_example: "rows = session.query(User).all()",
             good_example: "rows = session.scalars(select(User)).all()",
+            reference_url: Some("https://docs.sqlalchemy.org/en/20/changelog/migration_20.html#orm-query-unified-with-core-select"),
         },
     ]
 }
@@ -89,9 +94,18 @@ fn all_rule_docs() -> Vec<RuleDoc> {
             rationale: d.rationale,
             bad_example: d.bad_example,
             good_example: d.good_example,
+            reference_url: d.reference_url,
         });
     }
     docs
+}
+
+/// Returns the authoritative official documentation URL for a built-in rule ID, if available.
+pub fn reference_url_for_rule(rule_id: &str) -> Option<&'static str> {
+    all_rule_docs()
+        .into_iter()
+        .find(|d| d.id.eq_ignore_ascii_case(rule_id))
+        .and_then(|d| d.reference_url)
 }
 
 pub fn run_explain(rule_id: Option<&str>, list: bool) -> Result<(), String> {
@@ -134,6 +148,9 @@ pub fn run_explain(rule_id: Option<&str>, list: bool) -> Result<(), String> {
     println!("\nWhy it matters:\n  {}", doc.rationale);
     println!("\nBefore:\n  {}", doc.bad_example.replace('\n', "\n  "));
     println!("\nAfter:\n  {}", doc.good_example.replace('\n', "\n  "));
+    if let Some(url) = doc.reference_url {
+        println!("\nReference:\n  {url}");
+    }
     Ok(())
 }
 
