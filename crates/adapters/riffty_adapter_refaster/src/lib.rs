@@ -1,3 +1,12 @@
+pub mod rule_store;
+pub use rule_store::{
+    CompiledDbSummary, InlineFixCase, InlineRuleTests, PackRequires, RuleTestFailure,
+    RuleTestSummary, SqliteQueryResult, WorkspaceManifest, compile_yaml_to_sqlite,
+    detect_workspace_dependencies, discover_local_workspace_rule_files,
+    load_rules_from_sqlite_for_workspace, query_sqlite_for_workspace, scaffold_rule_yaml,
+    test_yaml_paths,
+};
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -61,6 +70,20 @@ struct RawRefasterRuleSpec {
     pub imports: Vec<ImportSpec>,
     #[serde(default)]
     pub bind_impure_once: bool,
+    #[serde(default)]
+    pub cwe: Option<String>,
+    #[serde(default)]
+    pub finops_impact: Option<String>,
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    #[serde(default)]
+    pub conflict_group: Option<String>,
+    #[serde(default)]
+    pub tests: InlineRuleTests,
+}
+
+const fn default_priority() -> i32 {
+    100
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -69,6 +92,8 @@ enum YamlDocument {
     Envelope {
         #[serde(default)]
         pack: Option<String>,
+        #[serde(default)]
+        requires: PackRequires,
         #[serde(default)]
         extends: Vec<String>,
         #[serde(default)]
@@ -121,6 +146,16 @@ pub struct RefasterRuleSpec {
     pub imports: Vec<ImportSpec>,
     #[serde(default)]
     pub bind_impure_once: bool,
+    #[serde(default)]
+    pub cwe: Option<String>,
+    #[serde(default)]
+    pub finops_impact: Option<String>,
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    #[serde(default)]
+    pub conflict_group: Option<String>,
+    #[serde(default)]
+    pub tests: InlineRuleTests,
 }
 
 const fn default_language() -> Language {
@@ -287,6 +322,7 @@ impl RefasterYamlRule {
         let (pack, extends, defaults, rename_methods, rename_imports, raw_rules) = match parsed {
             YamlDocument::Envelope {
                 pack,
+                requires: _,
                 extends,
                 defaults,
                 rename_methods,
@@ -360,6 +396,11 @@ impl RefasterYamlRule {
                 fix_title: Some(format!("Migrate `.{old_m}(...)` to `.{new_m}(...)`")),
                 imports: Vec::new(),
                 bind_impure_once: false,
+                cwe: None,
+                finops_impact: None,
+                priority: default_priority(),
+                conflict_group: None,
+                tests: InlineRuleTests::default(),
             });
         }
 
@@ -403,6 +444,11 @@ impl RefasterYamlRule {
                 fix_title: Some(format!("Migrate import `{old_m}` to `{new_m}`")),
                 imports: Vec::new(),
                 bind_impure_once: false,
+                cwe: None,
+                finops_impact: None,
+                priority: default_priority(),
+                conflict_group: None,
+                tests: InlineRuleTests::default(),
             });
         }
 
@@ -421,6 +467,11 @@ impl RefasterYamlRule {
                 fix_title: raw.fix_title,
                 imports: raw.imports,
                 bind_impure_once: raw.bind_impure_once,
+                cwe: raw.cwe,
+                finops_impact: raw.finops_impact,
+                priority: raw.priority,
+                conflict_group: raw.conflict_group,
+                tests: raw.tests,
             });
         }
 

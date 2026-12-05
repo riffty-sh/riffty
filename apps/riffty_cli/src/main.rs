@@ -17,7 +17,11 @@ use riffty_adapter_java_fast::JavaFastAnalyzer;
 use riffty_adapter_plugin::{
     JavaPluginAdapter, discover_java_sidecar_bundle, hydrate_java_sidecar,
 };
-use riffty_adapter_refaster::{JavaRefasterAnalyzer, RefasterYamlRule, validate_yaml_paths};
+use riffty_adapter_refaster::{
+    JavaRefasterAnalyzer, RefasterYamlRule, compile_yaml_to_sqlite,
+    discover_local_workspace_rule_files, load_rules_from_sqlite_for_workspace,
+    query_sqlite_for_workspace, scaffold_rule_yaml, test_yaml_paths, validate_yaml_paths,
+};
 use riffty_adapter_ruff_ast::{RuffAstAdapter, RuffImportAdapter};
 use riffty_adapter_tsrs::TsrsSemanticAnalyzer;
 use riffty_adapter_ty::{NullTypeOracle, TyOracleAdapter};
@@ -73,6 +77,23 @@ struct RulesArgs {
     command: RulesCommand,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum RuleLangArg {
+    Java,
+    Python,
+    Jsts,
+}
+
+impl From<RuleLangArg> for Language {
+    fn from(value: RuleLangArg) -> Self {
+        match value {
+            RuleLangArg::Java => Language::Java,
+            RuleLangArg::Python => Language::Python,
+            RuleLangArg::Jsts => Language::JsTs,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum RulesCommand {
     /// Validate one or more Refaster YAML files or directories for duplicate IDs and overlapping patterns
@@ -80,6 +101,43 @@ enum RulesCommand {
         /// YAML rule files or directories to validate
         #[arg(required = true)]
         paths: Vec<PathBuf>,
+    },
+    /// Scaffold a new local rule file with inline must_match / must_not_match tests
+    New {
+        /// Short kebab-case slug for the rule pack (e.g. otel-cardinality)
+        slug: String,
+        /// Target language (`java`, `python`, `jsts`)
+        #[arg(long, value_enum, default_value = "java")]
+        lang: RuleLangArg,
+        /// Directory to write the YAML file into (defaults to `.riffty/rules`)
+        #[arg(long, default_value = ".riffty/rules")]
+        out_dir: PathBuf,
+    },
+    /// Run conflict validation, inline must_match/must_fix/must_not_match tests, and idempotency checks
+    Test {
+        /// YAML rule files or directories to test
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Validate, test, and compile YAML rule packs into an indexed SQLite runtime DB (`riffty-rules.db`)
+    Compile {
+        /// YAML rule files or directories to compile
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Output SQLite database path
+        #[arg(long, short = 'o', default_value = "riffty-rules.db")]
+        out: PathBuf,
+    },
+    /// Inspect `pom.xml` / `package.json` / `pyproject.toml` and show which SQLite packs auto-activate
+    Query {
+        /// Path to compiled SQLite rule database (`riffty-rules.db`)
+        db: PathBuf,
+        /// Workspace directory whose manifests should be inspected
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -357,6 +415,110 @@ async fn main() -> ExitCode {
                     ExitCode::from(2)
                 }
             },
+            RulesCommand::New {
+                slug,
+                lang,
+                out_dir,
+            } => {
+                if let Err(err) = std::fs::create_dir_all(&out_dir) {
+                    eprintln!("riffty rules new error: failed to create `{}`: {err}", out_dir.display());
+                    return ExitCode::from(2);
+                }
+                let file_path = out_dir.join(format!("{slug}.yml"));
+                let content = scaffold_rule_yaml(&slug, lang.into());
+                match std::fs::write(&file_path, content) {
+                    Ok(()) => {
+                        println!("Created {}", file_path.display());
+                        println!("Run `riffty rules test {}` to verify inline tests.", file_path.display());
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("riffty rules new error: failed to write `{}`: {err}", file_path.display());
+                        ExitCode::from(2)
+                    }
+                }
+            }
+            RulesCommand::Test { paths } => match test_yaml_paths(&paths) {
+                Ok(summary) => {
+                    if summary.failures.is_empty() {
+                        println!(
+                            "riffty rules test: PASS ({} rules checked, {} inline test case(s), 0 failures)",
+                            summary.rules_checked, summary.inline_cases_executed
+                        );
+                        ExitCode::SUCCESS
+                    } else {
+                        for f in &summary.failures {
+                            eprintln!("[{}] {}: {}", f.case_kind, f.rule_id, f.detail);
+                        }
+                        eprintln!(
+                            "riffty rules test: FAILED ({} rules checked, {} inline case(s), {} failure(s))",
+                            summary.rules_checked,
+                            summary.inline_cases_executed,
+                            summary.failures.len()
+                        );
+                        ExitCode::from(1)
+                    }
+                }
+                Err(err) => {
+                    eprintln!("riffty rules test error: {err}");
+                    ExitCode::from(2)
+                }
+            },
+            RulesCommand::Compile { paths, out } => match compile_yaml_to_sqlite(&paths, &out) {
+                Ok(summary) => {
+                    println!(
+                        "riffty rules compile: OK -> {} (packs={}, rules={}, dep_predicates={}, sha256={})",
+                        summary.output_path.display(),
+                        summary.packs,
+                        summary.rules,
+                        summary.dependency_predicates,
+                        summary.db_sha256
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("riffty rules compile error: {err}");
+                    ExitCode::from(1)
+                }
+            },
+            RulesCommand::Query {
+                db,
+                workspace,
+                json,
+            } => match query_sqlite_for_workspace(&db, &workspace) {
+                Ok(res) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        println!(
+                            "riffty rules query: matched {}/{} pack(s), activated {}/{} rule(s) in {} µs",
+                            res.matched_packs.len(),
+                            res.total_packs_in_db,
+                            res.activated_rules.len(),
+                            res.total_rules_in_db,
+                            res.elapsed_us
+                        );
+                        println!(
+                            "  Manifest deps: maven={}, npm={}, pypi={}",
+                            res.manifest.maven_deps.len(),
+                            res.manifest.npm_deps.len(),
+                            res.manifest.pypi_deps.len()
+                        );
+                        println!("  Activated packs: {:?}", res.matched_packs);
+                        for r in &res.activated_rules {
+                            println!("    - {} ({:?}, {:?})", r.id, r.language, r.applicability);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("riffty rules query error: {err}");
+                    ExitCode::from(2)
+                }
+            },
         },
     }
 }
@@ -411,13 +573,38 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
     let mut jsts_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut java_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rules_paths: Vec<PathBuf> = Vec::new();
-    if let Some(ref yaml_path) = effective_rules {
-        let yaml_rules =
-            RefasterYamlRule::from_yaml_file_for_language(yaml_path, Language::Python)?;
-        rules.extend(yaml_rules);
-        jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(yaml_path)?);
-        java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(yaml_path)?);
-        rules_paths.push(yaml_path.clone());
+    if let Some(ref rules_path) = effective_rules {
+        let is_sqlite = matches!(
+            rules_path.extension().and_then(|e| e.to_str()),
+            Some("db" | "sqlite" | "sqlite3")
+        );
+        if is_sqlite {
+            let (py_db, jsts_db, java_db, _query) =
+                load_rules_from_sqlite_for_workspace(rules_path, workspace_root_dir)?;
+            rules.extend(py_db);
+            jsts_rules.extend(jsts_db);
+            java_yaml_rules.extend(java_db);
+            rules_paths.push(rules_path.clone());
+        } else {
+            let yaml_rules =
+                RefasterYamlRule::from_yaml_file_for_language(rules_path, Language::Python)?;
+            rules.extend(yaml_rules);
+            jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(rules_path)?);
+            java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(rules_path)?);
+            rules_paths.push(rules_path.clone());
+        }
+    }
+    // Auto-discover local `.riffty/rules/*.yml` workspace rules
+    for local_rule_file in discover_local_workspace_rule_files(workspace_root_dir) {
+        if !rules_paths.contains(&local_rule_file) {
+            rules.extend(RefasterYamlRule::from_yaml_file_for_language(
+                &local_rule_file,
+                Language::Python,
+            )?);
+            jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(&local_rule_file)?);
+            java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(&local_rule_file)?);
+            rules_paths.push(local_rule_file);
+        }
     }
 
     let mut registry = AnalyzerRegistry::new();
