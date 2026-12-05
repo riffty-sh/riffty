@@ -61,8 +61,9 @@ cargo install --git https://github.com/riffty-sh/riffty --tag v0.4.1 riffty_cli 
 
 - **Multi-Language Deterministic Remediation (`riffty check`):**
   - **Python (`riffty_rules_builtin`, `riffty_adapter_ruff_ast`, `riffty_adapter_ty`, `riffty_adapter_refaster`):** Type-aware checkers (`RFT-004`, `RFT-015`, `RFT-118`/`119`, `RFT-202`/`301`, `RFT-302`) and declarative YAML Refaster rules guarded by Astral `ty` Salsa semantic queries.
-  - **Java (`riffty_adapter_java_fast`, `plugins/riffty-java`):** Zero-JVM Tier 1 (`tree-sitter-java`) + Tier 2 semantic engine (bundled `jlink` JDK 25, Leyden AOT, `javac` `Trees`, Class-File API, shaded Error Prone & Picnic rules, `[[java.architecture.forbid]]`).
+  - **Java (`riffty_adapter_java_fast`, `plugins/riffty-java`):** Zero-JVM Tier 1 (`tree-sitter-java`) + Tier 2 semantic engine (bundled `jlink` JDK 25, Leyden AOT, `javac` `Trees`, Class-File API, shaded Error Prone & Picnic rules, `[[java.architecture.forbid]]` covering imports and fully-qualified type/static-call/throws/cast/instanceof/generic/method-ref references).
   - **JavaScript / TypeScript (`riffty_adapter_jsts_fast`, `riffty_adapter_tsrs`):** Pure-Rust Tier 1 (`oxc_parser`/`oxc_semantic`) + Tier 2 (`tsrs`) with zero Node.js runtime dependency.
+  - **Violation Baseline Freezing (`--baseline`, `--update-baseline`, `baseline` in `riffty.toml`):** Line-shift-tolerant JSON baseline ratcheting across all languages and rules so legacy repos can adopt `riffty` immediately and fail CI only on *new* regressions.
 - **Empirical A/B Verification (`riffty-ab`):**
   - `riffty-ab compare-metrics`: multi-metric baseline vs. fixed comparison with alternating execution order, median/mean/p95/p99/max, Student-t 95% CI, paired win counts, and cryptographic SHA-256 attestation.
 - **Infrastructure Efficiency & Cost Intelligence (`riffty infra`, `riffty efficiency`):**
@@ -85,7 +86,11 @@ riffty check --fix --dry-run --summary path/to/repo
 # 3. Apply compiler-verified safe fixes
 riffty check --require-tier2 --fix path/to/repo
 
-# 4. Compare baseline vs. fixed metrics with SHA-256 attestation
+# 4. Freeze legacy violations on an existing repo & fail CI only on new regressions
+riffty check --update-baseline --baseline .riffty-baseline.json path/to/repo
+riffty check --baseline .riffty-baseline.json path/to/repo
+
+# 5. Compare baseline vs. fixed metrics with SHA-256 attestation
 riffty-ab compare-metrics --input metrics_input.json --out-json ab_report.json --out-md ab_report.md
 
 # 5. Analyze workload efficiency & estimated infrastructure impact (CoreOnly or Connected)

@@ -242,7 +242,8 @@ fn extract_jsts_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>) {
 fn extract_java_fallback_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>) {
     let mut pkg = String::new();
     let mut offset = 0usize;
-    let mut imports: Vec<(String, TextRange)> = Vec::new();
+    let mut in_block_comment = false;
+    let mut edges: Vec<(String, &'static str, TextRange)> = Vec::new();
 
     for raw_line in wf.source.split_inclusive('\n') {
         let line_len = raw_line.len();
@@ -252,11 +253,13 @@ fn extract_java_fallback_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>
         let line_start = (offset + indent) as u32;
         let line_end = (offset + indent + code.len()) as u32;
 
-        if let Some(rest) = code.strip_prefix("package ")
+        if !in_block_comment
+            && let Some(rest) = code.strip_prefix("package ")
             && let Some(p) = rest.strip_suffix(';')
         {
             pkg = p.trim().to_string();
-        } else if let Some(rest) = code.strip_prefix("import ")
+        } else if !in_block_comment
+            && let Some(rest) = code.strip_prefix("import ")
             && let Some(imp) = rest.strip_suffix(';')
         {
             let cleaned = imp
@@ -265,21 +268,154 @@ fn extract_java_fallback_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>
                 .unwrap_or(imp.trim())
                 .trim();
             if !cleaned.is_empty() {
-                imports.push((cleaned.to_string(), TextRange::new(line_start, line_end)));
+                edges.push((
+                    cleaned.to_string(),
+                    "import",
+                    TextRange::new(line_start, line_end),
+                ));
             }
+        } else {
+            extract_java_fqn_refs_in_line(
+                raw_line,
+                offset,
+                &mut in_block_comment,
+                &mut edges,
+            );
         }
         offset += line_len;
     }
 
-    for (target, range) in imports {
+    for (target, kind, range) in edges {
         out.push(DependencyEdge {
             file_id: wf.file_id,
             language: Language::Java,
             from_module: pkg.clone(),
             to_target: target,
-            edge_kind: "import".to_string(),
+            edge_kind: kind.to_string(),
             range,
         });
+    }
+}
+
+/// Fast single-pass linear scanner extracting fully-qualified Java type references
+/// (e.g. `java.nio.file.Files` in `java.nio.file.Files.readString(...)` or `new com.acme.infra.DbClient()`)
+/// while skipping string/char literals and `//` or `/* */` comments.
+fn extract_java_fqn_refs_in_line(
+    line: &str,
+    line_offset: usize,
+    in_block_comment: &mut bool,
+    out: &mut Vec<(String, &'static str, TextRange)>,
+) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut in_char = false;
+
+    while i < len {
+        let b = bytes[i];
+        if *in_block_comment {
+            if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_char {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_char = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'/' && i + 1 < len {
+            if bytes[i + 1] == b'/' {
+                break;
+            }
+            if bytes[i + 1] == b'*' {
+                *in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_char = true;
+            i += 1;
+            continue;
+        }
+
+        // Potential FQN starts with a lowercase ASCII package segment preceded by a non-identifier char.
+        if b.is_ascii_lowercase() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'$' || bytes[i - 1] == b'.')) {
+            let start = i;
+            let mut cursor = i;
+            let mut pkg_segments = 0usize;
+            let mut type_end: Option<usize> = None;
+
+            loop {
+                let seg_start = cursor;
+                while cursor < len && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_' || bytes[cursor] == b'$') {
+                    cursor += 1;
+                }
+                if cursor == seg_start {
+                    break;
+                }
+                let seg_first = bytes[seg_start];
+                if seg_first.is_ascii_uppercase() {
+                    if pkg_segments >= 2 {
+                        type_end = Some(cursor);
+                    }
+                    break;
+                }
+                if seg_first.is_ascii_lowercase() {
+                    pkg_segments += 1;
+                } else {
+                    break;
+                }
+                if cursor < len && bytes[cursor] == b'.' {
+                    cursor += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(end) = type_end {
+                let fqn = &line[start..end];
+                out.push((
+                    fqn.to_string(),
+                    "fqn-ref",
+                    TextRange::new((line_offset + start) as u32, (line_offset + end) as u32),
+                ));
+                i = end;
+                continue;
+            }
+            i = cursor.max(start + 1);
+            continue;
+        }
+
+        i += 1;
     }
 }
 
@@ -350,5 +486,42 @@ mod tests {
             "expected domain->infra violation in both Python and TS; got: {diags:#?}"
         );
         assert!(ids.contains(&"ARCH-CYCLE-001"), "got: {diags:#?}");
+    }
+
+    #[test]
+    fn detects_java_fqn_references_without_imports_and_ignores_strings_and_comments() {
+        let cfg = ArchitectureConfig {
+            forbid: vec![ArchForbidRule {
+                id: "ARCH-IO-001".to_string(),
+                from: "com.acme.domain.**".to_string(),
+                target: vec!["java.nio.file.Files".to_string(), "com.acme.infra.**".to_string()],
+                message: Some("Domain must not access filesystem or infra".to_string()),
+            }],
+            layers: Vec::new(),
+            forbid_cycles: false,
+            cycle_slice_depth: None,
+        };
+
+        let java_src = r#"package com.acme.domain.order;
+
+public class OrderService {
+    // java.nio.file.Files.readString(null) inside line comment must be ignored
+    /* com.acme.infra.DbClient inside block comment must be ignored */
+    String doc = "java.nio.file.Files is mentioned in a string literal";
+
+    public String load(java.nio.file.Path p) throws Exception {
+        return java.nio.file.Files.readString(p);
+    }
+
+    public Object db() {
+        return new com.acme.infra.DbClient();
+    }
+}
+"#;
+
+        let files = vec![wf(1, "src/main/java/com/acme/domain/order/OrderService.java", java_src)];
+        let diags = evaluate_workspace_architecture(&cfg, &files, &[]);
+        assert_eq!(diags.len(), 2, "expected exactly 2 FQN violations, got: {diags:#?}");
+        assert!(diags.iter().all(|d| d.rule_id == "ARCH-IO-001"));
     }
 }

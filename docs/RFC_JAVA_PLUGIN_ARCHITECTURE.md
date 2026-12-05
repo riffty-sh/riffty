@@ -491,8 +491,9 @@ message = "Inbound controllers must not bypass application use-cases to call rep
 ```
 
 - **How it works (Source + Bytecode Hybrid):**
-  1. **Uncompiled edits / IDE / `riffty mcp`:** Enforced directly on `javac` `ImportTree` + resolved symbol types (`MemberSelectTree` / `IdentifierTree`), producing exact source `TextRange` codeframes — blocking AI coding agents from violating hexagonal/layered boundaries *before* code is even compiled.
+  1. **Uncompiled edits / IDE / `riffty mcp`:** Enforced directly on `javac` `ImportTree` + resolved symbol types across all FQN reference sites (`static-call`, `member-select`, `throws`, `type-arg`, `cast`, `instanceof`, `method-ref`, `new`, `extends`, `implements`, `annotation`, `type-ref`), plus a zero-regex Tier 1 FQN scanner, producing exact source `TextRange` codeframes — blocking AI coding agents from violating hexagonal/layered boundaries *before* code is even compiled.
   2. **Transitive / Compiled Verification:** Augmented with Java 25’s built-in `java.lang.classfile.ClassFile` API (JEP 484) to detect indirect/binary-level dependency leaks and package cycles across compiled modules without adding ArchUnit or ASM JARs.
+  3. **Legacy Baseline Freezing (`--baseline` / `--update-baseline`):** Line-shift-tolerant `(file, rule_id, line_hash, count)` JSON ratcheting across all languages and rules (`riffty_core::baseline`), equivalent to ArchUnit's `FreezingArchRule` without JUnit/bytecode coupling.
 - **Cross-Language Consistency:** Uses the exact same `[[<lang>.architecture.forbid]]` schema for both Python and Java.
 
 ### 4.11 Questions for the Java 25 Language Expert

@@ -1042,3 +1042,160 @@ may_access = ["domain"]
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn e2e_cli_baseline_freezing_and_java_fqn_architecture_guardrails() {
+    let repo = create_temp_git_repo("baseline_and_java_fqn");
+    std::fs::create_dir_all(repo.join("src/main/java/com/acme/domain")).unwrap();
+
+    std::fs::write(
+        repo.join("riffty.toml"),
+        r#"
+baseline = ".riffty-baseline.json"
+
+[[java.architecture.forbid]]
+id = "ARCH-IO-001"
+from = "com.acme.domain.**"
+target = ["java.nio.file.Files", "java.sql.**"]
+message = "Domain layer must not touch Files or JDBC directly"
+"#,
+    )
+    .unwrap();
+
+    // Legacy file with 1 existing FQN violation (no import!)
+    let java_file = repo.join("src/main/java/com/acme/domain/OrderService.java");
+    std::fs::write(
+        &java_file,
+        r#"package com.acme.domain;
+
+public class OrderService {
+    public String readLegacy(java.nio.file.Path p) throws Exception {
+        return java.nio.file.Files.readString(p);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_riffty");
+
+    // 1. Without baseline yet -> --update-baseline freezes the legacy violation and exits 0
+    let update_out = Command::new(bin)
+        .args([
+            "check",
+            "--java-tier1-only",
+            "--no-type-oracle",
+            "--update-baseline",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("riffty check --update-baseline");
+    assert_eq!(
+        update_out.status.code(),
+        Some(0),
+        "update-baseline stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&update_out.stdout),
+        String::from_utf8_lossy(&update_out.stderr)
+    );
+    assert!(repo.join(".riffty-baseline.json").is_file());
+
+    // 2. Shift lines down by adding comments above -> baseline STILL freezes legacy violation (exit 0)
+    std::fs::write(
+        &java_file,
+        r#"// License header line 1
+// License header line 2
+package com.acme.domain;
+
+public class OrderService {
+    public String readLegacy(java.nio.file.Path p) throws Exception {
+        return java.nio.file.Files.readString(p);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let frozen_out = Command::new(bin)
+        .args([
+            "check",
+            "--java-tier1-only",
+            "--no-type-oracle",
+            "--format",
+            "json",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("riffty check with baseline");
+    assert_eq!(
+        frozen_out.status.code(),
+        Some(0),
+        "expected exit 0 with frozen baseline; stdout:\n{}",
+        String::from_utf8_lossy(&frozen_out.stdout)
+    );
+    let frozen_json: serde_json::Value = serde_json::from_slice(&frozen_out.stdout).unwrap();
+    assert_eq!(frozen_json["diagnostics_count"], 0);
+    assert_eq!(frozen_json["baseline_suppressed"], 1);
+    assert_eq!(frozen_json["baseline_stale"], 0);
+
+    // 3. Introduce a NEW FQN violation (java.sql.Connection) -> fails CI (exit 1) and reports ONLY the new one!
+    std::fs::write(
+        &java_file,
+        r#"// License header line 1
+// License header line 2
+package com.acme.domain;
+
+public class OrderService {
+    public String readLegacy(java.nio.file.Path p) throws Exception {
+        return java.nio.file.Files.readString(p);
+    }
+
+    public java.sql.Connection leakConn() {
+        return null;
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let reg_out = Command::new(bin)
+        .args([
+            "check",
+            "--java-tier1-only",
+            "--no-type-oracle",
+            "--format",
+            "json",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("riffty check with new regression");
+    assert_eq!(reg_out.status.code(), Some(1));
+    let reg_json: serde_json::Value = serde_json::from_slice(&reg_out.stdout).unwrap();
+    assert_eq!(reg_json["diagnostics_count"], 1);
+    assert_eq!(reg_json["baseline_suppressed"], 1);
+    assert_eq!(reg_json["diagnostics"][0]["rule_id"], "ARCH-IO-001");
+
+    // 4. Fix both violations -> exit 0 and reports 1 stale baseline entry!
+    std::fs::write(
+        &java_file,
+        "package com.acme.domain;\npublic class OrderService {}\n",
+    )
+    .unwrap();
+    let clean_out = Command::new(bin)
+        .args([
+            "check",
+            "--java-tier1-only",
+            "--no-type-oracle",
+            "--format",
+            "json",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("riffty check after fixing legacy");
+    assert_eq!(clean_out.status.code(), Some(0));
+    let clean_json: serde_json::Value = serde_json::from_slice(&clean_out.stdout).unwrap();
+    assert_eq!(clean_json["diagnostics_count"], 0);
+    assert_eq!(clean_json["baseline_suppressed"], 0);
+    assert_eq!(clean_json["baseline_stale"], 1);
+
+    let _ = std::fs::remove_dir_all(&repo);
+}

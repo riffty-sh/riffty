@@ -1,4 +1,5 @@
 pub mod architecture;
+pub mod baseline;
 pub mod ports;
 
 use std::collections::HashMap;

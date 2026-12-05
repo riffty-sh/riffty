@@ -16,6 +16,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import javax.lang.model.element.Element;
+import javax.lang.model.element.ElementKind;
+import javax.lang.model.element.TypeElement;
+import javax.lang.model.type.DeclaredType;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
 import javax.tools.DiagnosticCollector;
@@ -214,6 +218,7 @@ public final class JavaAnalyzerEngine {
         final List<ArchForbidRule> archRules;
         final List<Map<String, Object>> diagnostics = new ArrayList<>();
         final Set<ClassTree> hoistedFieldScheduled = Collections.newSetFromMap(new IdentityHashMap<>());
+        final Map<ClassTree, String> hoistedObjectMapperNameByClass = new IdentityHashMap<>();
         final Set<ClassTree> hoistedHttpFieldScheduled = Collections.newSetFromMap(new IdentityHashMap<>());
         final Map<ClassTree, Map<String, String>> hoistedPatternsByClass = new IdentityHashMap<>();
         final Map<ClassTree, Set<String>> usedFieldNamesByClass = new IdentityHashMap<>();
@@ -309,6 +314,9 @@ public final class JavaAnalyzerEngine {
             String resolved = null;
             if (typePath != null) {
                 TypeMirror tm = trees.getTypeMirror(typePath);
+                if (tm != null && tm.getKind() == TypeKind.PACKAGE) {
+                    return;
+                }
                 if (tm != null && tm.getKind() != TypeKind.ERROR && tm.getKind() != TypeKind.NONE) {
                     resolved = tm.toString();
                 }
@@ -346,11 +354,72 @@ public final class JavaAnalyzerEngine {
 
         @Override
         public Void visitMethod(MethodTree node, Void unused) {
-            if (!archRules.isEmpty() && node.getReturnType() != null) {
-                checkTreeTypeForArchitecture(
-                        node.getReturnType(), new TreePath(getCurrentPath(), node.getReturnType()), "type-ref");
+            if (!archRules.isEmpty()) {
+                TreePath path = getCurrentPath();
+                if (node.getReturnType() != null) {
+                    checkTreeTypeForArchitecture(
+                            node.getReturnType(), new TreePath(path, node.getReturnType()), "type-ref");
+                }
+                for (ExpressionTree thrown : node.getThrows()) {
+                    checkTreeTypeForArchitecture(thrown, new TreePath(path, thrown), "throws");
+                }
             }
             return super.visitMethod(node, unused);
+        }
+
+        @Override
+        public Void visitParameterizedType(ParameterizedTypeTree node, Void unused) {
+            if (!archRules.isEmpty()) {
+                TreePath path = getCurrentPath();
+                for (Tree typeArg : node.getTypeArguments()) {
+                    checkTreeTypeForArchitecture(typeArg, new TreePath(path, typeArg), "type-arg");
+                }
+            }
+            return super.visitParameterizedType(node, unused);
+        }
+
+        @Override
+        public Void visitTypeCast(TypeCastTree node, Void unused) {
+            if (!archRules.isEmpty() && node.getType() != null) {
+                checkTreeTypeForArchitecture(
+                        node.getType(), new TreePath(getCurrentPath(), node.getType()), "cast");
+            }
+            return super.visitTypeCast(node, unused);
+        }
+
+        @Override
+        public Void visitInstanceOf(InstanceOfTree node, Void unused) {
+            if (!archRules.isEmpty() && node.getType() != null) {
+                checkTreeTypeForArchitecture(
+                        node.getType(), new TreePath(getCurrentPath(), node.getType()), "instanceof");
+            }
+            return super.visitInstanceOf(node, unused);
+        }
+
+        @Override
+        public Void visitMemberReference(MemberReferenceTree node, Void unused) {
+            if (!archRules.isEmpty() && node.getQualifierExpression() != null) {
+                checkTreeTypeForArchitecture(
+                        node.getQualifierExpression(),
+                        new TreePath(getCurrentPath(), node.getQualifierExpression()),
+                        "method-ref");
+            }
+            return super.visitMemberReference(node, unused);
+        }
+
+        @Override
+        public Void visitMemberSelect(MemberSelectTree node, Void unused) {
+            if (!archRules.isEmpty() && node.getExpression() != null) {
+                TreePath path = getCurrentPath();
+                Tree parent = path.getParentPath() != null ? path.getParentPath().getLeaf() : null;
+                if (!(parent instanceof ImportTree) && !(parent instanceof PackageTree)) {
+                    checkTreeTypeForArchitecture(
+                            node.getExpression(),
+                            new TreePath(path, node.getExpression()),
+                            "member-select");
+                }
+            }
+            return super.visitMemberSelect(node, unused);
         }
 
         @Override
@@ -393,6 +462,13 @@ public final class JavaAnalyzerEngine {
 
         @Override
         public Void visitMethodInvocation(MethodInvocationTree node, Void unused) {
+            if (!archRules.isEmpty() && node.getMethodSelect() instanceof MemberSelectTree ms) {
+                TreePath selectPath = new TreePath(getCurrentPath(), ms);
+                checkTreeTypeForArchitecture(
+                        ms.getExpression(),
+                        new TreePath(selectPath, ms.getExpression()),
+                        "static-call");
+            }
             String expr = node.toString();
             int start = (int) positions.getStartPosition(cu, node);
             int end = (int) positions.getEndPosition(cu, node);
@@ -883,18 +959,22 @@ public final class JavaAnalyzerEngine {
             Map<String, Object> fix;
             if (safeToHoist) {
                 List<Map<String, Object>> edits = new ArrayList<>();
-                boolean alreadyHasField = hasStaticObjectMapperField(enclosingClass);
+                String fieldName = resolveHoistedObjectMapperName(enclosingClass, path);
+                boolean alreadyHasField = hasStaticObjectMapperField(enclosingClass, fieldName);
                 if (!alreadyHasField && hoistedFieldScheduled.add(enclosingClass)) {
                     int insertPos = findClassBodyInsertOffset(enclosingClass);
                     if (insertPos >= 0) {
                         int b = utf8.toByteOffset(insertPos);
+                        String memberIndent = detectClassMemberIndent(enclosingClass);
+                        String trailing = hasImmediateBlankLine(insertPos) ? "" : "\n";
                         edits.add(makeEdit(
                                 b, b,
-                                "\n  private static final ObjectMapper RIFFTY_OBJECT_MAPPER = new ObjectMapper();\n"));
+                                "\n" + memberIndent + "private static final ObjectMapper " + fieldName
+                                        + " = new ObjectMapper();" + trailing));
                     }
                 }
-                edits.add(makeEdit(utf8.toByteOffset(start), utf8.toByteOffset(end), "RIFFTY_OBJECT_MAPPER"));
-                fix = makeFix("Hoist stateless ObjectMapper to `private static final RIFFTY_OBJECT_MAPPER`", edits,
+                edits.add(makeEdit(utf8.toByteOffset(start), utf8.toByteOffset(end), fieldName));
+                fix = makeFix("Hoist stateless ObjectMapper to `private static final " + fieldName + "`", edits,
                         "Safe");
             } else {
                 fix = makeFix("Hoist stateless ObjectMapper to `private static final` field", List.of(), "ManualOnly");
@@ -988,8 +1068,11 @@ public final class JavaAnalyzerEngine {
                     String filesCall = fi.source().substring(start, end);
                     String tail = fi.source().substring(end, stmtEnd);
                     String indent = lineIndentAt(stmtStart);
-                    String replacement = "try (var rifftyStream = " + filesCall + ") {\n"
-                            + indent + "    rifftyStream" + tail + "\n"
+                    String indentUnit = detectIndentUnit(indent);
+                    String varName = resolveFilesStreamVarName(method, getCurrentPath());
+                    String reindentedTail = reindentMultilineTail(tail, indentUnit);
+                    String replacement = "try (var " + varName + " = " + filesCall + ") {\n"
+                            + indent + indentUnit + varName + reindentedTail + "\n"
                             + indent + "}";
                     fix = makeFix(
                             "Wrap `Files." + method + "(...)` in `try-with-resources`",
@@ -1063,9 +1146,208 @@ public final class JavaAnalyzerEngine {
             return new UsageScanResult(mutators[0], escapes[0]);
         }
 
-        private boolean hasStaticObjectMapperField(ClassTree cls) {
+        private String resolveHoistedObjectMapperName(ClassTree cls, TreePath currentPath) {
+            return hoistedObjectMapperNameByClass.computeIfAbsent(cls, c -> {
+                Set<String> used = collectClassCollisionNames(c, currentPath);
+                String[] preferred = { "OBJECT_MAPPER", "SHARED_OBJECT_MAPPER", "DEFAULT_OBJECT_MAPPER" };
+                for (String candidate : preferred) {
+                    if (!used.contains(candidate)) {
+                        return candidate;
+                    }
+                }
+                int seq = 1;
+                while (used.contains("OBJECT_MAPPER_" + seq)) {
+                    seq++;
+                }
+                return "OBJECT_MAPPER_" + seq;
+            });
+        }
+
+        private Set<String> collectClassCollisionNames(ClassTree cls, TreePath currentPath) {
+            Set<String> used = new HashSet<>();
+            // 1. Direct fields of the class
             for (Tree member : cls.getMembers()) {
-                if (member instanceof VariableTree vt && vt.getName().contentEquals("RIFFTY_OBJECT_MAPPER")) {
+                if (member instanceof VariableTree vt) {
+                    used.add(vt.getName().toString());
+                }
+            }
+            // 2. Inherited accessible fields from superclasses & interfaces (via javac TypeElement)
+            TreePath classPath = findEnclosingClassPath(currentPath, cls);
+            if (classPath != null) {
+                Element el = trees.getElement(classPath);
+                if (el instanceof TypeElement typeEl) {
+                    collectInheritedFieldNames(typeEl, used, new HashSet<>());
+                }
+                // 3. Outer enclosing class fields (for nested/inner classes)
+                TreePath outer = classPath.getParentPath();
+                while (outer != null) {
+                    if (outer.getLeaf() instanceof ClassTree outerCls) {
+                        for (Tree member : outerCls.getMembers()) {
+                            if (member instanceof VariableTree vt) {
+                                used.add(vt.getName().toString());
+                            }
+                        }
+                    }
+                    outer = outer.getParentPath();
+                }
+            }
+            // 4. Static imports in the compilation unit
+            for (ImportTree imp : cu.getImports()) {
+                if (imp.isStatic()) {
+                    String qn = imp.getQualifiedIdentifier().toString();
+                    int dot = qn.lastIndexOf('.');
+                    if (dot >= 0 && dot + 1 < qn.length()) {
+                        String tail = qn.substring(dot + 1);
+                        if (!tail.equals("*")) {
+                            used.add(tail);
+                        }
+                    }
+                }
+            }
+            // 5. Local variables and parameters inside methods of this class (avoid shadowing)
+            new TreeScanner<Void, Void>() {
+                @Override
+                public Void visitVariable(VariableTree node, Void unused) {
+                    used.add(node.getName().toString());
+                    return super.visitVariable(node, unused);
+                }
+            }.scan(cls, null);
+            return used;
+        }
+
+        private static void collectInheritedFieldNames(
+                TypeElement typeEl, Set<String> out, Set<String> visited) {
+            String fqn = typeEl.getQualifiedName().toString();
+            if (!visited.add(fqn))
+                return;
+            for (Element enclosed : typeEl.getEnclosedElements()) {
+                if (enclosed.getKind() == ElementKind.FIELD || enclosed.getKind() == ElementKind.ENUM_CONSTANT) {
+                    out.add(enclosed.getSimpleName().toString());
+                }
+            }
+            TypeMirror superType = typeEl.getSuperclass();
+            if (superType instanceof DeclaredType dt && dt.asElement() instanceof TypeElement superEl) {
+                collectInheritedFieldNames(superEl, out, visited);
+            }
+            for (TypeMirror iface : typeEl.getInterfaces()) {
+                if (iface instanceof DeclaredType dt && dt.asElement() instanceof TypeElement ifaceEl) {
+                    collectInheritedFieldNames(ifaceEl, out, visited);
+                }
+            }
+        }
+
+        private static TreePath findEnclosingClassPath(TreePath path, ClassTree target) {
+            TreePath cur = path;
+            while (cur != null) {
+                if (cur.getLeaf() == target) {
+                    return cur;
+                }
+                cur = cur.getParentPath();
+            }
+            return null;
+        }
+
+        private String resolveFilesStreamVarName(String method, TreePath currentPath) {
+            Set<String> used = new HashSet<>();
+            Tree scopeRoot = null;
+            TreePath cur = currentPath;
+            while (cur != null) {
+                Tree leaf = cur.getLeaf();
+                if (leaf instanceof MethodTree || leaf instanceof BlockTree) {
+                    scopeRoot = leaf;
+                    if (leaf instanceof MethodTree) {
+                        break;
+                    }
+                }
+                cur = cur.getParentPath();
+            }
+            if (scopeRoot != null) {
+                new TreeScanner<Void, Void>() {
+                    @Override
+                    public Void visitVariable(VariableTree node, Void unused) {
+                        used.add(node.getName().toString());
+                        return super.visitVariable(node, unused);
+                    }
+                }.scan(scopeRoot, null);
+            }
+            String[] preferred = switch (method) {
+                case "lines" -> new String[] { "lines", "lineStream", "fileLines" };
+                case "list" -> new String[] { "entries", "dirStream", "pathStream" };
+                default -> new String[] { "paths", "walkStream", "pathStream" };
+            };
+            for (String candidate : preferred) {
+                if (!used.contains(candidate)) {
+                    return candidate;
+                }
+            }
+            String base = preferred[0];
+            int seq = 1;
+            while (used.contains(base + seq)) {
+                seq++;
+            }
+            return base + seq;
+        }
+
+        private String detectClassMemberIndent(ClassTree cls) {
+            for (Tree member : cls.getMembers()) {
+                int pos = (int) positions.getStartPosition(cu, member);
+                if (pos >= 0) {
+                    String ind = lineIndentAt(pos);
+                    if (!ind.isEmpty()) {
+                        return ind;
+                    }
+                }
+            }
+            int clsStart = (int) positions.getStartPosition(cu, cls);
+            String clsIndent = clsStart >= 0 ? lineIndentAt(clsStart) : "";
+            return clsIndent + "    ";
+        }
+
+        private boolean hasImmediateBlankLine(int offset) {
+            String src = fi.source();
+            int i = offset;
+            if (i < src.length() && src.charAt(i) == '\r')
+                i++;
+            if (i >= src.length() || src.charAt(i) != '\n')
+                return false;
+            i++;
+            while (i < src.length() && (src.charAt(i) == ' ' || src.charAt(i) == '\t'))
+                i++;
+            if (i < src.length() && src.charAt(i) == '\r')
+                i++;
+            return i < src.length() && src.charAt(i) == '\n';
+        }
+
+        private static String detectIndentUnit(String currentIndent) {
+            if (currentIndent.contains("\t")) {
+                return "\t";
+            }
+            if (!currentIndent.isEmpty() && currentIndent.length() % 4 != 0 && currentIndent.length() % 2 == 0) {
+                return "  ";
+            }
+            return "    ";
+        }
+
+        private static String reindentMultilineTail(String tail, String indentUnit) {
+            if (!tail.contains("\n")) {
+                return tail;
+            }
+            String[] lines = tail.split("\n", -1);
+            StringBuilder sb = new StringBuilder(tail.length() + lines.length * indentUnit.length());
+            sb.append(lines[0]);
+            for (int i = 1; i < lines.length; i++) {
+                sb.append('\n');
+                if (!lines[i].isBlank()) {
+                    sb.append(indentUnit);
+                }
+                sb.append(lines[i]);
+            }
+            return sb.toString();
+        }
+
+        private boolean hasStaticObjectMapperField(ClassTree cls, String fieldName) {
+            for (Tree member : cls.getMembers()) {
+                if (member instanceof VariableTree vt && vt.getName().contentEquals(fieldName)) {
                     return true;
                 }
             }

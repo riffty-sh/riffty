@@ -46,6 +46,7 @@ pub struct PythonTomlConfig {
 pub struct RifftyTomlConfig {
     pub rules: Option<PathBuf>,
     pub python_venv: Option<PathBuf>,
+    pub baseline: Option<PathBuf>,
     pub exclude: Vec<String>,
     pub architecture: ArchitectureConfig,
     pub java: JavaTomlConfig,

@@ -21,6 +21,7 @@ use riffty_adapter_refaster::{JavaRefasterAnalyzer, RefasterYamlRule, validate_y
 use riffty_adapter_ruff_ast::{RuffAstAdapter, RuffImportAdapter};
 use riffty_adapter_tsrs::TsrsSemanticAnalyzer;
 use riffty_adapter_ty::{NullTypeOracle, TyOracleAdapter};
+use riffty_core::baseline::{BaselineFile, diagnostic_fingerprint};
 use riffty_core::{
     AnalysisProvenance, AnalysisTier, ByteOffset, DiffTarget, FileId, GitDiffPort, Language,
     LineIndex, PatchApplierPort, RulePlugin, Severity, TextRange, TypeOraclePort, WorkspaceVfsPort,
@@ -170,6 +171,14 @@ struct CheckArgs {
     /// Opt-in Level-1 build-tool classpath resolution (`mvn -o dependency:build-classpath`); never enabled in MCP
     #[arg(long)]
     allow_build_tool: bool,
+
+    /// Freeze legacy violations using a JSON baseline file (only new regressions fail CI)
+    #[arg(long, env = "RIFFTY_BASELINE")]
+    baseline: Option<PathBuf>,
+
+    /// Write/ratchet current remaining diagnostics into the baseline file and exit 0
+    #[arg(long)]
+    update_baseline: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -236,6 +245,10 @@ struct JsonCheckReport {
     files_checked: usize,
     auto_healed_count: usize,
     diagnostics_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    baseline_suppressed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    baseline_stale: Option<usize>,
     dry_run: bool,
     provenance: Vec<AnalysisProvenance>,
     auto_healed: Vec<AppliedFixRecord>,
@@ -352,6 +365,24 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
     let toml_cfg = RifftyTomlConfig::discover(workspace_root_dir)?;
     let effective_python_venv = args.python_venv.or_else(|| toml_cfg.python_venv.clone());
     let effective_rules = args.rules.or_else(|| toml_cfg.rules.clone());
+    let effective_baseline: Option<PathBuf> = args
+        .baseline
+        .or_else(|| {
+            toml_cfg.baseline.as_ref().map(|p| {
+                if p.is_absolute() {
+                    p.clone()
+                } else {
+                    workspace_root_dir.join(p)
+                }
+            })
+        })
+        .or_else(|| {
+            if args.update_baseline {
+                Some(workspace_root_dir.join(".riffty-baseline.json"))
+            } else {
+                None
+            }
+        });
 
     let fs_adapter = FsWorkspaceAdapter;
     let parser = RuffAstAdapter;
@@ -549,6 +580,66 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
         }
     }
 
+    let mut baseline_suppressed: Option<usize> = None;
+    let mut baseline_stale: Option<usize> = None;
+    let mut updated_baseline_info: Option<(PathBuf, usize, usize)> = None;
+
+    if args.update_baseline {
+        if let Some(ref baseline_path) = effective_baseline {
+            let snapshot_items: Vec<(&str, &str, &riffty_core::Diagnostic)> = run_output
+                .files
+                .iter()
+                .flat_map(|res| {
+                    res.remaining_diagnostics
+                        .iter()
+                        .map(move |d| (res.relative_path.as_str(), res.final_source.as_str(), d))
+                })
+                .collect();
+            let baseline_file = BaselineFile::from_diagnostics(snapshot_items);
+            let json = baseline_file
+                .to_json_pretty()
+                .map_err(|e| format!("failed to serialize baseline: {e}"))?;
+            if let Some(parent) = baseline_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create baseline directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            std::fs::write(baseline_path, json).map_err(|e| {
+                format!("failed to write baseline {}: {e}", baseline_path.display())
+            })?;
+            updated_baseline_info = Some((
+                baseline_path.clone(),
+                baseline_file.entries.len(),
+                baseline_file.total_violations(),
+            ));
+        }
+    } else if let Some(ref baseline_path) = effective_baseline {
+        let raw = std::fs::read_to_string(baseline_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", baseline_path.display()))?;
+        let baseline_file = BaselineFile::from_json_str(&raw)?;
+
+        let mut indexed: Vec<(usize, riffty_core::Diagnostic)> = Vec::new();
+        for (file_idx, res) in run_output.files.iter_mut().enumerate() {
+            for diag in std::mem::take(&mut res.remaining_diagnostics) {
+                indexed.push((file_idx, diag));
+            }
+        }
+        let outcome = baseline_file.filter_new(indexed, |(file_idx, diag)| {
+            let res = &run_output.files[*file_idx];
+            diagnostic_fingerprint(&res.relative_path, &res.final_source, diag).0
+        });
+        baseline_suppressed = Some(outcome.suppressed_count);
+        baseline_stale = Some(outcome.stale_count);
+        for (file_idx, diag) in outcome.new_items {
+            run_output.files[file_idx].remaining_diagnostics.push(diag);
+        }
+    }
+
     let id_to_file: HashMap<FileId, (&Path, &str)> = workspace_files
         .iter()
         .map(|wf| (wf.file_id, (wf.path.as_path(), wf.source.as_str())))
@@ -645,19 +736,42 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
             } else {
                 ""
             };
+            let baseline_note = match (baseline_suppressed, baseline_stale) {
+                (Some(sup), Some(stale)) if sup > 0 && stale > 0 => format!(
+                    " ({sup} frozen by baseline; {stale} stale baseline entr{} can be ratcheted with --update-baseline)",
+                    if stale == 1 { "y" } else { "ies" }
+                ),
+                (Some(sup), _) if sup > 0 => format!(" ({sup} frozen by baseline)"),
+                (_, Some(stale)) if stale > 0 => format!(
+                    " ({stale} stale baseline entr{} can be ratcheted with --update-baseline)",
+                    if stale == 1 { "y" } else { "ies" }
+                ),
+                _ => String::new(),
+            };
             println!(
-                "riffty: checked {} file(s), auto-healed {} fix(es){}, {} remaining diagnostic(s).",
+                "riffty: checked {} file(s), auto-healed {} fix(es){}, {} remaining diagnostic(s){}.",
                 run_output.files.len(),
                 all_healed.len(),
                 mode_note,
-                json_diags.len()
+                json_diags.len(),
+                baseline_note
             );
+            if let Some((path, entries, total)) = &updated_baseline_info {
+                println!(
+                    "riffty: updated baseline {} ({} unique entry(ies), {} total violation(s)).",
+                    path.display(),
+                    entries,
+                    total
+                );
+            }
         }
         OutputFormat::Json => {
             let report = JsonCheckReport {
                 files_checked: run_output.files.len(),
                 auto_healed_count: all_healed.len(),
                 diagnostics_count: json_diags.len(),
+                baseline_suppressed,
+                baseline_stale,
                 dry_run: args.fix && args.dry_run,
                 provenance: run_output.provenance,
                 auto_healed: all_healed,
@@ -675,7 +789,11 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
         }
     }
 
-    Ok(has_blocking)
+    if args.update_baseline {
+        Ok(false)
+    } else {
+        Ok(has_blocking)
+    }
 }
 
 fn print_summary(

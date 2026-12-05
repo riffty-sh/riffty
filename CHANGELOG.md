@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Cross-Language Violation Baseline Freezing (`riffty_core::baseline`, `riffty check --baseline` / `--update-baseline`, `baseline` in `riffty.toml`)**:
+  - Line-shift-tolerant `(file, rule_id, line_hash, count)` JSON ratcheting that freezes legacy violations across Java, Python, and JS/TS and fails CI only on *new* regressions, while reporting stale entries ready to ratchet out.
+- **Full Java FQN Architecture Guardrail Coverage (`JavaAnalyzerEngine.java`, `riffty_pipeline::architecture`)**:
+  - Closed the no-import bypass in `[[java.architecture.forbid]]` / `[architecture]` by checking `static-call`, `member-select`, `throws`, `type-arg`, `cast`, `instanceof`, and `method-ref` AST nodes in Tier 2 `javac` (excluding `TypeKind.PACKAGE` selects) plus a single-pass FQN scanner in Tier 1.
+
 ## [0.4.0] - 2026-11-23
 
 ### Added
