@@ -1218,12 +1218,16 @@ public class OrderSerializer {
     .unwrap();
 
     let bin = env!("CARGO_BIN_EXE_riffty");
-    let jackson_url =
-        "https://fasterxml.github.io/jackson-databind/javadoc/2.18/com/fasterxml/jackson/databind/ObjectMapper.html";
+    let jackson_url = "https://fasterxml.github.io/jackson-databind/javadoc/2.18/com/fasterxml/jackson/databind/ObjectMapper.html";
 
     // 1. Text output includes indented `  ref: <url>` and elapsed timing (`in ...`)
     let text_out = Command::new(bin)
-        .args(["check", "--java-tier1-only", "--no-type-oracle", repo.to_str().unwrap()])
+        .args([
+            "check",
+            "--java-tier1-only",
+            "--no-type-oracle",
+            repo.to_str().unwrap(),
+        ])
         .output()
         .expect("riffty check text");
     assert_eq!(text_out.status.code(), Some(1));
@@ -1268,7 +1272,10 @@ public class OrderSerializer {
         .output()
         .expect("riffty check sarif");
     let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).unwrap();
-    assert_eq!(sarif["runs"][0]["tool"]["driver"]["rules"][0]["helpUri"], jackson_url);
+    assert_eq!(
+        sarif["runs"][0]["tool"]["driver"]["rules"][0]["helpUri"],
+        jackson_url
+    );
     assert_eq!(
         sarif["runs"][0]["results"][0]["properties"]["reference_url"],
         jackson_url

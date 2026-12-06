@@ -43,7 +43,9 @@ pub fn jsts_tier2_rule_catalog() -> &'static [JsTsRuleDoc] {
             rationale: "JavaScript's default `.sort()` converts elements to UTF-16 strings before comparing, silently corrupting numeric rankings, prices, and metrics. Tier 2 `tsrs` proves the receiver is `number[]` / `readonly number[]` and safely inserts `(a, b) => a - b`.",
             bad_example: "const prices: number[] = [100, 20, 3];\nprices.sort();",
             good_example: "const prices: number[] = [100, 20, 3];\nprices.sort((a, b) => a - b);",
-            reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/sort"),
+            reference_url: Some(
+                "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/sort",
+            ),
         },
         JsTsRuleDoc {
             id: "JSTS-FLOAT-PROMISE-001",
@@ -79,7 +81,9 @@ pub fn jsts_tier2_rule_catalog() -> &'static [JsTsRuleDoc] {
             rationale: "Allocating heavy AI/cloud/DB SDK clients per request destroys HTTP/TLS connection pooling, leaks sockets/handles, and adds latency & GC pressure. Stateless clients are safely hoisted to module scope.",
             bad_example: "export async function handle(prompt: string) {\n  const client = new OpenAI();\n  return client.responses.create({ input: prompt });\n}",
             good_example: "const __RIFFTY_CLIENT_1 = new OpenAI();\nexport async function handle(prompt: string) {\n  const client = __RIFFTY_CLIENT_1;\n  return client.responses.create({ input: prompt });\n}",
-            reference_url: Some("https://www.prisma.io/docs/orm/prisma-client/setup-and-configuration/databases-connections#prismaclient-in-long-running-applications"),
+            reference_url: Some(
+                "https://www.prisma.io/docs/orm/prisma-client/setup-and-configuration/databases-connections#prismaclient-in-long-running-applications",
+            ),
         },
         JsTsRuleDoc {
             id: "JSTS-AWAIT-LOOP-001",

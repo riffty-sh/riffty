@@ -33,7 +33,9 @@ pub fn java_fast_rule_catalog() -> &'static [RuleDoc] {
             rationale: "Constructing `new BigDecimal(0.1)` yields `0.1000000000000000055511151231257827021181583404541015625`, causing silent financial/billing drift. `BigDecimal.valueOf(0.1)` uses the canonical decimal string representation.",
             bad_example: "BigDecimal price = new BigDecimal(0.1);",
             good_example: "BigDecimal price = BigDecimal.valueOf(0.1);",
-            reference_url: Some("https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/math/BigDecimal.html#%3Cinit%3E(double)"),
+            reference_url: Some(
+                "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/math/BigDecimal.html#%3Cinit%3E(double)",
+            ),
         },
         RuleDoc {
             id: "JAVA-BOX-001",
@@ -45,7 +47,9 @@ pub fn java_fast_rule_catalog() -> &'static [RuleDoc] {
             rationale: "Primitive wrapper constructors were deprecated for removal in Java 9+ and always allocate a new heap object, bypassing JVM integer/boolean caches and increasing GC pressure.",
             bad_example: "Integer count = new Integer(42);",
             good_example: "Integer count = Integer.valueOf(42);",
-            reference_url: Some("https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Integer.html#%3Cinit%3E(int)"),
+            reference_url: Some(
+                "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Integer.html#%3Cinit%3E(int)",
+            ),
         },
         RuleDoc {
             id: "JAVA-STREAM-001",
@@ -57,7 +61,9 @@ pub fn java_fast_rule_catalog() -> &'static [RuleDoc] {
             rationale: "Collecting a full stream into a temporary `List` only to check emptiness allocates O(N) heap memory and drains the entire pipeline; `.findAny().isEmpty()` short-circuits on the first element with zero list allocation.",
             bad_example: "boolean none = items.stream().filter(Item::isActive).collect(Collectors.toList()).isEmpty();",
             good_example: "boolean none = items.stream().filter(Item::isActive).findAny().isEmpty();",
-            reference_url: Some("https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Stream.html#findAny()"),
+            reference_url: Some(
+                "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Stream.html#findAny()",
+            ),
         },
         RuleDoc {
             id: "JAVA-OBJMAP-001",
@@ -69,7 +75,9 @@ pub fn java_fast_rule_catalog() -> &'static [RuleDoc] {
             rationale: "Each Jackson `ObjectMapper` instantiation initializes reflection caches and serializer/deserializer tables, burning significant CPU and GC memory per request. Hoist stateless instances to `private static final` or inject a shared bean.",
             bad_example: "public String toJson(Order o) throws Exception { return new ObjectMapper().writeValueAsString(o); }",
             good_example: "private static final ObjectMapper MAPPER = new ObjectMapper();\npublic String toJson(Order o) throws Exception { return MAPPER.writeValueAsString(o); }",
-            reference_url: Some("https://fasterxml.github.io/jackson-databind/javadoc/2.18/com/fasterxml/jackson/databind/ObjectMapper.html"),
+            reference_url: Some(
+                "https://fasterxml.github.io/jackson-databind/javadoc/2.18/com/fasterxml/jackson/databind/ObjectMapper.html",
+            ),
         },
         RuleDoc {
             id: "JAVA-HTTP-001",
@@ -81,7 +89,9 @@ pub fn java_fast_rule_catalog() -> &'static [RuleDoc] {
             rationale: "Per-call HTTP clients bypass TCP/TLS connection pooling, spawn internal selector/dispatcher threads, and frequently cause socket/thread exhaustion under production load.",
             bad_example: "public HttpResponse<String> fetch(HttpRequest req) throws Exception { return HttpClient.newHttpClient().send(req, BodyHandlers.ofString()); }",
             good_example: "private static final HttpClient HTTP = HttpClient.newHttpClient();\npublic HttpResponse<String> fetch(HttpRequest req) throws Exception { return HTTP.send(req, BodyHandlers.ofString()); }",
-            reference_url: Some("https://docs.oracle.com/en/java/javase/21/docs/api/java.net.http/java/net/http/HttpClient.html"),
+            reference_url: Some(
+                "https://docs.oracle.com/en/java/javase/21/docs/api/java.net.http/java/net/http/HttpClient.html",
+            ),
         },
         RuleDoc {
             id: "JAVA-REGEX-001",
@@ -93,7 +103,9 @@ pub fn java_fast_rule_catalog() -> &'static [RuleDoc] {
             rationale: "Compiling a constant regex on every loop iteration repeatedly builds NFA/DFA state machines on the heap. Hoist to a `private static final Pattern` constant.",
             bad_example: "for (String s : lines) { if (Pattern.compile(\"^[0-9]+$\").matcher(s).matches()) { ... } }",
             good_example: "private static final Pattern DIGITS = Pattern.compile(\"^[0-9]+$\");\nfor (String s : lines) { if (DIGITS.matcher(s).matches()) { ... } }",
-            reference_url: Some("https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Pattern.html#compile(java.lang.String)"),
+            reference_url: Some(
+                "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Pattern.html#compile(java.lang.String)",
+            ),
         },
         RuleDoc {
             id: "JAVA-STR-001",
@@ -105,7 +117,9 @@ pub fn java_fast_rule_catalog() -> &'static [RuleDoc] {
             rationale: "Repeated `+=` string concatenation inside loops allocates O(N^2) intermediate `String` / `byte[]` buffers; use `StringBuilder` instead.",
             bad_example: "String out = \"\";\nfor (String s : items) { out += \",\" + s; }",
             good_example: "StringBuilder out = new StringBuilder();\nfor (String s : items) { out.append(',').append(s); }",
-            reference_url: Some("https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/StringBuilder.html"),
+            reference_url: Some(
+                "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/StringBuilder.html",
+            ),
         },
         RuleDoc {
             id: "JAVA-LEAK-001",
@@ -117,7 +131,9 @@ pub fn java_fast_rule_catalog() -> &'static [RuleDoc] {
             rationale: "Unlike collection streams, `java.nio.file.Files` streams hold native directory/file handles until `.close()` is called. Failing to wrap them in `try-with-resources` causes `TooManyOpenFiles` production outages.",
             bad_example: "List<Path> paths = Files.walk(root).filter(Files::isRegularFile).toList();",
             good_example: "try (Stream<Path> walk = Files.walk(root)) {\n    List<Path> paths = walk.filter(Files::isRegularFile).toList();\n}",
-            reference_url: Some("https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Files.html#walk(java.nio.file.Path,java.nio.file.FileVisitOption...)"),
+            reference_url: Some(
+                "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Files.html#walk(java.nio.file.Path,java.nio.file.FileVisitOption...)",
+            ),
         },
     ]
 }

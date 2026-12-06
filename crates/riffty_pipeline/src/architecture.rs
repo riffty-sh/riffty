@@ -275,12 +275,7 @@ fn extract_java_fallback_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>
                 ));
             }
         } else {
-            extract_java_fqn_refs_in_line(
-                raw_line,
-                offset,
-                &mut in_block_comment,
-                &mut edges,
-            );
+            extract_java_fqn_refs_in_line(raw_line, offset, &mut in_block_comment, &mut edges);
         }
         offset += line_len;
     }
@@ -368,7 +363,13 @@ fn extract_java_fqn_refs_in_line(
         }
 
         // Potential FQN starts with a lowercase ASCII package segment preceded by a non-identifier char.
-        if b.is_ascii_lowercase() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'$' || bytes[i - 1] == b'.')) {
+        if b.is_ascii_lowercase()
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'$'
+                    || bytes[i - 1] == b'.'))
+        {
             let start = i;
             let mut cursor = i;
             let mut pkg_segments = 0usize;
@@ -376,7 +377,11 @@ fn extract_java_fqn_refs_in_line(
 
             loop {
                 let seg_start = cursor;
-                while cursor < len && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_' || bytes[cursor] == b'$') {
+                while cursor < len
+                    && (bytes[cursor].is_ascii_alphanumeric()
+                        || bytes[cursor] == b'_'
+                        || bytes[cursor] == b'$')
+                {
                     cursor += 1;
                 }
                 if cursor == seg_start {
@@ -494,7 +499,10 @@ mod tests {
             forbid: vec![ArchForbidRule {
                 id: "ARCH-IO-001".to_string(),
                 from: "com.acme.domain.**".to_string(),
-                target: vec!["java.nio.file.Files".to_string(), "com.acme.infra.**".to_string()],
+                target: vec![
+                    "java.nio.file.Files".to_string(),
+                    "com.acme.infra.**".to_string(),
+                ],
                 message: Some("Domain must not access filesystem or infra".to_string()),
             }],
             layers: Vec::new(),
@@ -519,9 +527,17 @@ public class OrderService {
 }
 "#;
 
-        let files = vec![wf(1, "src/main/java/com/acme/domain/order/OrderService.java", java_src)];
+        let files = vec![wf(
+            1,
+            "src/main/java/com/acme/domain/order/OrderService.java",
+            java_src,
+        )];
         let diags = evaluate_workspace_architecture(&cfg, &files, &[]);
-        assert_eq!(diags.len(), 2, "expected exactly 2 FQN violations, got: {diags:#?}");
+        assert_eq!(
+            diags.len(),
+            2,
+            "expected exactly 2 FQN violations, got: {diags:#?}"
+        );
         assert!(diags.iter().all(|d| d.rule_id == "ARCH-IO-001"));
     }
 }

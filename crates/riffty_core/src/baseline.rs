@@ -269,8 +269,9 @@ mod tests {
         let d1 = make_diag("ARCH-IO-001", 0, 27);
         let baseline = BaselineFile::from_diagnostics([("src/A.java", src, &d1)]);
 
-        let out: BaselineFilterOutcome<Diagnostic> =
-            baseline.filter_new(Vec::new(), |d| diagnostic_fingerprint("src/A.java", src, d).0);
+        let out: BaselineFilterOutcome<Diagnostic> = baseline.filter_new(Vec::new(), |d| {
+            diagnostic_fingerprint("src/A.java", src, d).0
+        });
         assert!(out.new_items.is_empty());
         assert_eq!(out.suppressed_count, 0);
         assert_eq!(out.stale_count, 1);

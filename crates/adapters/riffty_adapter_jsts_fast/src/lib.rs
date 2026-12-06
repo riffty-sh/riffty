@@ -49,7 +49,9 @@ pub fn jsts_fast_rule_catalog() -> &'static [JsTsRuleDoc] {
             rationale: "Per IEEE-754 and ECMAScript semantics, `NaN` is never equal to itself. Comparing `x === NaN` silently disables NaN guards and corrupts financial or statistical calculations. Use `Number.isNaN(x)`.",
             bad_example: "if (total === NaN) { return 0; }",
             good_example: "if (Number.isNaN(total)) { return 0; }",
-            reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Number/isNaN"),
+            reference_url: Some(
+                "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Number/isNaN",
+            ),
         },
         JsTsRuleDoc {
             id: "JSTS-CLONE-001",
@@ -61,7 +63,9 @@ pub fn jsts_fast_rule_catalog() -> &'static [JsTsRuleDoc] {
             rationale: "JSON round-tripping allocates two full serialized/parsed representations (high CPU/GC cost) and silently drops `Date`, `Map`, `Set`, `RegExp`, `undefined`, and `BigInt` values. `structuredClone(x)` is native, faster, and preserves rich JS types.",
             bad_example: "const copy = JSON.parse(JSON.stringify(payload));",
             good_example: "const copy = structuredClone(payload);",
-            reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/API/Window/structuredClone"),
+            reference_url: Some(
+                "https://developer.mozilla.org/en-US/docs/Web/API/Window/structuredClone",
+            ),
         },
         JsTsRuleDoc {
             id: "JSTS-REGEX-LOOP-001",
@@ -73,7 +77,9 @@ pub fn jsts_fast_rule_catalog() -> &'static [JsTsRuleDoc] {
             rationale: "Compiling a constant regular expression on every loop iteration wastes CPU and heap allocations. Hoist stateless regexes to a module/outer `const`. Stateful `/g` and `/y` regexes are intentionally skipped to prevent `lastIndex` bugs.",
             bad_example: "for (const line of lines) {\n  if (new RegExp(\"^[0-9]+$\", \"i\").test(line)) { count++; }\n}",
             good_example: "const __RIFFTY_RE_1 = new RegExp(\"^[0-9]+$\", \"i\");\nfor (const line of lines) {\n  if (__RIFFTY_RE_1.test(line)) { count++; }\n}",
-            reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/RegExp"),
+            reference_url: Some(
+                "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/RegExp",
+            ),
         },
         JsTsRuleDoc {
             id: "JSTS-INTL-LOOP-001",
@@ -85,7 +91,9 @@ pub fn jsts_fast_rule_catalog() -> &'static [JsTsRuleDoc] {
             rationale: "Constructing `Intl.DateTimeFormat` or `Intl.NumberFormat` parses ICU locale tables on every iteration (10x–100x slower than reusing a formatter). Hoist constant formatters outside the loop.",
             bad_example: "const labels = dates.map((d) => new Intl.DateTimeFormat(\"en-US\").format(d));",
             good_example: "const __RIFFTY_INTL_1 = new Intl.DateTimeFormat(\"en-US\");\nconst labels = dates.map((d) => __RIFFTY_INTL_1.format(d));",
-            reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/DateTimeFormat"),
+            reference_url: Some(
+                "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/DateTimeFormat",
+            ),
         },
         JsTsRuleDoc {
             id: "JSTS-PROMISE-EXEC-001",
@@ -109,7 +117,9 @@ pub fn jsts_fast_rule_catalog() -> &'static [JsTsRuleDoc] {
             rationale: "Outside a `try { ... }` block, `return await expr` adds an extra microtask tick without catching rejections. Returning `expr` directly preserves async semantics with lower overhead.",
             bad_example: "async function getUser(id: string) {\n  return await fetchUser(id);\n}",
             good_example: "async function getUser(id: string) {\n  return fetchUser(id);\n}",
-            reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/async_function"),
+            reference_url: Some(
+                "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/async_function",
+            ),
         },
     ]
 }

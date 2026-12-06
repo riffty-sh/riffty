@@ -341,17 +341,18 @@ fn collect_yaml_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         let p = entry.path();
         if p.is_dir() {
             collect_yaml_dir(&p, out)?;
-        } else if matches!(
-            p.extension().and_then(|e| e.to_str()),
-            Some("yml" | "yaml")
-        ) {
+        } else if matches!(p.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")) {
             out.push(p);
         }
     }
     Ok(())
 }
 
-fn match_pattern_for_lang(lang: Language, source: &str, pattern: &str) -> Vec<riffty_core::PatternMatch> {
+fn match_pattern_for_lang(
+    lang: Language,
+    source: &str,
+    pattern: &str,
+) -> Vec<riffty_core::PatternMatch> {
     match lang {
         Language::Python => AstGrepAdapter
             .find_matches(source, pattern)
@@ -431,7 +432,10 @@ pub fn test_yaml_paths(paths: &[PathBuf]) -> Result<RuleTestSummary, String> {
                     failures.push(RuleTestFailure {
                         rule_id: spec.id.clone(),
                         case_kind: "must_match".to_string(),
-                        detail: format!("pattern `{}` did not match sample `{}`", spec.pattern, sample),
+                        detail: format!(
+                            "pattern `{}` did not match sample `{}`",
+                            spec.pattern, sample
+                        ),
                     });
                 }
             }
@@ -458,7 +462,10 @@ pub fn test_yaml_paths(paths: &[PathBuf]) -> Result<RuleTestSummary, String> {
                     failures.push(RuleTestFailure {
                         rule_id: spec.id.clone(),
                         case_kind: "must_fix".to_string(),
-                        detail: format!("pattern `{}` did not match input `{}`", spec.pattern, fix_case.input),
+                        detail: format!(
+                            "pattern `{}` did not match input `{}`",
+                            spec.pattern, fix_case.input
+                        ),
                     });
                     continue;
                 }
@@ -466,10 +473,7 @@ pub fn test_yaml_paths(paths: &[PathBuf]) -> Result<RuleTestSummary, String> {
                     failures.push(RuleTestFailure {
                         rule_id: spec.id.clone(),
                         case_kind: "must_fix".to_string(),
-                        detail: format!(
-                            "expected `{}`, got `{}`",
-                            fix_case.expected, pass1_out
-                        ),
+                        detail: format!("expected `{}`, got `{}`", fix_case.expected, pass1_out),
                     });
                     continue;
                 }
@@ -497,7 +501,10 @@ pub fn test_yaml_paths(paths: &[PathBuf]) -> Result<RuleTestSummary, String> {
 }
 
 /// Validates, tests, and compiles Refaster YAML rule packs into an indexed SQLite database.
-pub fn compile_yaml_to_sqlite(paths: &[PathBuf], out_db: &Path) -> Result<CompiledDbSummary, String> {
+pub fn compile_yaml_to_sqlite(
+    paths: &[PathBuf],
+    out_db: &Path,
+) -> Result<CompiledDbSummary, String> {
     let test_summary = test_yaml_paths(paths)?;
     if !test_summary.failures.is_empty() {
         let first = &test_summary.failures[0];
@@ -563,12 +570,11 @@ pub fn compile_yaml_to_sqlite(paths: &[PathBuf], out_db: &Path) -> Result<Compil
     for file in &files {
         let raw_yaml = fs::read_to_string(file)
             .map_err(|e| format!("failed to read `{}`: {e}", file.display()))?;
-        let meta = serde_yaml_ng::from_str::<PackMetaEnvelope>(&raw_yaml).unwrap_or(
-            PackMetaEnvelope {
+        let meta =
+            serde_yaml_ng::from_str::<PackMetaEnvelope>(&raw_yaml).unwrap_or(PackMetaEnvelope {
                 pack: None,
                 requires: PackRequires::default(),
-            },
-        );
+            });
         let specs = RefasterYamlRule::load_specs_from_file(file)?;
         if specs.is_empty() {
             continue;
@@ -781,7 +787,15 @@ pub fn query_sqlite_for_workspace(
 pub fn load_rules_from_sqlite_for_workspace(
     db_path: &Path,
     workspace_root: &Path,
-) -> Result<(Vec<Box<dyn RulePlugin>>, Vec<RefasterYamlRule>, Vec<RefasterYamlRule>, SqliteQueryResult), String> {
+) -> Result<
+    (
+        Vec<Box<dyn RulePlugin>>,
+        Vec<RefasterYamlRule>,
+        Vec<RefasterYamlRule>,
+        SqliteQueryResult,
+    ),
+    String,
+> {
     let query = query_sqlite_for_workspace(db_path, workspace_root)?;
     let mut py_rules: Vec<Box<dyn RulePlugin>> = Vec::new();
     let mut jsts_rules: Vec<RefasterYamlRule> = Vec::new();
@@ -917,7 +931,11 @@ rules:
 
         // 1. Test inline rule cases + idempotency
         let test_res = test_yaml_paths(&[rules_dir.clone()]).unwrap();
-        assert!(test_res.failures.is_empty(), "failures: {:?}", test_res.failures);
+        assert!(
+            test_res.failures.is_empty(),
+            "failures: {:?}",
+            test_res.failures
+        );
         assert_eq!(test_res.rules_checked, 2);
         assert_eq!(test_res.inline_cases_executed, 5);
 

@@ -35,7 +35,9 @@ fn python_builtin_rule_catalog() -> &'static [RuleDoc] {
             rationale: "Type-proven disjoint membership checks (e.g. `int in set[str]`) are dead logic bugs that silently evaluate to `False` at runtime.",
             bad_example: "if user_id in allowed_usernames:  # int in set[str]",
             good_example: "if str(user_id) in allowed_usernames:",
-            reference_url: Some("https://docs.python.org/3/reference/expressions.html#membership-test-operations"),
+            reference_url: Some(
+                "https://docs.python.org/3/reference/expressions.html#membership-test-operations",
+            ),
         },
         RuleDoc {
             id: "RFT-118",
@@ -59,7 +61,9 @@ fn python_builtin_rule_catalog() -> &'static [RuleDoc] {
             rationale: "`np.testing.assert_warns` does not forward `match=` kwargs cleanly and is deprecated in modern NumPy/SciPy test suites.",
             bad_example: "np.testing.assert_warns(RuntimeWarning, fn, arg)",
             good_example: "with pytest.warns(RuntimeWarning):\n    fn(arg)",
-            reference_url: Some("https://docs.pytest.org/en/stable/how-to/capture-warnings.html#warns"),
+            reference_url: Some(
+                "https://docs.pytest.org/en/stable/how-to/capture-warnings.html#warns",
+            ),
         },
         RuleDoc {
             id: "RFT-302",
@@ -71,7 +75,9 @@ fn python_builtin_rule_catalog() -> &'static [RuleDoc] {
             rationale: "SQLAlchemy 2.0 deprecates the legacy `Query` API in favor of typed `select()` statements.",
             bad_example: "rows = session.query(User).all()",
             good_example: "rows = session.scalars(select(User)).all()",
-            reference_url: Some("https://docs.sqlalchemy.org/en/20/changelog/migration_20.html#orm-query-unified-with-core-select"),
+            reference_url: Some(
+                "https://docs.sqlalchemy.org/en/20/changelog/migration_20.html#orm-query-unified-with-core-select",
+            ),
         },
     ]
 }
