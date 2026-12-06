@@ -5,6 +5,7 @@ members = [
     "crates/riffty_infra_core",
     "crates/riffty_ab_core",
     "crates/riffty_verify",
+    "crates/riffty_contract",
     "crates/riffty_pipeline",
     "crates/riffty_rules_builtin",
     "crates/adapters/riffty_adapter_ruff_ast",
@@ -35,6 +36,7 @@ riffty_core = { version = "0.4.2", path = "crates/riffty_core" } # x-release-ple
 riffty_infra_core = { version = "0.4.2", path = "crates/riffty_infra_core" } # x-release-please-version
 riffty_ab_core = { version = "0.4.2", path = "crates/riffty_ab_core" } # x-release-please-version
 riffty_verify = { version = "0.4.2", path = "crates/riffty_verify" } # x-release-please-version
+riffty_contract = { version = "0.4.2", path = "crates/riffty_contract" } # x-release-please-version
 riffty_pipeline = { version = "0.4.2", path = "crates/riffty_pipeline" } # x-release-please-version
 riffty_rules_builtin = { version = "0.4.2", path = "crates/riffty_rules_builtin" } # x-release-please-version
 riffty_adapter_ruff_ast = { version = "0.4.2", path = "crates/adapters/riffty_adapter_ruff_ast" } # x-release-please-version

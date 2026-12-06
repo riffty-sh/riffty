@@ -25,6 +25,8 @@ jobs:
           java-version: "25"
       - name: Run Unified Verification Pipeline (Build/CI Parity)
         run: bash scripts/verify-all.sh
+      - name: Deterministic Component Contract Check (Levels 1-4)
+        run: cargo run -p riffty_cli -- contract check --level 4 .
 
   docker-smoke:
     name: Docker Pre-Hydrated Clean-Room Smoke Test

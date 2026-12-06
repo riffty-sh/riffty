@@ -1,0 +1,129 @@
+{
+  "component_id": "riffty-core",
+  "name": "Riffty Deterministic Remediation & Verification Engine",
+  "version": "0.4.2",
+  "contract_version": "riffty-contract/v1",
+  "core_compatibility": ">=0.4.0, <1.0.0",
+  "interfaces": ["cli", "mcp", "library"],
+  "capabilities": [
+    "remediation.python",
+    "remediation.java",
+    "remediation.jsts",
+    "verification.5gate",
+    "verification.contract_check",
+    "benchmarking.ab",
+    "finops.efficiency",
+    "mcp.diff_review"
+  ],
+  "dependencies": [],
+  "optional_dependencies": [
+    { "id": "riffty-cloud", "version_range": ">=0.1.0" }
+  ],
+  "runtime": {
+    "language": "rust",
+    "min_version": "1.85",
+    "required_binaries": []
+  },
+  "io_schemas": {
+    "wire_contracts": [
+      "code.static_check.v1",
+      "perf.alloc.v1",
+      "security.license_sbom.v1",
+      "riffty-contract/v1"
+    ]
+  },
+  "cli_commands": [
+    {
+      "name": "riffty doctor",
+      "description": "Inspect workspace root, config, and Tier 1/2 readiness",
+      "probe_cmd": "./target/debug/riffty doctor --format json .",
+      "expected_exit_code": 0,
+      "expect_json": true,
+      "required_json_keys": ["workspace_root"],
+      "timeout_ms": 10000
+    },
+    {
+      "name": "riffty contract schema",
+      "description": "Print contract verification standard schema metadata",
+      "probe_cmd": "./target/debug/riffty contract schema",
+      "expected_exit_code": 0,
+      "expect_json": true,
+      "required_json_keys": ["supported_contract_version", "exit_codes"],
+      "timeout_ms": 5000
+    },
+    {
+      "name": "riffty check",
+      "description": "Run deterministic multi-language checks and optional safe fixes",
+      "probe_cmd": "./target/debug/riffty check --help",
+      "expected_exit_code": 0,
+      "expect_json": false,
+      "timeout_ms": 5000
+    },
+    {
+      "name": "riffty verify",
+      "description": "Run 5-gate deterministic issue verification",
+      "probe_cmd": "./target/debug/riffty verify --help",
+      "expected_exit_code": 0,
+      "expect_json": false,
+      "timeout_ms": 5000
+    }
+  ],
+  "exit_codes": {
+    "0": "success / PASS",
+    "1": "diagnostics or contract violations found / FAIL",
+    "2": "incomplete verification or CLI usage/config error",
+    "3": "blocked execution or unreadable contract manifest"
+  },
+  "execution_requirements": {
+    "standalone": true,
+    "network_required": false,
+    "cloud_required": false,
+    "artifact_paths": ["target/debug/riffty", "target/debug/riffty-ab"],
+    "init_check_cmd": "./target/debug/riffty --version"
+  },
+  "resource_requirements": {
+    "min_memory_mb": 128,
+    "max_timeout_ms": 60000
+  },
+  "security_requirements": {
+    "fail_closed": true,
+    "trust_boundaries": ["local-workspace-fs", "sha256-verified-sidecar"],
+    "secret_free_manifests": true,
+    "authz_enforced": false
+  },
+  "permissions": ["fs:read", "fs:write:workspace_scoped", "process:spawn:verified_sidecar"],
+  "external_integrations": ["prometheus", "opencost", "kubernetes-hpa", "mcp-stdio"],
+  "health_check": {
+    "command": "./target/debug/riffty --version",
+    "timeout_ms": 5000
+  },
+  "cancellation_timeout": {
+    "supports_sigterm": true,
+    "default_timeout_ms": 15000,
+    "cancel_probe_cmd": "./target/debug/riffty --version"
+  },
+  "idempotency": {
+    "guaranteed": true,
+    "notes": "Fixpoint convergence guarantees idempotent second check pass"
+  },
+  "evidence_format": {
+    "format": "json+sarif+sha256",
+    "sha256_attested": true
+  },
+  "license": {
+    "spdx": "MIT",
+    "distribution": "open-source",
+    "license_file": "LICENSE"
+  },
+  "packaging": {
+    "ecosystem": "cargo",
+    "package_name": "riffty_cli",
+    "manifest_file": "Cargo.toml",
+    "repository": "https://github.com/riffty-sh/riffty"
+  },
+  "lifecycle_status": "active",
+  "docs": {
+    "readme": "README.md",
+    "references": ["CHANGELOG.md", "SECURITY.md", "CONTRIBUTING.md"]
+  }
+}

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 mod commands;
 mod config;
+mod contract_cmd;
 mod infra_cmd;
 mod plugin_cmd;
 mod sarif;
@@ -71,6 +72,8 @@ enum Commands {
     Rules(RulesArgs),
     /// Deterministically verify whether a candidate issue is a real production bug (5-gate workflow)
     Verify(verify_cmd::VerifyArgs),
+    /// Deterministically validate component contracts (`check`, `snapshot`, `schema`)
+    Contract(contract_cmd::ContractArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -396,6 +399,7 @@ async fn main() -> ExitCode {
             }
         },
         Commands::Verify(args) => verify_cmd::run_verify(args),
+        Commands::Contract(args) => contract_cmd::run_contract(args),
         Commands::Rules(args) => match args.command {
             RulesCommand::Validate { paths } => match validate_yaml_paths(&paths) {
                 Ok((count, issues)) => {
@@ -424,7 +428,10 @@ async fn main() -> ExitCode {
                 out_dir,
             } => {
                 if let Err(err) = std::fs::create_dir_all(&out_dir) {
-                    eprintln!("riffty rules new error: failed to create `{}`: {err}", out_dir.display());
+                    eprintln!(
+                        "riffty rules new error: failed to create `{}`: {err}",
+                        out_dir.display()
+                    );
                     return ExitCode::from(2);
                 }
                 let file_path = out_dir.join(format!("{slug}.yml"));
@@ -432,11 +439,17 @@ async fn main() -> ExitCode {
                 match std::fs::write(&file_path, content) {
                     Ok(()) => {
                         println!("Created {}", file_path.display());
-                        println!("Run `riffty rules test {}` to verify inline tests.", file_path.display());
+                        println!(
+                            "Run `riffty rules test {}` to verify inline tests.",
+                            file_path.display()
+                        );
                         ExitCode::SUCCESS
                     }
                     Err(err) => {
-                        eprintln!("riffty rules new error: failed to write `{}`: {err}", file_path.display());
+                        eprintln!(
+                            "riffty rules new error: failed to write `{}`: {err}",
+                            file_path.display()
+                        );
                         ExitCode::from(2)
                     }
                 }

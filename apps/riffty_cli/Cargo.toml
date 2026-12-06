@@ -26,6 +26,7 @@ riffty_mcp.workspace = true
 riffty_pipeline.workspace = true
 riffty_rules_builtin.workspace = true
 riffty_verify.workspace = true
+riffty_contract.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -72,6 +72,8 @@ cargo install --git https://github.com/riffty-sh/riffty --tag v0.4.2 riffty_cli 
   - `riffty efficiency analyze`: operates in **`CoreOnly`** mode (zero external infra) or **`Connected`** mode (Prometheus cumulative CPU/memory + K8s HPA + OpenCost allocation with explicit `__idle__` & shared overhead separation).
 - **Deterministic 5-Gate Issue Verification (`riffty verify`, `riffty_verify`):**
   - Verifies whether a candidate finding (from an LLM audit or static scan) is a real production bug across 5 deterministic gates: production reachability (`src/main` vs. tests/benchmarks), target-runtime applicability (`pom.xml`/`build.gradle`/`pyproject.toml`/`package.json`), finite real-domain hazard checks (enums & `switch` tables), Anti-Potemkin `FAIL → riffty --fix → PASS` reproduction, and upstream regression test execution — outputting structured `P0`/`P1`/`P2`/`REJECT` verdicts (`--format text|json`, `--restore`, `--strict`).
+- **Deterministic Component Contract Verification (`riffty contract check`, `riffty_contract`):**
+  - Validates platform components against the versioned `riffty-contract/v1` specification across 5 verification levels (Static, Build/Package, Executable Probes with timeout enforcement, Platform Integration, and Security/Baseline Compatibility) with fail-closed verdicts (`PASS`/`FAIL`/`INCOMPLETE`/`BLOCKED`), stable exit codes (`0`/`1`/`2`/`3`), and deterministic SHA-256 attestations (`riffty contract check`, `riffty contract snapshot`, `riffty contract schema`).
 - **MCP Diff Reviewer (`riffty mcp`):**
   - Exposes `riffty_review_changes` over stdio JSON-RPC (`rmcp`) with `git diff` scoping and reverse-dependent blast-radius analysis.
 

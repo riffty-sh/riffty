@@ -1984,6 +1984,7 @@ dependencies = [
  "riffty_adapter_ruff_ast",
  "riffty_adapter_tsrs",
  "riffty_adapter_ty",
+ "riffty_contract",
  "riffty_core",
  "riffty_infra_core",
  "riffty_mcp",
@@ -2016,6 +2017,16 @@ dependencies = [
  "riffty_pipeline",
  "riffty_rules_builtin",
  "serde_json",
+]
+
+[[package]]
+name = "riffty_contract"
+version = "0.4.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
 ]
 
 [[package]]

@@ -172,3 +172,27 @@ fn java_sidecar_sha256_verifier_fails_closed_on_mismatch() {
     .expect_err("SHA-256 mismatch must fail closed");
     assert!(err.contains("SHA-256 mismatch"));
 }
+
+#[test]
+fn hexagonal_boundary_riffty_contract_is_pure() {
+    let manifest = fs::read_to_string(workspace_root().join("crates/riffty_contract/Cargo.toml"))
+        .expect("read riffty_contract Cargo.toml");
+    let deps = dependencies_section(&manifest);
+    for forbidden in [
+        "ureq",
+        "reqwest",
+        "tokio",
+        "clap",
+        "ruff_",
+        "ty_",
+        "oxc_",
+        "tsrs_",
+        "ast-grep",
+        "riffty_adapter_",
+    ] {
+        assert!(
+            !deps.contains(forbidden),
+            "riffty_contract MUST remain pure (found forbidden dependency `{forbidden}`)"
+        );
+    }
+}
