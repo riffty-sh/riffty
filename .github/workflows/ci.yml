@@ -19,14 +19,15 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "25"
       - name: 3-Tier Fail-Closed License Gate (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: check licenses bans sources
+          command: check
+          arguments: licenses bans sources
       - name: Run Unified Verification Pipeline (Build/CI Parity)
         run: bash scripts/verify-all.sh
       - name: Deterministic Component Contract Check (Levels 1-4)
