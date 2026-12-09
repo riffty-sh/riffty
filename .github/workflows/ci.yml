@@ -27,7 +27,7 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
-          arguments: licenses bans sources
+          command-arguments: licenses bans sources
       - name: Run Unified Verification Pipeline (Build/CI Parity)
         run: bash scripts/verify-all.sh
       - name: Deterministic Component Contract Check (Levels 1-4)
