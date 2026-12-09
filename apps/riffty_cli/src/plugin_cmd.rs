@@ -100,7 +100,10 @@ pub fn run_plugin(args: PluginArgs) -> Result<(), String> {
         }
         PluginSubcommand::Clean => {
             match clean_java_sidecar_cache()? {
-                Some(removed) => println!("Removed cached language runtime sidecars at {}", removed.display()),
+                Some(removed) => println!(
+                    "Removed cached language runtime sidecars at {}",
+                    removed.display()
+                ),
                 None => println!("No cached language runtime sidecars to remove."),
             }
             Ok(())

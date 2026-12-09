@@ -94,6 +94,7 @@ const fn default_priority() -> i32 {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 enum YamlDocument {
     Envelope {
         #[serde(default)]
@@ -1091,11 +1092,11 @@ impl RulePlugin for RefasterYamlRule {
 
 fn format_audit_card_message(spec: &RefasterRuleSpec, base_message: &str) -> String {
     let mut out = base_message.to_string();
-    if let Some(ref reason) = spec.manual_reason {
-        if !reason.trim().is_empty() {
-            out.push_str("\n  Why Manual:  ");
-            out.push_str(reason.trim());
-        }
+    if let Some(ref reason) = spec.manual_reason
+        && !reason.trim().is_empty()
+    {
+        out.push_str("\n  Why Manual:  ");
+        out.push_str(reason.trim());
     }
     if !spec.checklist.is_empty() {
         out.push_str("\n  Dev Checks:");
@@ -1103,11 +1104,11 @@ fn format_audit_card_message(spec: &RefasterRuleSpec, base_message: &str) -> Str
             out.push_str(&format!("\n               [{}] {}", idx + 1, item.trim()));
         }
     }
-    if let Some(ref url) = spec.reference_url {
-        if !url.trim().is_empty() {
-            out.push_str("\n  Reference:   ");
-            out.push_str(url.trim());
-        }
+    if let Some(ref url) = spec.reference_url
+        && !url.trim().is_empty()
+    {
+        out.push_str("\n  Reference:   ");
+        out.push_str(url.trim());
     }
     out
 }

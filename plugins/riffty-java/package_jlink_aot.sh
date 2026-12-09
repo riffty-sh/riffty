@@ -29,6 +29,23 @@ JDK25_BIN="$(resolve_jdk25_bin)" || {
   exit 1
 }
 
+# Fail-closed JDK vendor check (GPLv2+CPE OpenJDK only — reject commercial Oracle JDK)
+JDK25_HOME="$(cd "$JDK25_BIN/.." && pwd)"
+if [[ ! -f "$JDK25_HOME/release" ]]; then
+  echo "ERROR: Missing $JDK25_HOME/release metadata; cannot verify OpenJDK GPLv2+CPE vendor." >&2
+  exit 1
+fi
+JDK_IMPLEMENTOR="$(grep -E '^IMPLEMENTOR=' "$JDK25_HOME/release" | head -n 1 | cut -d= -f2- | tr -d '"')"
+case "$JDK_IMPLEMENTOR" in
+  *"Eclipse Adoptium"*|*"Homebrew"*|*"OpenJDK"*|*"AdoptOpenJDK"*|*"Amazon"*|*"Azul"*|*"BellSoft"*|*"Microsoft"*|*"Red Hat"*|*"Ubuntu"*|*"Debian"*)
+    echo "Verified redistributable OpenJDK GPLv2+CPE vendor: $JDK_IMPLEMENTOR"
+    ;;
+  *)
+    echo "ERROR: Refusing to bundle unapproved/commercial JDK vendor '$JDK_IMPLEMENTOR'. Use Eclipse Temurin or OpenJDK." >&2
+    exit 1
+    ;;
+esac
+
 # 1. Build runner JAR + SHA-256 (reuse prebuilt JAR if SKIP_JAR_BUILD=1)
 if [[ "${SKIP_JAR_BUILD:-0}" != "1" ]] || [[ ! -f dist/riffty-java-runner.jar ]]; then
   bash "$SCRIPT_DIR/build.sh"
@@ -43,6 +60,14 @@ rm -rf dist/runtime dist/riffty-java.aot dist/riffty-java.aot.sha256
   --no-header-files \
   --compress=zip-6 \
   --output dist/runtime
+
+# Fail-closed GPLv2+CPE legal notice verification
+for req_notice in "dist/runtime/legal/java.base/LICENSE" "dist/runtime/legal/java.base/ASSEMBLY_EXCEPTION"; do
+  if [[ ! -f "$req_notice" ]]; then
+    echo "ERROR: Bundled jlink runtime missing required OpenJDK GPLv2+CPE notice: $req_notice" >&2
+    exit 1
+  fi
+done
 
 echo "Built minimal jlink JDK 25 runtime ($(du -sh dist/runtime | awk '{print $1}'))"
 

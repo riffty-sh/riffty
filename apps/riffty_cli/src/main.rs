@@ -48,7 +48,7 @@ use serde::Serialize;
     name = "riffty",
     version,
     about = "Deterministic polyglot (Python, JS/TS & Java) bug detector, verification engine & surgical byte-offset remediator",
-    after_help = "Secondary Modules (run `riffty <module> --help` for details):\n  runtime, rules, verify, contract, explain, spec, e2e, govern,\n  review (craft|board), rsi, ledger, replay, ab, efficiency, infra, report"
+    after_help = "Secondary Modules (run `riffty <module> --help` for details):\n  OSS (Apache-2.0): runtime, rules, verify, contract, explain, spec, e2e, govern, review (craft|board), ab, efficiency, infra, report\n  External Drivers (handover.v1 / optional Commercial): ledger, replay (riffty-orchestrator), rsi (riffty-cloud)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -60,11 +60,11 @@ enum Commands {
     // === 7 Primary Task Verbs (visible in root `--help`) ===
     /// Analyze Python, JS/TS, and Java files and optionally apply deterministic byte-offset fixes
     Check(CheckArgs),
-    /// Run bounded autonomous solve loop via verified out-of-repo `~/.riffty/plugins.lock`
+    /// [handover.v1 driver: riffty-orchestrator (Commercial)] Run bounded autonomous solve loop via `~/.riffty/plugins.lock`
     Solve(SolveArgs),
-    /// Approve a pending human escalation / seal gate (`AWAITING_HUMAN_SEAL` / `ESCALATE`)
+    /// [handover.v1 driver: riffty-orchestrator (Commercial)] Approve a pending human escalation / seal gate (`AWAITING_HUMAN_SEAL` / `ESCALATE`)
     Approve(ApproveArgs),
-    /// Resume a paused deterministic pipeline after human approval or Ed25519 seal
+    /// [handover.v1 driver: riffty-orchestrator (Commercial)] Resume a paused deterministic pipeline after human approval or Ed25519 seal
     Resume(PassthroughArgs),
     /// Show active pipeline state, language runtimes, and `~/.riffty/plugins.lock` trust status
     Status(StatusArgs),
@@ -107,13 +107,13 @@ enum Commands {
     /// Complementary two-layer review (`craft` 10 specialists | `board` 9 C-Levels + CEO)
     #[command(hide = true)]
     Review(ReviewArgs),
-    /// Recursive Skill & System Improvement discovery and isolated verification (`riffty-cloud`)
+    /// [Commercial: riffty-cloud] Recursive Skill & System Improvement discovery and isolated verification
     #[command(hide = true)]
     Rsi(PassthroughArgs),
-    /// Inspect immutable hash-chained audit ledger events
+    /// [handover.v1 driver: riffty-orchestrator] Inspect immutable hash-chained audit ledger events
     #[command(hide = true)]
     Ledger(PassthroughArgs),
-    /// Deterministic Flight Recorder offline replay (`riffter replay`)
+    /// [handover.v1 driver: riffty-orchestrator (Commercial)] Deterministic Flight Recorder offline replay
     #[command(hide = true)]
     Replay(PassthroughArgs),
     /// Empirical alternating AB/BA comparative benchmarking (`riffty-ab`)
@@ -571,12 +571,9 @@ async fn main() -> ExitCode {
                 args.api_key_env.as_deref(),
             )
         }
-        Commands::Resume(args) => dispatcher::dispatch_locked_plugin(
-            "resume",
-            &args.args,
-            &args.workspace,
-            None,
-        ),
+        Commands::Resume(args) => {
+            dispatcher::dispatch_locked_plugin("resume", &args.args, &args.workspace, None)
+        }
         Commands::Approve(args) => {
             let ws_root = WorkspaceResolver::resolve(&args.repo).root;
             let tty_verified = std::io::stdin().is_terminal();
@@ -615,33 +612,39 @@ async fn main() -> ExitCode {
             println!(
                 "  state_dir:    {} ({})",
                 state_dir.display(),
-                if state_dir.is_dir() { "present" } else { "not initialized" }
+                if state_dir.is_dir() {
+                    "present"
+                } else {
+                    "not initialized"
+                }
             );
             let mut lock_ok = true;
             match dispatcher::default_lockfile_path() {
-                Ok(lock_path) => match dispatcher::verify_all_locked_plugins(&lock_path, &ws_root) {
-                    Ok((verified, failures)) => {
-                        if failures.is_empty() {
-                            println!(
-                                "  plugins.lock: {} ({verified} pinned binary/binaries SHA-256 verified out-of-repo)",
-                                lock_path.display()
-                            );
-                        } else {
-                            lock_ok = false;
-                            println!(
-                                "  plugins.lock: INTEGRITY_FAILURE ({verified} verified, {} failed)",
-                                failures.len()
-                            );
-                            for f in failures {
-                                eprintln!("    - {f}");
+                Ok(lock_path) => {
+                    match dispatcher::verify_all_locked_plugins(&lock_path, &ws_root) {
+                        Ok((verified, failures)) => {
+                            if failures.is_empty() {
+                                println!(
+                                    "  plugins.lock: {} ({verified} pinned binary/binaries SHA-256 verified out-of-repo)",
+                                    lock_path.display()
+                                );
+                            } else {
+                                lock_ok = false;
+                                println!(
+                                    "  plugins.lock: INTEGRITY_FAILURE ({verified} verified, {} failed)",
+                                    failures.len()
+                                );
+                                for f in failures {
+                                    eprintln!("    - {f}");
+                                }
                             }
                         }
+                        Err(err) => {
+                            lock_ok = false;
+                            println!("  plugins.lock: UNVERIFIED ({err})");
+                        }
                     }
-                    Err(err) => {
-                        lock_ok = false;
-                        println!("  plugins.lock: UNVERIFIED ({err})");
-                    }
-                },
+                }
                 Err(err) => {
                     lock_ok = false;
                     println!("  plugins.lock: UNAVAILABLE ({err})");
@@ -656,24 +659,15 @@ async fn main() -> ExitCode {
                 ExitCode::from(dispatcher::EXIT_REJECT)
             }
         }
-        Commands::Spec(args) => dispatcher::dispatch_locked_plugin(
-            "spec",
-            &args.args,
-            &args.workspace,
-            None,
-        ),
-        Commands::E2e(args) => dispatcher::dispatch_locked_plugin(
-            "e2e",
-            &args.args,
-            &args.workspace,
-            None,
-        ),
-        Commands::Govern(args) => dispatcher::dispatch_locked_plugin(
-            "govern",
-            &args.args,
-            &args.workspace,
-            None,
-        ),
+        Commands::Spec(args) => {
+            dispatcher::dispatch_locked_plugin("spec", &args.args, &args.workspace, None)
+        }
+        Commands::E2e(args) => {
+            dispatcher::dispatch_locked_plugin("e2e", &args.args, &args.workspace, None)
+        }
+        Commands::Govern(args) => {
+            dispatcher::dispatch_locked_plugin("govern", &args.args, &args.workspace, None)
+        }
         Commands::Review(args) => {
             let (layer, workspace, scope, format, out_dir, extra_args) = match args.layer {
                 ReviewLayerCommand::Craft {
@@ -711,30 +705,18 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Rsi(args) => dispatcher::dispatch_locked_plugin(
-            "rsi",
-            &args.args,
-            &args.workspace,
-            None,
-        ),
-        Commands::Ledger(args) => dispatcher::dispatch_locked_plugin(
-            "ledger",
-            &args.args,
-            &args.workspace,
-            None,
-        ),
-        Commands::Replay(args) => dispatcher::dispatch_locked_plugin(
-            "replay",
-            &args.args,
-            &args.workspace,
-            None,
-        ),
-        Commands::Ab(args) => dispatcher::dispatch_locked_plugin(
-            "ab",
-            &args.args,
-            &args.workspace,
-            None,
-        ),
+        Commands::Rsi(args) => {
+            dispatcher::dispatch_locked_plugin("rsi", &args.args, &args.workspace, None)
+        }
+        Commands::Ledger(args) => {
+            dispatcher::dispatch_locked_plugin("ledger", &args.args, &args.workspace, None)
+        }
+        Commands::Replay(args) => {
+            dispatcher::dispatch_locked_plugin("replay", &args.args, &args.workspace, None)
+        }
+        Commands::Ab(args) => {
+            dispatcher::dispatch_locked_plugin("ab", &args.args, &args.workspace, None)
+        }
         Commands::Report(args) => liturgy_report::run_report(args),
         Commands::Verify(args) => verify_cmd::run_verify(args),
         Commands::Contract(args) => contract_cmd::run_contract(args),
@@ -1465,7 +1447,14 @@ fn run_test_metrics_ast(root: &Path) -> Result<bool, String> {
     fn is_ignored_dir(name: &str) -> bool {
         matches!(
             name,
-            ".git" | "node_modules" | "target" | ".venv" | ".riffter" | ".riffty" | "dist" | "build"
+            ".git"
+                | "node_modules"
+                | "target"
+                | ".venv"
+                | ".riffter"
+                | ".riffty"
+                | "dist"
+                | "build"
         )
     }
 
@@ -1977,8 +1966,9 @@ fn validate_and_persist_approval_strict(
         seal_sha256,
         seal_sig_sha256,
     };
-    let mut payload = serde_json::to_string_pretty(&record)
-        .map_err(|e| ApproveError::Reject(format!("REJECT: Failed serializing approval proof: {e}")))?;
+    let mut payload = serde_json::to_string_pretty(&record).map_err(|e| {
+        ApproveError::Reject(format!("REJECT: Failed serializing approval proof: {e}"))
+    })?;
     payload.push('\n');
 
     let tmp_name = format!(
@@ -2006,11 +1996,15 @@ fn validate_and_persist_approval_strict(
         })?;
         f.write_all(payload.as_bytes()).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
-            ApproveError::Reject(format!("REJECT: Failed writing temporary approval proof: {e}"))
+            ApproveError::Reject(format!(
+                "REJECT: Failed writing temporary approval proof: {e}"
+            ))
         })?;
         f.sync_all().map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
-            ApproveError::Reject(format!("REJECT: Failed syncing temporary approval proof: {e}"))
+            ApproveError::Reject(format!(
+                "REJECT: Failed syncing temporary approval proof: {e}"
+            ))
         })?;
     }
     #[cfg(unix)]
@@ -2160,7 +2154,11 @@ mod approve_tests {
             parsed["state_sha256"],
             liturgy_report::sha256_hex_bytes(state_payload.as_bytes())
         );
-        assert!(parsed["approved_by"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            parsed["approved_by"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
         assert!(
             parsed["approved_at_utc"]
                 .as_str()
@@ -2219,12 +2217,16 @@ mod approve_tests {
             );
         }
         assert!(
-            !ws.join(".riffty/state/approvals/run-stage3-agent.json").exists(),
+            !ws.join(".riffty/state/approvals/run-stage3-agent.json")
+                .exists(),
             "must not persist approval proof for disallowed principal"
         );
 
         // Valid `user:` namespace (case-insensitive) and valid bare username succeed
-        assert_eq!(validate_human_principal("user:alice.smith-1_2@corp.com").unwrap(), "user:alice.smith-1_2@corp.com");
+        assert_eq!(
+            validate_human_principal("user:alice.smith-1_2@corp.com").unwrap(),
+            "user:alice.smith-1_2@corp.com"
+        );
         assert_eq!(validate_human_principal("USER:bob").unwrap(), "user:bob");
         assert_eq!(validate_human_principal("alice").unwrap(), "alice");
 
@@ -2240,7 +2242,13 @@ mod approve_tests {
         );
         assert_eq!(
             build_approve_resume_forward_args(&ws, "run-42", true),
-            vec!["--repo", "/tmp/example-repo", "--resume", "run-42", "--strict"]
+            vec![
+                "--repo",
+                "/tmp/example-repo",
+                "--resume",
+                "run-42",
+                "--strict"
+            ]
         );
     }
 
@@ -2320,8 +2328,16 @@ mod approve_tests {
             serde_json::from_str(&std::fs::read_to_string(&proof_path).unwrap()).unwrap();
         assert_eq!(parsed["strict_mode"], true);
         assert_eq!(parsed["approved_by"], "alice");
-        assert!(parsed["seal_sha256"].as_str().is_some_and(|s| s.len() == 64));
-        assert!(parsed["seal_sig_sha256"].as_str().is_some_and(|s| s.len() == 64));
+        assert!(
+            parsed["seal_sha256"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64)
+        );
+        assert!(
+            parsed["seal_sig_sha256"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64)
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&outside_keys);
@@ -2352,7 +2368,8 @@ mod approve_tests {
             err.message()
         );
         assert!(
-            !ws.join(".riffty/state/approvals/run-evil-001.json").exists(),
+            !ws.join(".riffty/state/approvals/run-evil-001.json")
+                .exists(),
             "must not write approval proof when state.json escapes workspace"
         );
 
@@ -2432,18 +2449,26 @@ mod approve_tests {
             .collect();
         assert_eq!(
             visible,
-            vec!["check", "solve", "approve", "resume", "status", "doctor", "mcp"]
+            vec![
+                "check", "solve", "approve", "resume", "status", "doctor", "mcp"
+            ]
         );
         let replay_sc = cmd
             .get_subcommands()
             .find(|sc| sc.get_name() == "replay")
             .expect("hidden replay subcommand must be registered");
-        assert!(replay_sc.is_hide_set(), "replay must stay hidden from root --help");
+        assert!(
+            replay_sc.is_hide_set(),
+            "replay must stay hidden from root --help"
+        );
         let review_sc = cmd
             .get_subcommands()
             .find(|sc| sc.get_name() == "review")
             .expect("hidden review subcommand must be registered");
-        assert!(review_sc.is_hide_set(), "review must stay hidden from root --help");
+        assert!(
+            review_sc.is_hide_set(),
+            "review must stay hidden from root --help"
+        );
     }
 
     #[test]

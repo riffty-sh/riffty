@@ -1330,7 +1330,9 @@ fn cli_root_help_stays_at_seven_primary_verbs_and_lists_report_as_secondary() {
 
     assert_eq!(
         primary_verbs,
-        vec!["check", "solve", "approve", "resume", "status", "doctor", "mcp"],
+        vec![
+            "check", "solve", "approve", "resume", "status", "doctor", "mcp"
+        ],
         "root --help must stay strictly at the 7 primary task verbs:\n{stdout}"
     );
     assert!(
@@ -1454,7 +1456,10 @@ fn cli_report_generates_verified_sha256_artifacts_and_fails_closed_on_malformed_
     assert_eq!(parsed["stage"], "stage-2-hardening");
     assert_eq!(parsed["overall_status"], "PASS");
     assert_eq!(parsed["memory_summary"]["entry_count"], 1);
-    assert_eq!(parsed["memory_summary"]["rsi_candidates"][0], "rule:cwd-guard");
+    assert_eq!(
+        parsed["memory_summary"]["rsi_candidates"][0],
+        "rule:cwd-guard"
+    );
 
     let md = String::from_utf8(report_md_bytes).unwrap();
     assert!(md.contains("stage-2-hardening"));
@@ -1569,7 +1574,11 @@ fn cli_solve_forwards_api_key_env_in_argv_and_env_and_rejects_disallowed_secret(
 
     let mut hasher = Sha256::new();
     hasher.update(script.as_bytes());
-    let sha: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let sha: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
 
     let lock_path = outside.join("plugins.lock");
     let lock_toml = format!(

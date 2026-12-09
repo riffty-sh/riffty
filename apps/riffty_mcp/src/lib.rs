@@ -666,7 +666,10 @@ message = "Domain layer must not import Prisma."
             .expect("riffty_review_capabilities must be registered");
         assert_eq!(caps_tool.name, REVIEW_CAPABILITIES_TOOL_NAME);
         assert_eq!(
-            caps_tool.annotations.as_ref().and_then(|a| a.read_only_hint),
+            caps_tool
+                .annotations
+                .as_ref()
+                .and_then(|a| a.read_only_hint),
             Some(true)
         );
 
@@ -676,7 +679,12 @@ message = "Domain layer must not import Prisma."
         assert_eq!(payload["layers"]["craft"]["cli"], "riffty review craft");
         assert_eq!(
             payload["layers"]["craft"]["allowed_scopes"],
-            serde_json::json!(["architecture", "implementation", "release", "product-strategy"])
+            serde_json::json!([
+                "architecture",
+                "implementation",
+                "release",
+                "product-strategy"
+            ])
         );
         assert_eq!(
             payload["layers"]["craft"]["verdicts"],
@@ -685,7 +693,12 @@ message = "Domain layer must not import Prisma."
         assert_eq!(payload["layers"]["board"]["cli"], "riffty review board");
         assert_eq!(
             payload["layers"]["board"]["allowed_scopes"],
-            serde_json::json!(["architecture", "implementation", "release", "product-strategy"])
+            serde_json::json!([
+                "architecture",
+                "implementation",
+                "release",
+                "product-strategy"
+            ])
         );
 
         // Empty or absent arguments succeed; non-empty unknown arguments MUST be rejected fail-closed

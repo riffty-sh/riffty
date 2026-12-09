@@ -343,11 +343,7 @@ fn count_python_ast(source: &str) -> TestIntegrityCounts {
             // Bare decorator without call parens, e.g. `@pytest.mark.skip`, `@skip`, `@mark.skip`
             if matches!(
                 trimmed,
-                "pytest.mark.skip"
-                    | "pytest.mark.xfail"
-                    | "mark.skip"
-                    | "unittest.skip"
-                    | "skip"
+                "pytest.mark.skip" | "pytest.mark.xfail" | "mark.skip" | "unittest.skip" | "skip"
             ) {
                 counts.skips += 1;
             }
@@ -363,20 +359,20 @@ fn count_java_ast(source: &str) -> TestIntegrityCounts {
         let kind = node.kind();
         if kind == "assert_statement" {
             counts.assertions += 1;
-        } else if kind == "method_invocation" {
-            if let Some(name_node) = node.field("name") {
-                let name = name_node.text();
-                if name.starts_with("assert") || name.as_ref() == "fail" {
-                    counts.assertions += 1;
-                }
+        } else if kind == "method_invocation"
+            && let Some(name_node) = node.field("name")
+        {
+            let name = name_node.text();
+            if name.starts_with("assert") || name.as_ref() == "fail" {
+                counts.assertions += 1;
             }
-        } else if kind == "marker_annotation" || kind == "annotation" {
-            if let Some(name_node) = node.field("name") {
-                let name = name_node.text();
-                let simple = name.rsplit('.').next().unwrap_or(name.as_ref());
-                if simple == "Disabled" || simple == "Ignore" {
-                    counts.skips += 1;
-                }
+        } else if (kind == "marker_annotation" || kind == "annotation")
+            && let Some(name_node) = node.field("name")
+        {
+            let name = name_node.text();
+            let simple = name.rsplit('.').next().unwrap_or(name.as_ref());
+            if simple == "Disabled" || simple == "Ignore" {
+                counts.skips += 1;
             }
         }
     }

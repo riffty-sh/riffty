@@ -211,22 +211,22 @@ pub fn detect_workspace_dependencies(workspace_root: &Path) -> WorkspaceManifest
 
     for dir in candidate_dirs {
         let pom = dir.join("pom.xml");
-        if pom.is_file() {
-            if let Ok(content) = fs::read_to_string(&pom) {
-                parse_maven_pom_deps(&content, &mut manifest.maven_deps);
-            }
+        if pom.is_file()
+            && let Ok(content) = fs::read_to_string(&pom)
+        {
+            parse_maven_pom_deps(&content, &mut manifest.maven_deps);
         }
         let pkg = dir.join("package.json");
-        if pkg.is_file() {
-            if let Ok(content) = fs::read_to_string(&pkg) {
-                parse_package_json_deps(&content, &mut manifest.npm_deps);
-            }
+        if pkg.is_file()
+            && let Ok(content) = fs::read_to_string(&pkg)
+        {
+            parse_package_json_deps(&content, &mut manifest.npm_deps);
         }
         let pyproj = dir.join("pyproject.toml");
-        if pyproj.is_file() {
-            if let Ok(content) = fs::read_to_string(&pyproj) {
-                parse_pyproject_deps(&content, &mut manifest.pypi_deps);
-            }
+        if pyproj.is_file()
+            && let Ok(content) = fs::read_to_string(&pyproj)
+        {
+            parse_pyproject_deps(&content, &mut manifest.pypi_deps);
         }
     }
 
@@ -247,10 +247,10 @@ fn parse_maven_pom_deps(xml: &str, out: &mut BTreeSet<String>) {
             if let (Some(g), Some(a)) = (
                 extract_xml_tag(block, "groupId"),
                 extract_xml_tag(block, "artifactId"),
-            ) {
-                if !g.is_empty() && !a.is_empty() {
-                    out.insert(format!("{g}:{a}"));
-                }
+            ) && !g.is_empty()
+                && !a.is_empty()
+            {
+                out.insert(format!("{g}:{a}"));
             }
             rest = &after_open[end + close.len()..];
         }
@@ -391,7 +391,7 @@ fn apply_spec_once(spec: &RefasterRuleSpec, source: &str) -> (usize, String) {
         let mut rendered = template.clone();
         // Substitute longest metavars first to avoid prefix collision
         let mut entries: Vec<_> = m.captures.iter().collect();
-        entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        entries.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         for (name, cap) in entries {
             let cap_text = &source[cap.range.start.0 as usize..cap.range.end.0 as usize];
             let placeholder = if cap.is_variadic {
@@ -517,10 +517,10 @@ pub fn compile_yaml_to_sqlite(
         ));
     }
 
-    if let Some(parent) = out_db.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
-        }
+    if let Some(parent) = out_db.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
     }
     if out_db.exists() {
         fs::remove_file(out_db).map_err(|e| format!("failed to replace existing DB: {e}"))?;
@@ -783,19 +783,18 @@ pub fn query_sqlite_for_workspace(
     })
 }
 
+pub type LoadedWorkspaceRules = (
+    Vec<Box<dyn RulePlugin>>,
+    Vec<RefasterYamlRule>,
+    Vec<RefasterYamlRule>,
+    SqliteQueryResult,
+);
+
 /// Loads manifest-matched rules from a compiled SQLite `.db` directly into Python, JS/TS, and Java rule vectors.
 pub fn load_rules_from_sqlite_for_workspace(
     db_path: &Path,
     workspace_root: &Path,
-) -> Result<
-    (
-        Vec<Box<dyn RulePlugin>>,
-        Vec<RefasterYamlRule>,
-        Vec<RefasterYamlRule>,
-        SqliteQueryResult,
-    ),
-    String,
-> {
+) -> Result<LoadedWorkspaceRules, String> {
     let query = query_sqlite_for_workspace(db_path, workspace_root)?;
     let mut py_rules: Vec<Box<dyn RulePlugin>> = Vec::new();
     let mut jsts_rules: Vec<RefasterYamlRule> = Vec::new();
@@ -930,7 +929,7 @@ rules:
         .unwrap();
 
         // 1. Test inline rule cases + idempotency
-        let test_res = test_yaml_paths(&[rules_dir.clone()]).unwrap();
+        let test_res = test_yaml_paths(std::slice::from_ref(&rules_dir)).unwrap();
         assert!(
             test_res.failures.is_empty(),
             "failures: {:?}",

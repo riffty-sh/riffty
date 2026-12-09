@@ -88,10 +88,10 @@ pub fn run_verify(args: VerifyArgs) -> ExitCode {
     };
 
     if let Some(out_path) = &args.output {
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
         }
         if let Err(err) = fs::write(out_path, format!("{json_rendered}\n")) {
             eprintln!(

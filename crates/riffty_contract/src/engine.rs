@@ -17,8 +17,19 @@ use crate::model::{
 use crate::semver_range::{SemVer, matches_range};
 
 const VALID_INTERFACES: &[&str] = &[
-    "cli", "library", "api", "http_api", "mcp", "docs", "schema", "plugin", "service", "pack",
-    "assets", "packaging", "daemon",
+    "cli",
+    "library",
+    "api",
+    "http_api",
+    "mcp",
+    "docs",
+    "schema",
+    "plugin",
+    "service",
+    "pack",
+    "assets",
+    "packaging",
+    "daemon",
 ];
 const VALID_LIFECYCLE_STATUSES: &[&str] = &[
     "active",

@@ -255,7 +255,7 @@ pub(crate) fn format_utc_now() -> String {
 }
 
 fn is_leap_year(year: u32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 fn days_in_month(year: u32, month: u32) -> u32 {
@@ -434,8 +434,8 @@ pub struct GeneratedReportOutcome {
 }
 
 fn read_json_file(path: &Path, label: &str) -> Result<(Value, String), String> {
-    let bytes = fs::read(path)
-        .map_err(|e| format!("failed reading {label} `{}`: {e}", path.display()))?;
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed reading {label} `{}`: {e}", path.display()))?;
     let sha = sha256_hex_bytes(&bytes);
     let parsed: Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("malformed JSON in {label} `{}`: {e}", path.display()))?;
@@ -563,7 +563,9 @@ fn parse_ab_summary(path: &Path) -> Result<(AbSummary, InputDigest), String> {
                 let a_passed = a.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
                 let b_passed = b.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
                 let no_regressions = regressed_tests_count.unwrap_or(0) == 0;
-                return Some(b_failed == 0 && b_errors == 0 && b_passed >= a_passed && no_regressions);
+                return Some(
+                    b_failed == 0 && b_errors == 0 && b_passed >= a_passed && no_regressions,
+                );
             }
             verdict.as_deref().map(|v| {
                 let up = v.to_ascii_uppercase();
@@ -796,7 +798,7 @@ fn parse_finops_summary(path: &Path) -> Result<(FinopsSummary, InputDigest), Str
     let monthly_savings = obj
         .get("estimated_monthly_savings")
         .and_then(|v| v.as_f64())
-        .or_else(|| match (baseline_monthly, optimized_monthly) {
+        .or(match (baseline_monthly, optimized_monthly) {
             (Some(b), Some(o)) => Some(b - o),
             _ => None,
         });
@@ -808,7 +810,7 @@ fn parse_finops_summary(path: &Path) -> Result<(FinopsSummary, InputDigest), Str
     let annual_savings = obj
         .get("estimated_annual_savings")
         .and_then(|v| v.as_f64())
-        .or_else(|| match (baseline_annual, optimized_annual) {
+        .or(match (baseline_annual, optimized_annual) {
             (Some(b), Some(o)) => Some(b - o),
             _ => None,
         });
@@ -817,13 +819,12 @@ fn parse_finops_summary(path: &Path) -> Result<(FinopsSummary, InputDigest), Str
         _ => annual_savings.map(|s| -s),
     };
 
-    let savings_pct = obj
-        .get("savings_pct")
-        .and_then(|v| v.as_f64())
-        .or_else(|| match (baseline_monthly, monthly_savings) {
+    let savings_pct = obj.get("savings_pct").and_then(|v| v.as_f64()).or_else(|| {
+        match (baseline_monthly, monthly_savings) {
             (Some(b), Some(s)) if b > 0.0 => Some((s / b) * 100.0),
             _ => None,
-        });
+        }
+    });
 
     let slo_passed = obj
         .get("optimized_slo")
@@ -1026,7 +1027,11 @@ fn parse_check_item(item: &Value, index: usize) -> (CheckSummaryItem, bool) {
                 up == "PASS" || up == "PASSED" || up == "OK" || up == "SUCCESS"
             })
         })
-        .or_else(|| item.get("exit_code").and_then(|v| v.as_i64()).map(|c| c == 0))
+        .or_else(|| {
+            item.get("exit_code")
+                .and_then(|v| v.as_i64())
+                .map(|c| c == 0)
+        })
         .unwrap_or(false);
 
     let status = item
@@ -1299,21 +1304,36 @@ fn fmt_signed_f64(val: Option<f64>, decimals: usize, suffix: &str) -> String {
 
 fn render_report_markdown(report: &LiturgyReport) -> String {
     let mut md = String::new();
-    md.push_str(&format!("# Riffty Stage Liturgy Report — `{}`\n\n", report.stage));
+    md.push_str(&format!(
+        "# Riffty Stage Liturgy Report — `{}`\n\n",
+        report.stage
+    ));
     md.push_str("| Field | Value |\n");
     md.push_str("| :--- | :--- |\n");
     md.push_str(&format!("| **Schema** | `{}` |\n", report.schema_version));
     md.push_str(&format!("| **Stage** | `{}` |\n", report.stage));
-    md.push_str(&format!("| **Overall Status** | `{}` |\n", report.overall_status));
-    md.push_str(&format!("| **Generated (UTC)** | `{}` |\n", report.generated_at_utc));
-    md.push_str(&format!("| **Riffty Version** | `v{}` |\n", report.riffty_version));
+    md.push_str(&format!(
+        "| **Overall Status** | `{}` |\n",
+        report.overall_status
+    ));
+    md.push_str(&format!(
+        "| **Generated (UTC)** | `{}` |\n",
+        report.generated_at_utc
+    ));
+    md.push_str(&format!(
+        "| **Riffty Version** | `v{}` |\n",
+        report.riffty_version
+    ));
 
     if !report.inputs.is_empty() {
         md.push_str("\n## Verified Inputs (SHA-256)\n\n");
         md.push_str("| Input | Path | SHA-256 |\n");
         md.push_str("| :--- | :--- | :--- |\n");
         for (kind, inp) in &report.inputs {
-            md.push_str(&format!("| `{kind}` | `{}` | `{}` |\n", inp.path, inp.sha256));
+            md.push_str(&format!(
+                "| `{kind}` | `{}` | `{}` |\n",
+                inp.path, inp.sha256
+            ));
         }
     }
 
@@ -1464,7 +1484,10 @@ fn render_report_markdown(report: &LiturgyReport) -> String {
             md.push_str("| :--- | :---: | :--- |\n");
             for item in &checks.items {
                 let detail = item.detail.as_deref().unwrap_or("-");
-                md.push_str(&format!("| `{}` | `{}` | {} |\n", item.name, item.status, detail));
+                md.push_str(&format!(
+                    "| `{}` | `{}` | {} |\n",
+                    item.name, item.status, detail
+                ));
             }
         }
     }
@@ -1485,8 +1508,7 @@ fn generate_liturgy_report_with_epoch(
     if stage.is_empty() {
         return Err("--stage must be a non-empty slug".to_string());
     }
-    let generated_at_utc =
-        resolve_report_timestamp(args.timestamp.as_deref(), source_date_epoch)?;
+    let generated_at_utc = resolve_report_timestamp(args.timestamp.as_deref(), source_date_epoch)?;
 
     let mut inputs: BTreeMap<String, InputDigest> = BTreeMap::new();
 
@@ -1565,9 +1587,8 @@ fn generate_liturgy_report_with_epoch(
 
     let report_json_sha256 = sha256_hex_bytes(report_json_text.as_bytes());
     let report_md_sha256 = sha256_hex_bytes(report_md_text.as_bytes());
-    let sha256sums_text = format!(
-        "{report_json_sha256}  REPORT.json\n{report_md_sha256}  REPORT.md\n"
-    );
+    let sha256sums_text =
+        format!("{report_json_sha256}  REPORT.json\n{report_md_sha256}  REPORT.md\n");
 
     fs::create_dir_all(&args.out_dir).map_err(|e| {
         format!(
@@ -1769,7 +1790,10 @@ mod tests {
             fail_on_gate_failure: false,
         };
         assert!(generate_liturgy_report(&args).is_err());
-        assert!(!out_dir.exists(), "fail-closed must not write partial outputs");
+        assert!(
+            !out_dir.exists(),
+            "fail-closed must not write partial outputs"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2257,7 +2281,10 @@ mod tests {
 
         for (name, payload) in [
             ("empty_suites.json", r#"{"suites":[]}"#),
-            ("empty_suites_pass_verdict.json", r#"{"suites":[],"verdict":"PASS"}"#),
+            (
+                "empty_suites_pass_verdict.json",
+                r#"{"suites":[],"verdict":"PASS"}"#,
+            ),
             ("empty_checks.json", r#"{"checks":[]}"#),
             ("empty_array.json", r#"[]"#),
             ("zero_counters.json", r#"{"passed":0,"failed":0}"#),
