@@ -7,7 +7,7 @@
   <p>
     <a href="https://github.com/riffty-sh/riffty/actions/workflows/ci.yml"><img src="https://github.com/riffty-sh/riffty/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/riffty-sh/riffty/releases"><img src="https://img.shields.io/github/v/release/riffty-sh/riffty" alt="Release" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
     <img src="https://img.shields.io/badge/rust-1.85%2B-orange.svg" alt="Rust 1.85+" />
     <img src="https://img.shields.io/badge/architecture-hexagonal-7c3aed.svg" alt="Hexagonal Architecture" />
   </p>
@@ -119,3 +119,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 External benchmarks, custom Refaster rule packs, and independently reviewed verification reports live in [`riffty-sh/riffty-assets`](https://github.com/riffty-sh/riffty-assets). See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for governance and disclosure policies.
+
+## License
+
+Starting with new versions (following `v0.4.2`), `riffty` is licensed under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE)). Previously released versions remain available under their original MIT License.

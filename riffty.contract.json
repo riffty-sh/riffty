@@ -111,7 +111,7 @@
     "sha256_attested": true
   },
   "license": {
-    "spdx": "MIT",
+    "spdx": "Apache-2.0",
     "distribution": "open-source",
     "license_file": "LICENSE"
   },
