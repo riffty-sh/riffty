@@ -12,8 +12,8 @@
 //!    `--api-key-env` exclusively to an allowlist of known BYO LLM API key names.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -254,36 +254,94 @@ fn check_not_world_writable(path: &Path, label: &str) -> Result<(), DispatchErro
     Ok(())
 }
 
-/// Extract any `--repo` / `-r` paths from forwarded arguments so `--workspace /tmp/empty`
-/// cannot decouple containment checks from the real target repository.
+/// Extract any `--repo` / `-r` / `--workspace` paths from forwarded arguments AND ALWAYS include
+/// canonicalized `std::env::current_dir()` so `--workspace /tmp/empty` can never decouple
+/// containment checks from either the target repository or the current working directory.
 fn collect_protected_workspace_roots(workspace_root: &Path, forward_args: &[String]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(real) = workspace_root.canonicalize() {
-        roots.push(real);
-    }
-    let mut i = 0;
-    while i < forward_args.len() {
-        let arg = &forward_args[i];
-        if (arg == "--repo" || arg == "-r") && i + 1 < forward_args.len() {
-            if let Ok(real) = Path::new(&forward_args[i + 1]).canonicalize()
-                && !roots.contains(&real)
-            {
-                roots.push(real);
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--repo=")
-            && let Ok(real) = Path::new(val).canonicalize()
+    let push_canonical = |path: &Path, roots: &mut Vec<PathBuf>| {
+        if let Ok(real) = path.canonicalize()
             && !roots.contains(&real)
         {
             roots.push(real);
+        }
+    };
+
+    push_canonical(workspace_root, &mut roots);
+    if let Ok(cwd) = std::env::current_dir() {
+        push_canonical(&cwd, &mut roots);
+    }
+
+    let mut i = 0;
+    while i < forward_args.len() {
+        let arg = &forward_args[i];
+        if (arg == "--repo" || arg == "-r" || arg == "--workspace") && i + 1 < forward_args.len() {
+            push_canonical(Path::new(&forward_args[i + 1]), &mut roots);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg
+            .strip_prefix("--repo=")
+            .or_else(|| arg.strip_prefix("--workspace="))
+        {
+            push_canonical(Path::new(val), &mut roots);
         }
         i += 1;
     }
     roots
 }
 
+/// Resolve a potentially non-existent path by canonicalizing its nearest existing ancestor(s)
+/// left-to-right so containment checks cannot be bypassed by non-existent nested subdirectories,
+/// symlinks, or `..` traversal segments.
+pub(crate) fn resolve_path_via_nearest_existing_ancestor(
+    path: &Path,
+) -> Result<PathBuf, DispatchError> {
+    use std::path::Component;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| {
+                DispatchError::Reject(format!("Cannot determine current directory: {e}"))
+            })?
+            .join(path)
+    };
+
+    let mut resolved = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if resolved.exists()
+                    && let Ok(canon) = resolved.canonicalize()
+                {
+                    resolved = canon;
+                }
+                resolved.pop();
+            }
+            Component::Normal(seg) => {
+                resolved.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&resolved) {
+                    if let Ok(canon) = resolved.canonicalize() {
+                        resolved = canon;
+                    } else if meta.file_type().is_symlink() {
+                        return Err(DispatchError::Reject(format!(
+                            "Refusing dangling symlink `{}`.",
+                            resolved.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
 pub fn load_and_verify_lockfile(
     lockfile_path: &Path,
     workspace_root: &Path,
@@ -331,6 +389,7 @@ fn load_and_verify_lockfile_multi(
     Ok(parsed)
 }
 
+#[cfg(test)]
 pub fn verify_locked_plugin(
     plugin_name: &str,
     lockfile_path: &Path,
@@ -391,16 +450,18 @@ fn verify_locked_plugin_multi(
     Ok((real_bin, entry.clone()))
 }
 
-/// Verify SHA-256 integrity of every pinned plugin in `lockfile_path` for `riffty status`.
+/// Verify SHA-256 integrity of every pinned plugin in `lockfile_path` for `riffty status`,
+/// always enforcing containment against BOTH `workspace_root` and canonicalized CWD.
 pub fn verify_all_locked_plugins(
     lockfile_path: &Path,
     workspace_root: &Path,
 ) -> Result<(usize, Vec<String>), DispatchError> {
-    let lock = load_and_verify_lockfile(lockfile_path, workspace_root)?;
+    let roots = collect_protected_workspace_roots(workspace_root, &[]);
+    let lock = load_and_verify_lockfile_multi(lockfile_path, &roots)?;
     let mut verified = 0usize;
     let mut failures = Vec::new();
     for name in lock.plugins.keys() {
-        match verify_locked_plugin(name, lockfile_path, workspace_root) {
+        match verify_locked_plugin_multi(name, lockfile_path, &roots) {
             Ok(_) => verified += 1,
             Err(err) => failures.push(format!("{name}: {err}")),
         }
@@ -475,32 +536,68 @@ pub fn dispatch_locked_plugin_with_lockfile(
     }
 }
 
-/// Initialize or refresh `~/.riffty/plugins.lock` (refusing in-workspace `--out` paths).
-pub fn init_default_plugins_lock(lockfile_path: &Path) -> Result<usize, DispatchError> {
-    if let Ok(cwd) = std::env::current_dir()
-        && let Ok(real_cwd) = cwd.canonicalize()
+fn resolve_trusted_binary(
+    bin_name: &str,
+    search_dirs: &[PathBuf],
+    protected_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    for dir in search_dirs {
+        let candidate = dir.join(bin_name);
+        let Ok(real) = candidate.canonicalize() else {
+            continue;
+        };
+        if !real.is_file() {
+            continue;
+        }
+        if protected_roots.iter().any(|ws| real.starts_with(ws)) {
+            continue;
+        }
+        if check_not_world_writable(&real, "Candidate plugin binary").is_err() {
+            continue;
+        }
+        return Some(real);
+    }
+    None
+}
+
+fn init_plugins_lock_with_dirs(
+    lockfile_path: &Path,
+    search_dirs: &[PathBuf],
+    protected_roots: &[PathBuf],
+) -> Result<usize, DispatchError> {
+    if let Ok(meta) = fs::symlink_metadata(lockfile_path)
+        && meta.file_type().is_symlink()
     {
-        let candidate_parent = lockfile_path
-            .parent()
-            .and_then(|p| p.canonicalize().ok());
-        if let Some(real_parent) = candidate_parent
-            && real_parent.starts_with(&real_cwd)
-        {
+        return Err(DispatchError::Reject(format!(
+            "Refusing to write plugins.lock through symlink `{}`.",
+            lockfile_path.display()
+        )));
+    }
+
+    let resolved_lock = resolve_path_via_nearest_existing_ancestor(lockfile_path)?;
+    for real_ws in protected_roots {
+        if resolved_lock.starts_with(real_ws) {
             return Err(DispatchError::Reject(format!(
-                "Refusing to write plugins.lock inside current workspace `{}`.",
-                real_cwd.display()
+                "Refusing to write plugins.lock inside current workspace `{}` (resolved `{}`).",
+                real_ws.display(),
+                resolved_lock.display()
             )));
         }
     }
 
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|_| DispatchError::Reject("HOME unavailable".into()))?;
-    let local_bin = PathBuf::from(&home).join(".local").join("bin");
-
     let candidates: &[(&str, &str, &[&str], &[&str])] = &[
-        ("solve", "riffty-orchestrator", &["solve"], &["JAVA_HOME", "RIFFTY_TRUSTED_KEYS_DIR"]),
-        ("resume", "riffty-orchestrator", &["run"], &["JAVA_HOME", "RIFFTY_TRUSTED_KEYS_DIR"]),
+        (
+            "solve",
+            "riffty-orchestrator",
+            &["solve"],
+            &["JAVA_HOME", "RIFFTY_TRUSTED_KEYS_DIR"],
+        ),
+        (
+            "resume",
+            "riffty-orchestrator",
+            &["run"],
+            &["JAVA_HOME", "RIFFTY_TRUSTED_KEYS_DIR"],
+        ),
         ("ledger", "riffty-orchestrator", &["logs"], &["JAVA_HOME"]),
         ("spec", "riffty-spec", &[], &["JAVA_HOME"]),
         ("govern", "riffty-governor", &[], &[]),
@@ -511,10 +608,7 @@ pub fn init_default_plugins_lock(lockfile_path: &Path) -> Result<usize, Dispatch
 
     let mut plugins = BTreeMap::new();
     for (name, bin_name, default_args, allow_env) in candidates {
-        let candidate = local_bin.join(bin_name);
-        if let Ok(real) = candidate.canonicalize()
-            && real.is_file()
-        {
+        if let Some(real) = resolve_trusted_binary(bin_name, search_dirs, protected_roots) {
             let sha = compute_file_sha256(&real)?;
             plugins.insert(
                 (*name).to_string(),
@@ -531,7 +625,22 @@ pub fn init_default_plugins_lock(lockfile_path: &Path) -> Result<usize, Dispatch
     if let Some(parent) = lockfile_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| DispatchError::Io(format!("cannot create `{}`: {e}", parent.display())))?;
+        let real_parent = parent.canonicalize().map_err(|e| {
+            DispatchError::Reject(format!(
+                "cannot canonicalize lockfile parent `{}`: {e}",
+                parent.display()
+            ))
+        })?;
+        for real_ws in protected_roots {
+            if real_parent.starts_with(real_ws) {
+                return Err(DispatchError::Reject(format!(
+                    "Refusing to write plugins.lock inside current workspace `{}`.",
+                    real_ws.display()
+                )));
+            }
+        }
     }
+
     let lock = PluginsLockfile {
         version: 1,
         plugins,
@@ -539,8 +648,54 @@ pub fn init_default_plugins_lock(lockfile_path: &Path) -> Result<usize, Dispatch
     let count = lock.plugins.len();
     let content = toml::to_string_pretty(&lock)
         .map_err(|e| DispatchError::Io(format!("failed serializing lockfile: {e}")))?;
-    fs::write(lockfile_path, content)
-        .map_err(|e| DispatchError::Io(format!("failed writing lockfile: {e}")))?;
+
+    let tmp_name = format!(
+        ".plugins.lock.tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = lockfile_path
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    {
+        let mut tmp_file = open_opts
+            .open(&tmp_path)
+            .map_err(|e| DispatchError::Io(format!("failed creating lockfile temp: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                DispatchError::Io(format!("failed setting 0600 on lockfile temp: {e}"))
+            })?;
+        }
+        tmp_file.write_all(content.as_bytes()).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            DispatchError::Io(format!("failed writing lockfile temp: {e}"))
+        })?;
+        tmp_file.sync_all().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            DispatchError::Io(format!("failed syncing lockfile temp: {e}"))
+        })?;
+    }
+
+    fs::rename(&tmp_path, lockfile_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        DispatchError::Io(format!("failed finalizing lockfile: {e}"))
+    })?;
 
     #[cfg(unix)]
     {
@@ -549,6 +704,37 @@ pub fn init_default_plugins_lock(lockfile_path: &Path) -> Result<usize, Dispatch
     }
 
     Ok(count)
+}
+
+/// Initialize or refresh `~/.riffty/plugins.lock` (refusing in-workspace `--out` paths,
+/// including non-existent nested subdirectories inside CWD).
+/// Prefers standalone out-of-repo `~/.riffty/bin/<bin>`, falling back to `~/.local/bin/<bin>`
+/// and `$PATH`, while enforcing SHA-256, out-of-repo, non-world-writable, and `0600` guarantees.
+pub fn init_default_plugins_lock(lockfile_path: &Path) -> Result<usize, DispatchError> {
+    let mut protected_roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir()
+        && let Ok(real_cwd) = cwd.canonicalize()
+    {
+        protected_roots.push(real_cwd);
+    }
+
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map_err(|_| DispatchError::Reject("HOME unavailable".into()))?;
+
+    let mut search_dirs = vec![
+        PathBuf::from(&home).join(".riffty").join("bin"),
+        PathBuf::from(&home).join(".local").join("bin"),
+    ];
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            if !dir.as_os_str().is_empty() && !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+
+    init_plugins_lock_with_dirs(lockfile_path, &search_dirs, &protected_roots)
 }
 
 #[cfg(test)]
@@ -689,6 +875,189 @@ mod tests {
 
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&empty_ws);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn collect_protected_workspace_roots_always_includes_canonical_cwd_and_repo_flags() {
+        let ws = make_temp_dir("cwd_ws");
+        let repo_flag = make_temp_dir("cwd_repo_flag");
+        let repo_eq = make_temp_dir("cwd_repo_eq");
+        let repo_short = make_temp_dir("cwd_repo_short");
+
+        let real_cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let args = vec![
+            "--repo".to_string(),
+            repo_flag.display().to_string(),
+            format!("--repo={}", repo_eq.display()),
+            "-r".to_string(),
+            repo_short.display().to_string(),
+        ];
+
+        let roots = collect_protected_workspace_roots(&ws, &args);
+        assert!(
+            roots.contains(&real_cwd),
+            "protected roots must ALWAYS include canonicalized CWD `{}`: {:?}",
+            real_cwd.display(),
+            roots
+        );
+        assert!(roots.contains(&ws.canonicalize().unwrap()));
+        assert!(roots.contains(&repo_flag.canonicalize().unwrap()));
+        assert!(roots.contains(&repo_eq.canonicalize().unwrap()));
+        assert!(roots.contains(&repo_short.canonicalize().unwrap()));
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&repo_flag);
+        let _ = fs::remove_dir_all(&repo_eq);
+        let _ = fs::remove_dir_all(&repo_short);
+    }
+
+    #[test]
+    fn init_default_plugins_lock_rejects_nonexistent_nested_out_inside_cwd() {
+        let cwd = std::env::current_dir().unwrap();
+        let nested_in_cwd = cwd
+            .join("nonexistent-stage2-lock-parent")
+            .join("deep")
+            .join("plugins.lock");
+        assert!(!nested_in_cwd.parent().unwrap().exists());
+
+        let err = init_default_plugins_lock(&nested_in_cwd).unwrap_err();
+        assert!(
+            matches!(err, DispatchError::Reject(ref msg) if msg.contains("inside current workspace")),
+            "expected Reject for non-existent nested path inside CWD, got: {err:?}"
+        );
+        assert!(
+            !cwd.join("nonexistent-stage2-lock-parent").exists(),
+            "rejected lock-init must not create directories inside CWD"
+        );
+    }
+
+    #[test]
+    fn init_plugins_lock_prefers_riffty_bin_falls_back_to_local_and_path_and_enforces_security() {
+        let ws = make_temp_dir("lock_ws");
+        let outside = make_temp_dir("lock_outside");
+        let riffty_bin = outside.join("riffty_bin");
+        let local_bin = outside.join("local_bin");
+        let path_bin = outside.join("path_bin");
+        fs::create_dir_all(&riffty_bin).unwrap();
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&path_bin).unwrap();
+
+        // `riffty-ab` exists in both `~/.riffty/bin` and `~/.local/bin` -> must prefer `~/.riffty/bin`
+        let ab_riffty = riffty_bin.join("riffty-ab");
+        let ab_local = local_bin.join("riffty-ab");
+        fs::write(&ab_riffty, "#!/bin/sh\necho riffty-bin\n").unwrap();
+        fs::write(&ab_local, "#!/bin/sh\necho local-bin\n").unwrap();
+
+        // `riffty-spec` exists only in `~/.local/bin` -> must fall back to `~/.local/bin`
+        let spec_local = local_bin.join("riffty-spec");
+        fs::write(&spec_local, "#!/bin/sh\necho spec-local\n").unwrap();
+
+        // `riffty-governor` exists only in `$PATH` -> must fall back to `$PATH`
+        let gov_path = path_bin.join("riffty-governor");
+        fs::write(&gov_path, "#!/bin/sh\necho gov-path\n").unwrap();
+
+        // World-writable `riffty-e2e` in `~/.riffty/bin` must be skipped (and fall back to safe `local_bin`)
+        let e2e_ww = riffty_bin.join("riffty-e2e");
+        let e2e_safe = local_bin.join("riffty-e2e");
+        fs::write(&e2e_ww, "#!/bin/sh\necho evil\n").unwrap();
+        fs::write(&e2e_safe, "#!/bin/sh\necho safe\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&e2e_ww, fs::Permissions::from_mode(0o777)).unwrap();
+            fs::set_permissions(&e2e_safe, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&ab_riffty, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&ab_local, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&spec_local, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&gov_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // In-workspace binary must NEVER be pinned even if its dir is listed first
+        let in_ws_orch = ws.join("riffty-orchestrator");
+        fs::write(&in_ws_orch, "#!/bin/sh\necho in-ws\n").unwrap();
+
+        let out_lock = outside.join("new_sub").join("plugins.lock");
+        let real_ws = ws.canonicalize().unwrap();
+        let search_dirs = vec![ws.clone(), riffty_bin.clone(), local_bin.clone(), path_bin.clone()];
+
+        let count = init_plugins_lock_with_dirs(&out_lock, &search_dirs, &[real_ws.clone()])
+            .expect("lock init outside workspace should succeed");
+        assert_eq!(count, 4);
+
+        let parsed = load_and_verify_lockfile(&out_lock, &ws).expect("generated lockfile valid");
+        assert_eq!(
+            parsed.plugins["ab"].binary,
+            ab_riffty.canonicalize().unwrap(),
+            "must prefer ~/.riffty/bin over ~/.local/bin"
+        );
+        assert_eq!(
+            parsed.plugins["ab"].sha256,
+            compute_file_sha256(&ab_riffty).unwrap()
+        );
+        assert_eq!(
+            parsed.plugins["spec"].binary,
+            spec_local.canonicalize().unwrap(),
+            "must fall back to ~/.local/bin"
+        );
+        assert_eq!(
+            parsed.plugins["govern"].binary,
+            gov_path.canonicalize().unwrap(),
+            "must fall back to $PATH"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            parsed.plugins["e2e"].binary,
+            e2e_safe.canonicalize().unwrap(),
+            "must skip world-writable binary and use safe fallback"
+        );
+        assert!(
+            !parsed.plugins.contains_key("solve"),
+            "must refuse pinning binary inside protected workspace"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&out_lock).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "plugins.lock must have 0600 permissions");
+        }
+
+        // Non-existent nested lockfile inside `ws` must be rejected
+        let nested_in_ws = ws.join("a").join("b").join("plugins.lock");
+        assert!(matches!(
+            init_plugins_lock_with_dirs(&nested_in_ws, &search_dirs, &[real_ws]),
+            Err(DispatchError::Reject(_))
+        ));
+
+        // verify_all_locked_plugins must also enforce CWD containment even when workspace_root is an unrelated temp dir
+        let unrelated_ws = make_temp_dir("unrelated_status_ws");
+        let real_cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let in_cwd_binary = real_cwd.join("Cargo.toml");
+        if in_cwd_binary.is_file() {
+            let cwd_sha = compute_file_sha256(&in_cwd_binary).unwrap();
+            let bad_lock = outside.join("cwd_escape.lock");
+            fs::write(
+                &bad_lock,
+                format!(
+                    "version = 1\n[plugins.evil_cwd]\nbinary = \"{}\"\nsha256 = \"{}\"\n",
+                    in_cwd_binary.display(),
+                    cwd_sha
+                ),
+            )
+            .unwrap();
+            let (verified, failures) =
+                verify_all_locked_plugins(&bad_lock, &unrelated_ws).expect("loads external lock");
+            assert_eq!(verified, 0);
+            assert_eq!(
+                failures.len(),
+                1,
+                "status verification must reject binary inside CWD even when workspace_root is unrelated"
+            );
+        }
+        let _ = fs::remove_dir_all(&unrelated_ws);
+
+        let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&outside);
     }
 }

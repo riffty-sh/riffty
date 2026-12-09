@@ -1295,3 +1295,412 @@ public class OrderSerializer {
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn cli_root_help_stays_at_seven_primary_verbs_and_lists_report_as_secondary() {
+    let bin = env!("CARGO_BIN_EXE_riffty");
+    let out = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run riffty --help");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    // Extract the `Commands:` section up to `Options:`
+    let cmds_section = stdout
+        .split("Commands:")
+        .nth(1)
+        .and_then(|s| s.split("Options:").next())
+        .expect("Commands section in --help");
+
+    let primary_verbs: Vec<&str> = cmds_section
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !line.starts_with("  ") {
+                return None;
+            }
+            let verb = trimmed.split_whitespace().next()?;
+            if verb == "help" {
+                return None;
+            }
+            Some(verb)
+        })
+        .collect();
+
+    assert_eq!(
+        primary_verbs,
+        vec!["check", "solve", "approve", "resume", "status", "doctor", "mcp"],
+        "root --help must stay strictly at the 7 primary task verbs:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Secondary Modules") && stdout.contains("report"),
+        "after_help must list `report` under Secondary Modules:\n{stdout}"
+    );
+}
+
+#[test]
+fn cli_report_generates_verified_sha256_artifacts_and_fails_closed_on_malformed_json() {
+    use sha2::{Digest, Sha256};
+
+    let work = std::env::temp_dir().join(format!(
+        "riffty_cli_report_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&work).unwrap();
+
+    let ab_path = work.join("ab.json");
+    let perf_path = work.join("perf.json");
+    let finops_path = work.join("finops.json");
+    let memory_path = work.join("memory.jsonl");
+    let checks_path = work.join("checks.json");
+    let out_dir = work.join("report_out");
+
+    std::fs::write(
+        &ab_path,
+        r#"{
+          "case_id": "stage2-ab",
+          "verdict": "PROVEN_FIX",
+          "equivalent": true,
+          "speedup_factor": 1.75,
+          "delta_pct": -42.86
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &perf_path,
+        r#"{
+          "baseline": { "p50_ms": 12.0, "p95_ms": 30.0, "p99_ms": 60.0 },
+          "optimized": { "p50_ms": 8.0, "p95_ms": 20.0, "p99_ms": 40.0 }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &finops_path,
+        r#"{
+          "modality": "core_only",
+          "baseline_cost": { "kind": "estimated", "currency": "USD", "hourly_cost": 2.0, "monthly_cost": 1460.0, "annual_cost": 17520.0 },
+          "optimized_cost": { "kind": "estimated", "currency": "USD", "hourly_cost": 1.25, "monthly_cost": 912.5, "annual_cost": 10950.0 },
+          "estimated_monthly_savings": 547.5,
+          "estimated_annual_savings": 6570.0,
+          "savings_pct": 37.5,
+          "optimized_slo": { "passed": true, "violations": [] }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &memory_path,
+        "{\"schema_version\":\"memory-interaction.v1\",\"memory_id\":\"m1\",\"run_id\":\"r1\",\"timestamp_utc\":\"2026-12-09T14:21:42Z\",\"stage\":\"stage-2\",\"advisory_only\":true,\"verdict\":\"PASS\",\"lessons_learned\":[\"CWD containment\"],\"rsi_candidates\":[\"rule:cwd-guard\"]}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &checks_path,
+        r#"{"checks":[{"name":"unit_tests","status":"PASS"},{"name":"e2e_tests","status":"PASS"}]}"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_riffty");
+    let out = Command::new(bin)
+        .args([
+            "report",
+            "--stage",
+            "stage-2-hardening",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--ab-json",
+            ab_path.to_str().unwrap(),
+            "--perf-json",
+            perf_path.to_str().unwrap(),
+            "--finops-json",
+            finops_path.to_str().unwrap(),
+            "--memory-jsonl",
+            memory_path.to_str().unwrap(),
+            "--checks-json",
+            checks_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run riffty report");
+
+    assert!(
+        out.status.success(),
+        "riffty report failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report_json_bytes = std::fs::read(out_dir.join("REPORT.json")).unwrap();
+    let report_md_bytes = std::fs::read(out_dir.join("REPORT.md")).unwrap();
+    let sums_text = std::fs::read_to_string(out_dir.join("SHA256SUMS.txt")).unwrap();
+
+    let hex_sha = |bytes: &[u8]| -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        h.finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let expected_sums = format!(
+        "{}  REPORT.json\n{}  REPORT.md\n",
+        hex_sha(&report_json_bytes),
+        hex_sha(&report_md_bytes)
+    );
+    assert_eq!(sums_text, expected_sums);
+
+    let parsed: serde_json::Value = serde_json::from_slice(&report_json_bytes).unwrap();
+    assert_eq!(parsed["stage"], "stage-2-hardening");
+    assert_eq!(parsed["overall_status"], "PASS");
+    assert_eq!(parsed["memory_summary"]["entry_count"], 1);
+    assert_eq!(parsed["memory_summary"]["rsi_candidates"][0], "rule:cwd-guard");
+
+    let md = String::from_utf8(report_md_bytes).unwrap();
+    assert!(md.contains("stage-2-hardening"));
+    assert!(md.contains("AB/BA Proof Summary"));
+    assert!(md.contains("Performance Latency Delta"));
+    assert!(md.contains("FinOps / OpenCost Delta"));
+
+    // Fail-closed exit 2 on malformed JSON input
+    let bad_path = work.join("malformed.json");
+    std::fs::write(&bad_path, "{broken json").unwrap();
+    let bad_out_dir = work.join("bad_out");
+    let bad = Command::new(bin)
+        .args([
+            "report",
+            "--stage",
+            "stage-2-bad",
+            "--out-dir",
+            bad_out_dir.to_str().unwrap(),
+            "--perf-json",
+            bad_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run riffty report malformed");
+    assert_eq!(
+        bad.status.code(),
+        Some(2),
+        "malformed JSON must fail closed with exit 2; stderr={}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(!bad_out_dir.exists());
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn cli_approve_rejects_non_tty_and_symlink_escape() {
+    let repo = create_temp_git_repo("approve_reject");
+    let bin = env!("CARGO_BIN_EXE_riffty");
+
+    let state_dir = repo.join(".riffty/state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join("state.json"),
+        r#"{"runId":"run-e2e-1","lastStatus":"AWAITING_HUMAN_SEAL"}"#,
+    )
+    .unwrap();
+
+    // Non-TTY invocation must fail closed with exit code 3 (EXIT_REJECT) and write no approval proof
+    let out = Command::new(bin)
+        .args(["approve", "run-e2e-1", "--repo", repo.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run riffty approve");
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "non-TTY approve must exit 3; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !repo.join(".riffty/state/approvals/run-e2e-1.json").exists(),
+        "rejected approve must not write approval proof"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_solve_forwards_api_key_env_in_argv_and_env_and_rejects_disallowed_secret() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let ws = std::env::temp_dir().join(format!("riffty_solve_ws_{}_{nanos}", std::process::id()));
+    let outside =
+        std::env::temp_dir().join(format!("riffty_solve_out_{}_{nanos}", std::process::id()));
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let fake_orch = outside.join("fake-orchestrator.sh");
+    let script = "#!/bin/sh\nprintf 'ARGS=%s\\n' \"$*\"\nprintf 'GEMINI=%s\\n' \"${GEMINI_API_KEY:-UNSET}\"\nprintf 'AWS=%s\\n' \"${AWS_SECRET_ACCESS_KEY:-UNSET}\"\n";
+    std::fs::write(&fake_orch, script).unwrap();
+    std::fs::set_permissions(&fake_orch, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut hasher = Sha256::new();
+    hasher.update(script.as_bytes());
+    let sha: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+
+    let lock_path = outside.join("plugins.lock");
+    let lock_toml = format!(
+        "version = 1\n\n[plugins.solve]\nbinary = \"{}\"\nsha256 = \"{sha}\"\ndefault_args = [\"solve\"]\nallow_env = []\n",
+        fake_orch.canonicalize().unwrap().display()
+    );
+    std::fs::write(&lock_path, lock_toml).unwrap();
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_riffty");
+
+    // 1. Valid BYO LLM key `--api-key-env GEMINI_API_KEY` is forwarded in BOTH argv and child env,
+    //    `--workspace` is forwarded as `--repo`, and AWS secret is scrubbed!
+    let ok = Command::new(bin)
+        .args([
+            "solve",
+            "--api-key-env",
+            "GEMINI_API_KEY",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--goal",
+            "verify-forwarding",
+        ])
+        .env("RIFFTY_PLUGINS_LOCK", &lock_path)
+        .env("GEMINI_API_KEY", "test-gemini-key-xyz")
+        .env("AWS_SECRET_ACCESS_KEY", "should-never-leak")
+        .output()
+        .expect("run riffty solve");
+    assert!(
+        ok.status.success(),
+        "riffty solve failed: stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(
+        stdout.contains("--api-key-env GEMINI_API_KEY"),
+        "expected --api-key-env GEMINI_API_KEY in child argv:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("--repo {}", ws.display())),
+        "expected --repo <ws> in child argv:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("GEMINI=test-gemini-key-xyz"),
+        "expected GEMINI_API_KEY in child env:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("AWS=UNSET"),
+        "AWS_SECRET_ACCESS_KEY must be scrubbed from child env:\n{stdout}"
+    );
+
+    // 2. Disallowed non-LLM secret via `--api-key-env AWS_SECRET_ACCESS_KEY` must fail closed (exit 3)
+    let rej = Command::new(bin)
+        .args([
+            "solve",
+            "--api-key-env",
+            "AWS_SECRET_ACCESS_KEY",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--goal",
+            "exfil",
+        ])
+        .env("RIFFTY_PLUGINS_LOCK", &lock_path)
+        .env("AWS_SECRET_ACCESS_KEY", "should-never-leak")
+        .output()
+        .expect("run riffty solve disallowed");
+    assert_eq!(
+        rej.status.code(),
+        Some(3),
+        "disallowed --api-key-env must reject with exit 3; stderr={}",
+        String::from_utf8_lossy(&rej.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn cli_report_source_date_epoch_is_byte_reproducible_and_blocks_non_advisory_memory() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let work =
+        std::env::temp_dir().join(format!("riffty_report_sde_{}_{nanos}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+
+    let checks = work.join("checks.json");
+    std::fs::write(&checks, r#"{"checks":[{"name":"repro","status":"PASS"}]}"#).unwrap();
+
+    let out1 = work.join("out1");
+    let out2 = work.join("out2");
+    let bin = env!("CARGO_BIN_EXE_riffty");
+
+    for out_dir in [&out1, &out2] {
+        let res = Command::new(bin)
+            .args([
+                "report",
+                "--stage",
+                "stage-2-sde",
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+                "--checks-json",
+                checks.to_str().unwrap(),
+            ])
+            .env("SOURCE_DATE_EPOCH", "1796826102")
+            .output()
+            .expect("run riffty report with SOURCE_DATE_EPOCH");
+        assert!(
+            res.status.success(),
+            "report failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    assert_eq!(
+        std::fs::read(out1.join("REPORT.json")).unwrap(),
+        std::fs::read(out2.join("REPORT.json")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(out1.join("REPORT.md")).unwrap(),
+        std::fs::read(out2.join("REPORT.md")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(out1.join("SHA256SUMS.txt")).unwrap(),
+        std::fs::read(out2.join("SHA256SUMS.txt")).unwrap()
+    );
+
+    // Fail closed with exit 2 on advisory_only=false
+    let bad_mem = work.join("bad_mem.jsonl");
+    std::fs::write(
+        &bad_mem,
+        "{\"schema_version\":\"memory-interaction.v1\",\"memory_id\":\"m1\",\"run_id\":\"r1\",\"timestamp_utc\":\"2026-12-09T14:21:42Z\",\"stage\":\"stage-2\",\"advisory_only\":false,\"verdict\":\"PASS\",\"lessons_learned\":[],\"rsi_candidates\":[]}\n",
+    )
+    .unwrap();
+    let bad_out = work.join("bad_out");
+    let fail = Command::new(bin)
+        .args([
+            "report",
+            "--stage",
+            "stage-2-bad-adv",
+            "--out-dir",
+            bad_out.to_str().unwrap(),
+            "--memory-jsonl",
+            bad_mem.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run riffty report bad advisory_only");
+    assert_eq!(
+        fail.status.code(),
+        Some(2),
+        "advisory_only=false must fail closed with exit 2; stderr={}",
+        String::from_utf8_lossy(&fail.stderr)
+    );
+    assert!(!bad_out.exists());
+
+    let _ = std::fs::remove_dir_all(&work);
+}

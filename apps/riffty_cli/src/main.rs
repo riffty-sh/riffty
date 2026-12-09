@@ -9,6 +9,7 @@ mod config;
 mod contract_cmd;
 mod dispatcher;
 mod infra_cmd;
+mod liturgy_report;
 mod plugin_cmd;
 mod sarif;
 mod verify_cmd;
@@ -47,7 +48,7 @@ use serde::Serialize;
     name = "riffty",
     version,
     about = "Deterministic polyglot (Python, JS/TS & Java) bug detector, verification engine & surgical byte-offset remediator",
-    after_help = "Secondary Modules (run `riffty <module> --help` for details):\n  runtime, rules, verify, contract, explain, spec, e2e, govern,\n  review (craft|board), rsi, ledger, ab, efficiency, infra"
+    after_help = "Secondary Modules (run `riffty <module> --help` for details):\n  runtime, rules, verify, contract, explain, spec, e2e, govern,\n  review (craft|board), rsi, ledger, ab, efficiency, infra, report"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -115,6 +116,9 @@ enum Commands {
     /// Empirical alternating AB/BA comparative benchmarking (`riffty-ab`)
     #[command(hide = true)]
     Ab(PassthroughArgs),
+    /// Generate deterministic SHA-256 stage liturgy reports (`REPORT.md`, `REPORT.json`, `SHA256SUMS.txt`)
+    #[command(hide = true)]
+    Report(liturgy_report::ReportArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -510,12 +514,15 @@ async fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Commands::Solve(args) => dispatcher::dispatch_locked_plugin(
-            "solve",
-            &args.args,
-            &args.workspace,
-            args.api_key_env.as_deref(),
-        ),
+        Commands::Solve(args) => {
+            let forward = build_solve_forward_args(&args);
+            dispatcher::dispatch_locked_plugin(
+                "solve",
+                &forward,
+                &args.workspace,
+                args.api_key_env.as_deref(),
+            )
+        }
         Commands::Resume(args) => dispatcher::dispatch_locked_plugin(
             "resume",
             &args.args,
@@ -523,52 +530,20 @@ async fn main() -> ExitCode {
             None,
         ),
         Commands::Approve(args) => {
-            if !std::io::stdin().is_terminal() {
-                eprintln!(
-                    "REJECT: `riffty approve {}` requires an interactive human TTY (or out-of-repo Ed25519 signature in CI/strict mode); non-TTY/agent self-approval is blocked.",
-                    args.id
-                );
-                return ExitCode::from(dispatcher::EXIT_REJECT);
-            }
             let ws_root = WorkspaceResolver::resolve(&args.repo).root;
-            let state_path = if ws_root.join(".riffty/state/state.json").is_file() {
-                ws_root.join(".riffty/state/state.json")
-            } else {
-                ws_root.join(".riffter/state.json")
-            };
-            let raw_state = match std::fs::read_to_string(&state_path) {
-                Ok(s) => s,
-                Err(_) => {
-                    eprintln!(
-                        "REJECT: No pending pipeline state found at `{}` for approval ID `{}`.",
-                        state_path.display(),
-                        args.id
-                    );
-                    return ExitCode::from(dispatcher::EXIT_REJECT);
+            let tty_verified = std::io::stdin().is_terminal();
+            match validate_and_persist_approval(&ws_root, &args.id, tty_verified) {
+                Ok(_approval_path) => dispatcher::dispatch_locked_plugin(
+                    "resume",
+                    &["--repo".to_string(), ws_root.display().to_string()],
+                    &ws_root,
+                    None,
+                ),
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::from(dispatcher::EXIT_REJECT)
                 }
-            };
-            let state_json: serde_json::Value = match serde_json::from_str(&raw_state) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("REJECT: Corrupt pipeline state JSON: {e}");
-                    return ExitCode::from(dispatcher::EXIT_REJECT);
-                }
-            };
-            let run_id = state_json.get("runId").and_then(|v| v.as_str()).unwrap_or("");
-            let last_status = state_json.get("lastStatus").and_then(|v| v.as_str()).unwrap_or("");
-            if run_id != args.id || last_status != "AWAITING_HUMAN_SEAL" {
-                eprintln!(
-                    "REJECT: Approval ID `{}` does not match a pending AWAITING_HUMAN_SEAL run (found runId=`{run_id}`, status=`{last_status}`).",
-                    args.id
-                );
-                return ExitCode::from(dispatcher::EXIT_REJECT);
             }
-            dispatcher::dispatch_locked_plugin(
-                "resume",
-                &["--repo".to_string(), ws_root.display().to_string()],
-                &ws_root,
-                None,
-            )
         }
         Commands::Status(args) => {
             println!("riffty v{} unified status", env!("CARGO_PKG_VERSION"));
@@ -677,6 +652,7 @@ async fn main() -> ExitCode {
             &args.workspace,
             None,
         ),
+        Commands::Report(args) => liturgy_report::run_report(args),
         Commands::Verify(args) => verify_cmd::run_verify(args),
         Commands::Contract(args) => contract_cmd::run_contract(args),
         Commands::Rules(args) => match args.command {
@@ -1489,4 +1465,342 @@ fn run_test_metrics_ast(root: &Path) -> Result<bool, String> {
     let json = serde_json::to_string(&out).map_err(|e| e.to_string())?;
     println!("{json}");
     Ok(false)
+}
+
+#[derive(Debug, Serialize)]
+struct ApprovalProofRecord {
+    run_id: String,
+    approved_by: String,
+    approved_at_utc: String,
+    state_sha256: String,
+    tty_verified: bool,
+}
+
+fn is_safe_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn validate_and_persist_approval(
+    ws_root: &Path,
+    id: &str,
+    tty_verified: bool,
+) -> Result<PathBuf, String> {
+    if !tty_verified {
+        return Err(format!(
+            "REJECT: `riffty approve {id}` requires an interactive human TTY (or out-of-repo Ed25519 signature in CI/strict mode); non-TTY/agent self-approval is blocked."
+        ));
+    }
+    if !is_safe_run_id(id) {
+        return Err(format!(
+            "REJECT: Invalid approval ID `{id}` (must contain only ASCII letters, digits, `-`, `_`, or `.`, without `..`)."
+        ));
+    }
+
+    let real_ws = ws_root.canonicalize().map_err(|e| {
+        format!(
+            "REJECT: Cannot canonicalize workspace root `{}`: {e}",
+            ws_root.display()
+        )
+    })?;
+
+    let primary_state = ws_root.join(".riffty/state/state.json");
+    let legacy_state = ws_root.join(".riffter/state.json");
+    let state_path = if std::fs::symlink_metadata(&primary_state).is_ok() {
+        primary_state
+    } else {
+        legacy_state
+    };
+
+    let real_state = state_path.canonicalize().map_err(|_| {
+        format!(
+            "REJECT: No pending pipeline state found at `{}` for approval ID `{id}`.",
+            state_path.display()
+        )
+    })?;
+    if !real_state.starts_with(&real_ws) {
+        return Err(format!(
+            "REJECT: Pipeline state `{}` resolves to `{}` outside workspace `{}` (symlink escape blocked).",
+            state_path.display(),
+            real_state.display(),
+            real_ws.display()
+        ));
+    }
+
+    let raw_bytes = std::fs::read(&real_state).map_err(|e| {
+        format!(
+            "REJECT: Failed reading pipeline state `{}`: {e}",
+            real_state.display()
+        )
+    })?;
+    let state_sha256 = liturgy_report::sha256_hex_bytes(&raw_bytes);
+    let state_json: serde_json::Value = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| format!("REJECT: Corrupt pipeline state JSON: {e}"))?;
+
+    let run_id = state_json
+        .get("runId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let last_status = state_json
+        .get("lastStatus")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if run_id != id || last_status != "AWAITING_HUMAN_SEAL" {
+        return Err(format!(
+            "REJECT: Approval ID `{id}` does not match a pending AWAITING_HUMAN_SEAL run (found runId=`{run_id}`, status=`{last_status}`)."
+        ));
+    }
+
+    let approvals_dir = real_ws.join(".riffty").join("state").join("approvals");
+    let resolved_approvals_dir =
+        dispatcher::resolve_path_via_nearest_existing_ancestor(&approvals_dir)
+            .map_err(|e| format!("REJECT: Cannot verify approvals directory containment: {e}"))?;
+    if !resolved_approvals_dir.starts_with(&real_ws) {
+        return Err(format!(
+            "REJECT: Approvals directory `{}` escapes workspace `{}` via symlink.",
+            approvals_dir.display(),
+            real_ws.display()
+        ));
+    }
+    std::fs::create_dir_all(&approvals_dir).map_err(|e| {
+        format!(
+            "REJECT: Failed creating approvals directory `{}`: {e}",
+            approvals_dir.display()
+        )
+    })?;
+    let real_approvals_dir = approvals_dir.canonicalize().map_err(|e| {
+        format!(
+            "REJECT: Cannot canonicalize approvals directory `{}`: {e}",
+            approvals_dir.display()
+        )
+    })?;
+    if !real_approvals_dir.starts_with(&real_ws) {
+        return Err(format!(
+            "REJECT: Approvals directory `{}` escaped workspace `{}`.",
+            real_approvals_dir.display(),
+            real_ws.display()
+        ));
+    }
+
+    let approval_path = real_approvals_dir.join(format!("{run_id}.json"));
+    if let Ok(meta) = std::fs::symlink_metadata(&approval_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "REJECT: Refusing to overwrite symlinked approval proof `{}`.",
+            approval_path.display()
+        ));
+    }
+
+    let approved_by = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "unknown".to_string());
+    let record = ApprovalProofRecord {
+        run_id: run_id.to_string(),
+        approved_by,
+        approved_at_utc: liturgy_report::format_utc_now(),
+        state_sha256,
+        tty_verified: true,
+    };
+    let mut payload = serde_json::to_string_pretty(&record)
+        .map_err(|e| format!("REJECT: Failed serializing approval proof: {e}"))?;
+    payload.push('\n');
+
+    let tmp_name = format!(
+        ".{run_id}.tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = real_approvals_dir.join(tmp_name);
+    {
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let mut f = open_opts.open(&tmp_path).map_err(|e| {
+            format!(
+                "REJECT: Failed creating temporary approval proof `{}`: {e}",
+                tmp_path.display()
+            )
+        })?;
+        f.write_all(payload.as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("REJECT: Failed writing temporary approval proof: {e}")
+        })?;
+        f.sync_all().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("REJECT: Failed syncing temporary approval proof: {e}")
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp_path, &approval_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "REJECT: Failed atomically persisting approval proof `{}`: {e}",
+            approval_path.display()
+        )
+    })?;
+
+    Ok(approval_path)
+}
+
+fn build_solve_forward_args(args: &SolveArgs) -> Vec<String> {
+    let mut forward = args.args.clone();
+    if let Some(ref key_env) = args.api_key_env {
+        let already_has_api_key_env = forward
+            .iter()
+            .any(|a| a == "--api-key-env" || a.starts_with("--api-key-env="));
+        if !already_has_api_key_env {
+            forward.push("--api-key-env".to_string());
+            forward.push(key_env.clone());
+        }
+    }
+    if args.workspace != Path::new(".") {
+        let already_has_repo = forward
+            .iter()
+            .any(|a| a == "--repo" || a == "-r" || a.starts_with("--repo="));
+        if !already_has_repo {
+            forward.push("--repo".to_string());
+            forward.push(args.workspace.display().to_string());
+        }
+    }
+    forward
+}
+
+#[cfg(test)]
+mod approve_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "riffty-approve-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn approve_persists_structured_proof_atomically_when_contained_and_tty_verified() {
+        let ws = make_temp_dir("valid");
+        let state_dir = ws.join(".riffty/state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let state_payload = r#"{"runId":"run-stage2-001","lastStatus":"AWAITING_HUMAN_SEAL"}"#;
+        std::fs::write(state_dir.join("state.json"), state_payload).unwrap();
+
+        let proof_path = validate_and_persist_approval(&ws, "run-stage2-001", true)
+            .expect("valid approval should persist proof");
+        assert!(proof_path.is_file());
+        assert_eq!(
+            proof_path.file_name().and_then(|n| n.to_str()),
+            Some("run-stage2-001.json")
+        );
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&proof_path).unwrap()).unwrap();
+        assert_eq!(parsed["run_id"], "run-stage2-001");
+        assert_eq!(parsed["tty_verified"], true);
+        assert_eq!(
+            parsed["state_sha256"],
+            liturgy_report::sha256_hex_bytes(state_payload.as_bytes())
+        );
+        assert!(parsed["approved_by"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            parsed["approved_at_utc"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z'))
+        );
+
+        // Non-TTY must be rejected
+        assert!(validate_and_persist_approval(&ws, "run-stage2-001", false).is_err());
+
+        // Path traversal run ID must be rejected
+        assert!(validate_and_persist_approval(&ws, "../escape", true).is_err());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approve_rejects_state_json_symlink_escape_outside_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let ws = make_temp_dir("symlink_ws");
+        let outside = make_temp_dir("symlink_outside");
+        let outside_state = outside.join("forged_state.json");
+        std::fs::write(
+            &outside_state,
+            r#"{"runId":"run-evil-001","lastStatus":"AWAITING_HUMAN_SEAL"}"#,
+        )
+        .unwrap();
+
+        let state_dir = ws.join(".riffty/state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        symlink(&outside_state, state_dir.join("state.json")).unwrap();
+
+        let err = validate_and_persist_approval(&ws, "run-evil-001", true).unwrap_err();
+        assert!(
+            err.contains("symlink escape blocked"),
+            "expected symlink escape rejection, got: {err}"
+        );
+        assert!(
+            !ws.join(".riffty/state/approvals/run-evil-001.json").exists(),
+            "must not write approval proof when state.json escapes workspace"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn solve_forwards_api_key_env_and_explicit_workspace_as_repo() {
+        let args = SolveArgs {
+            api_key_env: Some("GEMINI_API_KEY".to_string()),
+            workspace: PathBuf::from("/tmp/target-repo"),
+            args: vec!["--goal".to_string(), "fix bug".to_string()],
+        };
+        let forwarded = build_solve_forward_args(&args);
+        assert_eq!(
+            forwarded,
+            vec![
+                "--goal",
+                "fix bug",
+                "--api-key-env",
+                "GEMINI_API_KEY",
+                "--repo",
+                "/tmp/target-repo",
+            ]
+        );
+
+        // When workspace is default `.` and `--repo` is already passed, do not duplicate
+        let default_ws_args = SolveArgs {
+            api_key_env: Some("OPENAI_API_KEY".to_string()),
+            workspace: PathBuf::from("."),
+            args: vec!["--repo".to_string(), "/tmp/other".to_string()],
+        };
+        let forwarded_default = build_solve_forward_args(&default_ws_args);
+        assert_eq!(
+            forwarded_default,
+            vec!["--repo", "/tmp/other", "--api-key-env", "OPENAI_API_KEY"]
+        );
+    }
 }
