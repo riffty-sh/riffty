@@ -1502,21 +1502,45 @@ fn cli_approve_rejects_non_tty_and_symlink_escape() {
     )
     .unwrap();
 
-    // Non-TTY invocation must fail closed with exit code 3 (EXIT_REJECT) and write no approval proof
+    // Non-TTY invocation must fail closed with exit code 2 and write no approval proof
     let out = Command::new(bin)
         .args(["approve", "run-e2e-1", "--repo", repo.to_str().unwrap()])
+        .env("USER", "alice")
         .stdin(Stdio::null())
         .output()
         .expect("run riffty approve");
     assert_eq!(
         out.status.code(),
-        Some(3),
-        "non-TTY approve must exit 3; stderr={}",
+        Some(2),
+        "non-TTY approve must exit 2; stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
         !repo.join(".riffty/state/approvals/run-e2e-1.json").exists(),
         "rejected approve must not write approval proof"
+    );
+
+    // Spoofed `USER=agent:bot` must fail closed with exit code 3 (EXIT_REJECT)
+    let out_agent = Command::new(bin)
+        .args(["approve", "run-e2e-1", "--repo", repo.to_str().unwrap()])
+        .env("USER", "agent:bot")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run riffty approve with agent:bot");
+    assert_eq!(
+        out_agent.status.code(),
+        Some(3),
+        "agent: principal approve must exit 3; stderr={}",
+        String::from_utf8_lossy(&out_agent.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_agent.stderr).contains("agent:"),
+        "stderr must explain agent: rejection; stderr={}",
+        String::from_utf8_lossy(&out_agent.stderr)
+    );
+    assert!(
+        !repo.join(".riffty/state/approvals/run-e2e-1.json").exists(),
+        "rejected agent: approve must not write approval proof"
     );
 
     let _ = std::fs::remove_dir_all(&repo);

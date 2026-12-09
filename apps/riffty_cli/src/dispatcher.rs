@@ -4,7 +4,8 @@
 //! 1. Trust root is EXCLUSIVELY an out-of-repo lockfile (`~/.riffty/plugins.lock` or
 //!    `RIFFTY_PLUGINS_LOCK` pointing strictly outside workspace, CWD, and `--repo`).
 //! 2. Refuses any binary located inside target workspace / CWD / `--repo` (blocks untrusted repo RCE).
-//! 3. Refuses world-writable lockfiles or binaries on Unix (`mode & 0o002 != 0`).
+//! 3. Refuses world-writable lockfiles or binaries on Unix (`mode & 0o002 != 0`) and
+//!    refuses non-sticky world-writable parent directories (`mode & 0o002 != 0 && mode & 0o1000 == 0`).
 //! 4. Verifies exact 64-char SHA-256 digest of the canonicalized binary before `exec`.
 //! 5. Scrubs the child process environment (`env_clear()` + minimal safe allowlist),
 //!    unconditionally blocks runtime code-injection variables (`LD_PRELOAD`, `DYLD_*`,
@@ -40,6 +41,10 @@ const SAFE_BASE_ENV_KEYS: &[&str] = &[
     "TZ",
     "SHELL",
     "JAVA_HOME",
+    // Preserve anti-nesting / recursion guard sentinels so child orchestrators enforce fail-closed anti-nesting.
+    "ANTIGRAVITY_SESSION",
+    "RIFFTY_INSIDE_ANTIGRAVITY",
+    "RIFFTY_HANDOVER_ACTIVE",
 ];
 
 /// Unconditionally blocked runtime/linker code-injection variables (NEVER forwarded).
@@ -231,6 +236,31 @@ where
     Ok(out)
 }
 
+fn check_dir_not_unsafe_world_writable(dir: &Path, label: &str) -> Result<(), DispatchError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(dir).map_err(|e| {
+            DispatchError::Reject(format!("Cannot stat {label} `{}`: {e}", dir.display()))
+        })?;
+        let mode = meta.permissions().mode();
+        // Allow sticky-bit shared directories (e.g. /tmp with 0o1777) while blocking unsafe
+        // world-writable parent directories where an unprivileged user can swap files.
+        if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
+            return Err(DispatchError::Reject(format!(
+                "{label} `{}` is world-writable without sticky bit (mode {:o}) — refusing to trust.",
+                dir.display(),
+                mode & 0o7777
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, label);
+    }
+    Ok(())
+}
+
 fn check_not_world_writable(path: &Path, label: &str) -> Result<(), DispatchError> {
     #[cfg(unix)]
     {
@@ -245,6 +275,17 @@ fn check_not_world_writable(path: &Path, label: &str) -> Result<(), DispatchErro
                 path.display(),
                 mode & 0o777
             )));
+        }
+        let mut cur = path.parent();
+        while let Some(ancestor) = cur {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            check_dir_not_unsafe_world_writable(
+                ancestor,
+                &format!("Ancestor directory of {label}"),
+            )?;
+            cur = ancestor.parent();
         }
     }
     #[cfg(not(unix))]
@@ -599,6 +640,7 @@ fn init_plugins_lock_with_dirs(
             &["JAVA_HOME", "RIFFTY_TRUSTED_KEYS_DIR"],
         ),
         ("ledger", "riffty-orchestrator", &["logs"], &["JAVA_HOME"]),
+        ("replay", "riffty-orchestrator", &["replay"], &["JAVA_HOME"]),
         ("spec", "riffty-spec", &[], &["JAVA_HOME"]),
         ("govern", "riffty-governor", &[], &[]),
         ("ab", "riffty-ab", &[], &[]),
@@ -638,6 +680,14 @@ fn init_plugins_lock_with_dirs(
                     real_ws.display()
                 )));
             }
+        }
+        let mut cur: Option<&Path> = Some(&real_parent);
+        while let Some(ancestor) = cur {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            check_dir_not_unsafe_world_writable(ancestor, "Lockfile ancestor directory")?;
+            cur = ancestor.parent();
         }
     }
 
@@ -1056,6 +1106,153 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&unrelated_ws);
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatcher_rejects_world_writable_parent_dir_without_sticky_bit_but_allows_sticky_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws = make_temp_dir("ww_parent_ws");
+        let outside = make_temp_dir("ww_parent_outside");
+
+        // 1. Unsafe world-writable parent dir (0o777, no sticky bit) containing a 0o755 binary
+        let unsafe_dir = outside.join("unsafe_dir");
+        fs::create_dir_all(&unsafe_dir).unwrap();
+        let bin_in_unsafe = unsafe_dir.join("plugin.sh");
+        fs::write(&bin_in_unsafe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bin_in_unsafe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let bin_sha = compute_file_sha256(&bin_in_unsafe).unwrap();
+
+        let safe_lock_dir = outside.join("safe_lock_dir");
+        fs::create_dir_all(&safe_lock_dir).unwrap();
+        fs::set_permissions(&safe_lock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let lock_for_unsafe_bin = safe_lock_dir.join("plugins.lock");
+        fs::write(
+            &lock_for_unsafe_bin,
+            format!(
+                "version = 1\n[plugins.unsafe_bin]\nbinary = \"{}\"\nsha256 = \"{}\"\n",
+                bin_in_unsafe.display(),
+                bin_sha
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&lock_for_unsafe_bin, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = verify_locked_plugin("unsafe_bin", &lock_for_unsafe_bin, &ws).unwrap_err();
+        assert!(
+            matches!(err, DispatchError::Reject(ref msg) if msg.contains("world-writable without sticky bit")),
+            "expected parent-dir world-writable rejection for binary, got: {err:?}"
+        );
+
+        // 2. Lockfile itself inside an unsafe world-writable parent dir (0o777, no sticky bit) -> REJECT
+        let lock_in_unsafe_dir = unsafe_dir.join("plugins.lock");
+        fs::write(
+            &lock_in_unsafe_dir,
+            format!(
+                "version = 1\n[plugins.unsafe_bin]\nbinary = \"{}\"\nsha256 = \"{}\"\n",
+                bin_in_unsafe.display(),
+                bin_sha
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&lock_in_unsafe_dir, fs::Permissions::from_mode(0o600)).unwrap();
+        let err_lock = load_and_verify_lockfile(&lock_in_unsafe_dir, &ws).unwrap_err();
+        assert!(
+            matches!(err_lock, DispatchError::Reject(ref msg) if msg.contains("world-writable without sticky bit")),
+            "expected parent-dir world-writable rejection for lockfile, got: {err_lock:?}"
+        );
+
+        // 3. Sticky-bit world-writable parent dir (0o1777, like /tmp) containing 0o755 binary + 0o600 lockfile -> OK
+        let sticky_dir = outside.join("sticky_dir");
+        fs::create_dir_all(&sticky_dir).unwrap();
+        let bin_in_sticky = sticky_dir.join("sticky_plugin.sh");
+        fs::write(&bin_in_sticky, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bin_in_sticky, fs::Permissions::from_mode(0o755)).unwrap();
+        let sticky_sha = compute_file_sha256(&bin_in_sticky).unwrap();
+        let lock_in_sticky = sticky_dir.join("plugins.lock");
+        fs::write(
+            &lock_in_sticky,
+            format!(
+                "version = 1\n[plugins.sticky_ok]\nbinary = \"{}\"\nsha256 = \"{}\"\n",
+                bin_in_sticky.display(),
+                sticky_sha
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&lock_in_sticky, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o1777)).unwrap();
+
+        assert!(
+            verify_locked_plugin("sticky_ok", &lock_in_sticky, &ws).is_ok(),
+            "sticky-bit parent directory (0o1777) should be allowed when files are not world-writable"
+        );
+
+        // 4. Unsafe world-writable GRANDPARENT dir (0o777, no sticky bit) containing a 0o755 child dir and 0o755 binary -> REJECT
+        let unsafe_grandparent = outside.join("unsafe_grandparent");
+        let safe_child = unsafe_grandparent.join("safe_child");
+        fs::create_dir_all(&safe_child).unwrap();
+        let bin_in_grandchild = safe_child.join("grandchild_plugin.sh");
+        fs::write(&bin_in_grandchild, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bin_in_grandchild, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&safe_child, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&unsafe_grandparent, fs::Permissions::from_mode(0o777)).unwrap();
+        let grandchild_sha = compute_file_sha256(&bin_in_grandchild).unwrap();
+        let lock_for_grandchild = safe_lock_dir.join("grandchild.lock");
+        fs::write(
+            &lock_for_grandchild,
+            format!(
+                "version = 1\n[plugins.grandchild]\nbinary = \"{}\"\nsha256 = \"{}\"\n",
+                bin_in_grandchild.display(),
+                grandchild_sha
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&lock_for_grandchild, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err_grandparent = verify_locked_plugin("grandchild", &lock_for_grandchild, &ws).unwrap_err();
+        assert!(
+            matches!(err_grandparent, DispatchError::Reject(ref msg) if msg.contains("world-writable without sticky bit")),
+            "expected grandparent-dir world-writable rejection, got: {err_grandparent:?}"
+        );
+
+        let _ = fs::set_permissions(&unsafe_grandparent, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn init_plugins_lock_pins_replay_command_pointing_to_riffty_orchestrator() {
+        let ws = make_temp_dir("replay_ws");
+        let outside = make_temp_dir("replay_outside");
+        let bin_dir = outside.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let orch_bin = bin_dir.join("riffty-orchestrator");
+        fs::write(&orch_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&orch_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let out_lock = outside.join("plugins.lock");
+        let real_ws = ws.canonicalize().unwrap();
+        let count = init_plugins_lock_with_dirs(&out_lock, &[bin_dir], &[real_ws])
+            .expect("lock init should pin orchestrator subcommands including replay");
+        assert_eq!(count, 4); // solve, resume, ledger, replay
+
+        let parsed = load_and_verify_lockfile(&out_lock, &ws).expect("lockfile valid");
+        let replay = parsed.plugins.get("replay").expect("replay plugin pinned");
+        assert_eq!(replay.binary, orch_bin.canonicalize().unwrap());
+        assert_eq!(replay.default_args, vec!["replay".to_string()]);
+        assert_eq!(replay.allow_env, vec!["JAVA_HOME".to_string()]);
 
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&outside);

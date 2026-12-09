@@ -48,7 +48,7 @@ use serde::Serialize;
     name = "riffty",
     version,
     about = "Deterministic polyglot (Python, JS/TS & Java) bug detector, verification engine & surgical byte-offset remediator",
-    after_help = "Secondary Modules (run `riffty <module> --help` for details):\n  runtime, rules, verify, contract, explain, spec, e2e, govern,\n  review (craft|board), rsi, ledger, ab, efficiency, infra, report"
+    after_help = "Secondary Modules (run `riffty <module> --help` for details):\n  runtime, rules, verify, contract, explain, spec, e2e, govern,\n  review (craft|board), rsi, ledger, replay, ab, efficiency, infra, report"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -113,6 +113,9 @@ enum Commands {
     /// Inspect immutable hash-chained audit ledger events
     #[command(hide = true)]
     Ledger(PassthroughArgs),
+    /// Deterministic Flight Recorder offline replay (`riffter replay`)
+    #[command(hide = true)]
+    Replay(PassthroughArgs),
     /// Empirical alternating AB/BA comparative benchmarking (`riffty-ab`)
     #[command(hide = true)]
     Ab(PassthroughArgs),
@@ -155,6 +158,14 @@ struct ApproveArgs {
     /// Target repository root
     #[arg(long, default_value = ".")]
     repo: PathBuf,
+
+    /// Require `.riffty/seal/spec.seal.json` + `.riffty/seal/spec.seal.sig` and out-of-repo Ed25519 trust store (fail closed with exit 3)
+    #[arg(long, default_value_t = false)]
+    strict: bool,
+
+    /// Optional explicit human principal (defaults to `$USER` / `$LOGNAME`; `agent:` principals are always rejected)
+    #[arg(long, alias = "principal")]
+    approved_by: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -532,16 +543,24 @@ async fn main() -> ExitCode {
         Commands::Approve(args) => {
             let ws_root = WorkspaceResolver::resolve(&args.repo).root;
             let tty_verified = std::io::stdin().is_terminal();
-            match validate_and_persist_approval(&ws_root, &args.id, tty_verified) {
-                Ok(_approval_path) => dispatcher::dispatch_locked_plugin(
-                    "resume",
-                    &["--repo".to_string(), ws_root.display().to_string()],
-                    &ws_root,
-                    None,
-                ),
+            let principal = resolve_approval_principal(args.approved_by.as_deref());
+            let trusted_keys_dir = resolve_trusted_keys_dir();
+            match validate_and_persist_approval_strict(
+                &ws_root,
+                &args.id,
+                tty_verified,
+                &principal,
+                args.strict,
+                trusted_keys_dir.as_deref(),
+            ) {
+                Ok(_approval_path) => {
+                    let forward_args =
+                        build_approve_resume_forward_args(&ws_root, &args.id, args.strict);
+                    dispatcher::dispatch_locked_plugin("resume", &forward_args, &ws_root, None)
+                }
                 Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::from(dispatcher::EXIT_REJECT)
+                    eprintln!("{}", err.message());
+                    ExitCode::from(err.exit_code())
                 }
             }
         }
@@ -642,6 +661,12 @@ async fn main() -> ExitCode {
         ),
         Commands::Ledger(args) => dispatcher::dispatch_locked_plugin(
             "ledger",
+            &args.args,
+            &args.workspace,
+            None,
+        ),
+        Commands::Replay(args) => dispatcher::dispatch_locked_plugin(
+            "replay",
             &args.args,
             &args.workspace,
             None,
@@ -1467,6 +1492,27 @@ fn run_test_metrics_ast(root: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ApproveError {
+    NonTty(String),
+    Reject(String),
+}
+
+impl ApproveError {
+    fn exit_code(&self) -> u8 {
+        match self {
+            Self::NonTty(_) => 2,
+            Self::Reject(_) => dispatcher::EXIT_REJECT,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::NonTty(msg) | Self::Reject(msg) => msg,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ApprovalProofRecord {
     run_id: String,
@@ -1474,6 +1520,12 @@ struct ApprovalProofRecord {
     approved_at_utc: String,
     state_sha256: String,
     tty_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seal_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seal_sig_sha256: Option<String>,
 }
 
 fn is_safe_run_id(id: &str) -> bool {
@@ -1485,28 +1537,282 @@ fn is_safe_run_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+fn resolve_approval_principal(explicit: Option<&str>) -> String {
+    if let Some(p) = explicit {
+        return p.to_string();
+    }
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+fn resolve_trusted_keys_dir() -> Option<PathBuf> {
+    if let Ok(override_dir) = std::env::var("RIFFTY_TRUSTED_KEYS_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(|home| PathBuf::from(home).join(".riffty").join("trusted_keys"))
+}
+
+fn is_valid_principal_username(username: &str) -> bool {
+    !username.is_empty()
+        && username
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'))
+}
+
+fn validate_human_principal(principal: &str) -> Result<String, ApproveError> {
+    let trimmed = principal.trim();
+    if trimmed.is_empty() {
+        return Err(ApproveError::Reject(
+            "REJECT: Approval principal (`approved_by` / `$USER`) must be non-empty.".to_string(),
+        ));
+    }
+    if let Some((namespace, username)) = trimmed.split_once(':') {
+        if !namespace.eq_ignore_ascii_case("user") {
+            return Err(ApproveError::Reject(format!(
+                "REJECT: Principal `{trimmed}` uses disallowed namespace `{namespace}:` — only human `user:` principals (or bare human usernames) are permitted; `agent:`/`system:`/`workload:` self-approval is strictly forbidden."
+            )));
+        }
+        if !is_valid_principal_username(username) {
+            return Err(ApproveError::Reject(format!(
+                "REJECT: Principal `{trimmed}` has invalid username `{username}` (must match `[A-Za-z0-9._@-]+`)."
+            )));
+        }
+        return Ok(format!("user:{username}"));
+    }
+    if !is_valid_principal_username(trimmed) {
+        return Err(ApproveError::Reject(format!(
+            "REJECT: Principal `{trimmed}` contains invalid characters (must match `[A-Za-z0-9._@-]+`)."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_approve_resume_forward_args(ws_root: &Path, id: &str, strict: bool) -> Vec<String> {
+    let mut forward_args = vec![
+        "--repo".to_string(),
+        ws_root.display().to_string(),
+        "--resume".to_string(),
+        id.to_string(),
+    ];
+    if strict {
+        forward_args.push("--strict".to_string());
+    }
+    forward_args
+}
+
+fn verify_strict_ed25519_seal(
+    real_ws: &Path,
+    trusted_keys_dir: Option<&Path>,
+) -> Result<(String, String), ApproveError> {
+    let seal_json_path = real_ws.join(".riffty").join("seal").join("spec.seal.json");
+    let seal_sig_path = real_ws.join(".riffty").join("seal").join("spec.seal.sig");
+
+    let real_seal_json = seal_json_path.canonicalize().map_err(|_| {
+        ApproveError::Reject(format!(
+            "REJECT: `--strict` requires Ed25519 seal manifest `{}`.",
+            seal_json_path.display()
+        ))
+    })?;
+    let real_seal_sig = seal_sig_path.canonicalize().map_err(|_| {
+        ApproveError::Reject(format!(
+            "REJECT: `--strict` requires Ed25519 seal signature `{}`.",
+            seal_sig_path.display()
+        ))
+    })?;
+
+    if !real_seal_json.starts_with(real_ws) || !real_seal_sig.starts_with(real_ws) {
+        return Err(ApproveError::Reject(
+            "REJECT: `--strict` seal file escapes workspace via symlink.".to_string(),
+        ));
+    }
+    if !real_seal_json.is_file() || !real_seal_sig.is_file() {
+        return Err(ApproveError::Reject(
+            "REJECT: `--strict` requires regular files `.riffty/seal/spec.seal.json` and `.riffty/seal/spec.seal.sig`.".to_string(),
+        ));
+    }
+
+    let seal_json_bytes = std::fs::read(&real_seal_json).map_err(|e| {
+        ApproveError::Reject(format!(
+            "REJECT: `--strict` failed reading `{}`: {e}",
+            real_seal_json.display()
+        ))
+    })?;
+    if seal_json_bytes.is_empty() {
+        return Err(ApproveError::Reject(
+            "REJECT: `--strict` seal manifest `.riffty/seal/spec.seal.json` is empty.".to_string(),
+        ));
+    }
+    let parsed_seal: serde_json::Value = serde_json::from_slice(&seal_json_bytes).map_err(|e| {
+        ApproveError::Reject(format!(
+            "REJECT: `--strict` seal manifest `.riffty/seal/spec.seal.json` is malformed JSON: {e}"
+        ))
+    })?;
+    if !parsed_seal.is_object() {
+        return Err(ApproveError::Reject(
+            "REJECT: `--strict` seal manifest `.riffty/seal/spec.seal.json` must be a JSON object."
+                .to_string(),
+        ));
+    }
+
+    let seal_sig_bytes = std::fs::read(&real_seal_sig).map_err(|e| {
+        ApproveError::Reject(format!(
+            "REJECT: `--strict` failed reading `{}`: {e}",
+            real_seal_sig.display()
+        ))
+    })?;
+    let sig_str = std::str::from_utf8(&seal_sig_bytes)
+        .map_err(|_| {
+            ApproveError::Reject(
+                "REJECT: `--strict` seal signature `.riffty/seal/spec.seal.sig` must be valid UTF-8."
+                    .to_string(),
+            )
+        })?
+        .trim();
+    if sig_str.is_empty() {
+        return Err(ApproveError::Reject(
+            "REJECT: `--strict` seal signature `.riffty/seal/spec.seal.sig` is empty.".to_string(),
+        ));
+    }
+
+    let keys_dir = trusted_keys_dir.ok_or_else(|| {
+        ApproveError::Reject(
+            "REJECT: `--strict` requires an out-of-repo Ed25519 trust store (`RIFFTY_TRUSTED_KEYS_DIR` or `~/.riffty/trusted_keys`)."
+                .to_string(),
+        )
+    })?;
+    let real_keys_dir = keys_dir.canonicalize().map_err(|_| {
+        ApproveError::Reject(format!(
+            "REJECT: `--strict` out-of-repo Ed25519 trust store `{}` is missing.",
+            keys_dir.display()
+        ))
+    })?;
+    if !real_keys_dir.is_dir() {
+        return Err(ApproveError::Reject(format!(
+            "REJECT: `--strict` out-of-repo Ed25519 trust store `{}` is not a directory.",
+            real_keys_dir.display()
+        )));
+    }
+    if real_keys_dir.starts_with(real_ws) {
+        return Err(ApproveError::Reject(format!(
+            "REJECT: `--strict` Ed25519 trust store `{}` resides inside workspace `{}` — refusing in-repo public key trust root.",
+            real_keys_dir.display(),
+            real_ws.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&real_keys_dir)
+            .map_err(|e| {
+                ApproveError::Reject(format!(
+                    "REJECT: Cannot stat Ed25519 trust store `{}`: {e}",
+                    real_keys_dir.display()
+                ))
+            })?
+            .permissions()
+            .mode();
+        if (dir_mode & 0o002) != 0 && (dir_mode & 0o1000) == 0 {
+            return Err(ApproveError::Reject(format!(
+                "REJECT: `--strict` Ed25519 trust store `{}` is world-writable without sticky bit.",
+                real_keys_dir.display()
+            )));
+        }
+    }
+
+    let entries = std::fs::read_dir(&real_keys_dir).map_err(|e| {
+        ApproveError::Reject(format!(
+            "REJECT: `--strict` cannot read Ed25519 trust store `{}`: {e}",
+            real_keys_dir.display()
+        ))
+    })?;
+    let mut found_trusted_pub = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("pub") {
+            continue;
+        }
+        let Ok(real_pub) = path.canonicalize() else {
+            continue;
+        };
+        if real_pub.starts_with(real_ws) || !real_pub.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&real_pub)
+                && (meta.permissions().mode() & 0o002) != 0
+            {
+                continue;
+            }
+        }
+        if std::fs::read(&real_pub).is_ok_and(|b| !b.is_empty()) {
+            found_trusted_pub = true;
+            break;
+        }
+    }
+    if !found_trusted_pub {
+        return Err(ApproveError::Reject(format!(
+            "REJECT: `--strict` requires at least one non-empty out-of-repo `.pub` Ed25519 key in `{}`.",
+            real_keys_dir.display()
+        )));
+    }
+
+    Ok((
+        liturgy_report::sha256_hex_bytes(&seal_json_bytes),
+        liturgy_report::sha256_hex_bytes(&seal_sig_bytes),
+    ))
+}
+
+#[cfg(test)]
 fn validate_and_persist_approval(
     ws_root: &Path,
     id: &str,
     tty_verified: bool,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, ApproveError> {
+    let principal = resolve_approval_principal(None);
+    validate_and_persist_approval_strict(ws_root, id, tty_verified, &principal, false, None)
+}
+
+fn validate_and_persist_approval_strict(
+    ws_root: &Path,
+    id: &str,
+    tty_verified: bool,
+    principal: &str,
+    strict: bool,
+    trusted_keys_dir: Option<&Path>,
+) -> Result<PathBuf, ApproveError> {
+    let approved_by = validate_human_principal(principal)?;
     if !tty_verified {
-        return Err(format!(
-            "REJECT: `riffty approve {id}` requires an interactive human TTY (or out-of-repo Ed25519 signature in CI/strict mode); non-TTY/agent self-approval is blocked."
-        ));
+        return Err(ApproveError::NonTty(format!(
+            "REJECT: `riffty approve {id}` requires an interactive human TTY; non-TTY/agent self-approval is blocked."
+        )));
     }
     if !is_safe_run_id(id) {
-        return Err(format!(
+        return Err(ApproveError::Reject(format!(
             "REJECT: Invalid approval ID `{id}` (must contain only ASCII letters, digits, `-`, `_`, or `.`, without `..`)."
-        ));
+        )));
     }
 
     let real_ws = ws_root.canonicalize().map_err(|e| {
-        format!(
+        ApproveError::Reject(format!(
             "REJECT: Cannot canonicalize workspace root `{}`: {e}",
             ws_root.display()
-        )
+        ))
     })?;
+
+    let strict_hashes = if strict {
+        Some(verify_strict_ed25519_seal(&real_ws, trusted_keys_dir)?)
+    } else {
+        None
+    };
 
     let primary_state = ws_root.join(".riffty/state/state.json");
     let legacy_state = ws_root.join(".riffter/state.json");
@@ -1517,29 +1823,29 @@ fn validate_and_persist_approval(
     };
 
     let real_state = state_path.canonicalize().map_err(|_| {
-        format!(
+        ApproveError::Reject(format!(
             "REJECT: No pending pipeline state found at `{}` for approval ID `{id}`.",
             state_path.display()
-        )
+        ))
     })?;
     if !real_state.starts_with(&real_ws) {
-        return Err(format!(
+        return Err(ApproveError::Reject(format!(
             "REJECT: Pipeline state `{}` resolves to `{}` outside workspace `{}` (symlink escape blocked).",
             state_path.display(),
             real_state.display(),
             real_ws.display()
-        ));
+        )));
     }
 
     let raw_bytes = std::fs::read(&real_state).map_err(|e| {
-        format!(
+        ApproveError::Reject(format!(
             "REJECT: Failed reading pipeline state `{}`: {e}",
             real_state.display()
-        )
+        ))
     })?;
     let state_sha256 = liturgy_report::sha256_hex_bytes(&raw_bytes);
     let state_json: serde_json::Value = serde_json::from_slice(&raw_bytes)
-        .map_err(|e| format!("REJECT: Corrupt pipeline state JSON: {e}"))?;
+        .map_err(|e| ApproveError::Reject(format!("REJECT: Corrupt pipeline state JSON: {e}")))?;
 
     let run_id = state_json
         .get("runId")
@@ -1550,64 +1856,71 @@ fn validate_and_persist_approval(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if run_id != id || last_status != "AWAITING_HUMAN_SEAL" {
-        return Err(format!(
+        return Err(ApproveError::Reject(format!(
             "REJECT: Approval ID `{id}` does not match a pending AWAITING_HUMAN_SEAL run (found runId=`{run_id}`, status=`{last_status}`)."
-        ));
+        )));
     }
 
     let approvals_dir = real_ws.join(".riffty").join("state").join("approvals");
     let resolved_approvals_dir =
-        dispatcher::resolve_path_via_nearest_existing_ancestor(&approvals_dir)
-            .map_err(|e| format!("REJECT: Cannot verify approvals directory containment: {e}"))?;
+        dispatcher::resolve_path_via_nearest_existing_ancestor(&approvals_dir).map_err(|e| {
+            ApproveError::Reject(format!(
+                "REJECT: Cannot verify approvals directory containment: {e}"
+            ))
+        })?;
     if !resolved_approvals_dir.starts_with(&real_ws) {
-        return Err(format!(
+        return Err(ApproveError::Reject(format!(
             "REJECT: Approvals directory `{}` escapes workspace `{}` via symlink.",
             approvals_dir.display(),
             real_ws.display()
-        ));
+        )));
     }
     std::fs::create_dir_all(&approvals_dir).map_err(|e| {
-        format!(
+        ApproveError::Reject(format!(
             "REJECT: Failed creating approvals directory `{}`: {e}",
             approvals_dir.display()
-        )
+        ))
     })?;
     let real_approvals_dir = approvals_dir.canonicalize().map_err(|e| {
-        format!(
+        ApproveError::Reject(format!(
             "REJECT: Cannot canonicalize approvals directory `{}`: {e}",
             approvals_dir.display()
-        )
+        ))
     })?;
     if !real_approvals_dir.starts_with(&real_ws) {
-        return Err(format!(
+        return Err(ApproveError::Reject(format!(
             "REJECT: Approvals directory `{}` escaped workspace `{}`.",
             real_approvals_dir.display(),
             real_ws.display()
-        ));
+        )));
     }
 
     let approval_path = real_approvals_dir.join(format!("{run_id}.json"));
     if let Ok(meta) = std::fs::symlink_metadata(&approval_path)
         && meta.file_type().is_symlink()
     {
-        return Err(format!(
+        return Err(ApproveError::Reject(format!(
             "REJECT: Refusing to overwrite symlinked approval proof `{}`.",
             approval_path.display()
-        ));
+        )));
     }
 
-    let approved_by = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "unknown".to_string());
+    let (strict_mode, seal_sha256, seal_sig_sha256) = match strict_hashes {
+        Some((s_sha, sig_sha)) => (Some(true), Some(s_sha), Some(sig_sha)),
+        None => (None, None, None),
+    };
     let record = ApprovalProofRecord {
         run_id: run_id.to_string(),
         approved_by,
         approved_at_utc: liturgy_report::format_utc_now(),
         state_sha256,
         tty_verified: true,
+        strict_mode,
+        seal_sha256,
+        seal_sig_sha256,
     };
     let mut payload = serde_json::to_string_pretty(&record)
-        .map_err(|e| format!("REJECT: Failed serializing approval proof: {e}"))?;
+        .map_err(|e| ApproveError::Reject(format!("REJECT: Failed serializing approval proof: {e}")))?;
     payload.push('\n');
 
     let tmp_name = format!(
@@ -1628,18 +1941,18 @@ fn validate_and_persist_approval(
             open_opts.mode(0o600);
         }
         let mut f = open_opts.open(&tmp_path).map_err(|e| {
-            format!(
+            ApproveError::Reject(format!(
                 "REJECT: Failed creating temporary approval proof `{}`: {e}",
                 tmp_path.display()
-            )
+            ))
         })?;
         f.write_all(payload.as_bytes()).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
-            format!("REJECT: Failed writing temporary approval proof: {e}")
+            ApproveError::Reject(format!("REJECT: Failed writing temporary approval proof: {e}"))
         })?;
         f.sync_all().map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
-            format!("REJECT: Failed syncing temporary approval proof: {e}")
+            ApproveError::Reject(format!("REJECT: Failed syncing temporary approval proof: {e}"))
         })?;
     }
     #[cfg(unix)]
@@ -1649,10 +1962,10 @@ fn validate_and_persist_approval(
     }
     std::fs::rename(&tmp_path, &approval_path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
-        format!(
+        ApproveError::Reject(format!(
             "REJECT: Failed atomically persisting approval proof `{}`: {e}",
             approval_path.display()
-        )
+        ))
     })?;
 
     Ok(approval_path)
@@ -1660,22 +1973,37 @@ fn validate_and_persist_approval(
 
 fn build_solve_forward_args(args: &SolveArgs) -> Vec<String> {
     let mut forward = args.args.clone();
+    let dd_pos = forward.iter().position(|a| a == "--");
+    let pre_dd = match dd_pos {
+        Some(idx) => &forward[..idx],
+        None => &forward[..],
+    };
+
+    let mut to_insert = Vec::new();
     if let Some(ref key_env) = args.api_key_env {
-        let already_has_api_key_env = forward
+        let already_has_api_key_env = pre_dd
             .iter()
             .any(|a| a == "--api-key-env" || a.starts_with("--api-key-env="));
         if !already_has_api_key_env {
-            forward.push("--api-key-env".to_string());
-            forward.push(key_env.clone());
+            to_insert.push("--api-key-env".to_string());
+            to_insert.push(key_env.clone());
         }
     }
     if args.workspace != Path::new(".") {
-        let already_has_repo = forward
+        let already_has_repo = pre_dd
             .iter()
             .any(|a| a == "--repo" || a == "-r" || a.starts_with("--repo="));
         if !already_has_repo {
-            forward.push("--repo".to_string());
-            forward.push(args.workspace.display().to_string());
+            to_insert.push("--repo".to_string());
+            to_insert.push(args.workspace.display().to_string());
+        }
+    }
+
+    if !to_insert.is_empty() {
+        if let Some(idx) = dd_pos {
+            forward.splice(idx..idx, to_insert);
+        } else {
+            forward.extend(to_insert);
         }
     }
     forward
@@ -1730,13 +2058,164 @@ mod approve_tests {
                 .is_some_and(|s| s.ends_with('Z'))
         );
 
-        // Non-TTY must be rejected
-        assert!(validate_and_persist_approval(&ws, "run-stage2-001", false).is_err());
+        // Non-TTY must be rejected with exit code 2
+        let non_tty_err = validate_and_persist_approval(&ws, "run-stage2-001", false).unwrap_err();
+        assert_eq!(non_tty_err.exit_code(), 2);
 
-        // Path traversal run ID must be rejected
-        assert!(validate_and_persist_approval(&ws, "../escape", true).is_err());
+        // Path traversal run ID must be rejected with exit code 3
+        let trav_err = validate_and_persist_approval(&ws, "../escape", true).unwrap_err();
+        assert_eq!(trav_err.exit_code(), dispatcher::EXIT_REJECT);
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn approve_rejects_agent_principal_even_when_tty_verified() {
+        let ws = make_temp_dir("agent_principal");
+        let state_dir = ws.join(".riffty/state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("state.json"),
+            r#"{"runId":"run-stage3-agent","lastStatus":"AWAITING_HUMAN_SEAL"}"#,
+        )
+        .unwrap();
+
+        for spoofed in [
+            "agent:bot",
+            "Agent:claude",
+            "AGENT:orchestrator",
+            "system:riffty",
+            "SYSTEM:root",
+            "workload:k8s-runner",
+            "foo:bar",
+            ":alice",
+            "user:",
+            "user:agent:bot",
+            "alice bob",
+            "../evil",
+        ] {
+            let err = validate_and_persist_approval_strict(
+                &ws,
+                "run-stage3-agent",
+                true,
+                spoofed,
+                false,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.exit_code(),
+                dispatcher::EXIT_REJECT,
+                "principal `{spoofed}` must fail closed with exit 3"
+            );
+        }
+        assert!(
+            !ws.join(".riffty/state/approvals/run-stage3-agent.json").exists(),
+            "must not persist approval proof for disallowed principal"
+        );
+
+        // Valid `user:` namespace (case-insensitive) and valid bare username succeed
+        assert_eq!(validate_human_principal("user:alice.smith-1_2@corp.com").unwrap(), "user:alice.smith-1_2@corp.com");
+        assert_eq!(validate_human_principal("USER:bob").unwrap(), "user:bob");
+        assert_eq!(validate_human_principal("alice").unwrap(), "alice");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn approve_forwards_resume_id_and_strict_flag_to_orchestrator() {
+        let ws = PathBuf::from("/tmp/example-repo");
+        assert_eq!(
+            build_approve_resume_forward_args(&ws, "run-42", false),
+            vec!["--repo", "/tmp/example-repo", "--resume", "run-42"]
+        );
+        assert_eq!(
+            build_approve_resume_forward_args(&ws, "run-42", true),
+            vec!["--repo", "/tmp/example-repo", "--resume", "run-42", "--strict"]
+        );
+    }
+
+    #[test]
+    fn approve_strict_enforces_ed25519_seal_files_and_out_of_repo_trust_store() {
+        let ws = make_temp_dir("strict_ws");
+        let outside_keys = make_temp_dir("strict_keys");
+        let state_dir = ws.join(".riffty/state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("state.json"),
+            r#"{"runId":"run-stage3-strict","lastStatus":"AWAITING_HUMAN_SEAL"}"#,
+        )
+        .unwrap();
+
+        // 1. Missing seal files -> fail closed with exit 3
+        let err_missing = validate_and_persist_approval_strict(
+            &ws,
+            "run-stage3-strict",
+            true,
+            "alice",
+            true,
+            Some(&outside_keys),
+        )
+        .unwrap_err();
+        assert_eq!(err_missing.exit_code(), dispatcher::EXIT_REJECT);
+
+        // 2. Present seal files, but missing .pub key in out-of-repo trust store -> fail closed with exit 3
+        let seal_dir = ws.join(".riffty/seal");
+        std::fs::create_dir_all(&seal_dir).unwrap();
+        std::fs::write(
+            seal_dir.join("spec.seal.json"),
+            r#"{"specFile":"docs/eventstorming.yml","specSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        )
+        .unwrap();
+        std::fs::write(seal_dir.join("spec.seal.sig"), "c2lnbmF0dXJlLWJ5dGVz").unwrap();
+
+        let err_no_key = validate_and_persist_approval_strict(
+            &ws,
+            "run-stage3-strict",
+            true,
+            "alice",
+            true,
+            Some(&outside_keys),
+        )
+        .unwrap_err();
+        assert_eq!(err_no_key.exit_code(), dispatcher::EXIT_REJECT);
+
+        // 3. Trust store placed INSIDE repo -> fail closed with exit 3
+        let in_repo_keys = ws.join(".riffty/trusted_keys");
+        std::fs::create_dir_all(&in_repo_keys).unwrap();
+        std::fs::write(in_repo_keys.join("human.pub"), "FAKE-ED25519-PUBKEY").unwrap();
+        let err_in_repo = validate_and_persist_approval_strict(
+            &ws,
+            "run-stage3-strict",
+            true,
+            "alice",
+            true,
+            Some(&in_repo_keys),
+        )
+        .unwrap_err();
+        assert_eq!(err_in_repo.exit_code(), dispatcher::EXIT_REJECT);
+        assert!(err_in_repo.message().contains("inside workspace"));
+
+        // 4. Valid seal pair + valid out-of-repo .pub key -> succeeds with 0600 proof
+        std::fs::write(outside_keys.join("human.pub"), "MCowBQYDK2VwAyEAexample").unwrap();
+        let proof_path = validate_and_persist_approval_strict(
+            &ws,
+            "run-stage3-strict",
+            true,
+            "alice",
+            true,
+            Some(&outside_keys),
+        )
+        .expect("strict approval with valid seal + out-of-repo trust store should succeed");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&proof_path).unwrap()).unwrap();
+        assert_eq!(parsed["strict_mode"], true);
+        assert_eq!(parsed["approved_by"], "alice");
+        assert!(parsed["seal_sha256"].as_str().is_some_and(|s| s.len() == 64));
+        assert!(parsed["seal_sig_sha256"].as_str().is_some_and(|s| s.len() == 64));
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside_keys);
     }
 
     #[cfg(unix)]
@@ -1759,8 +2238,9 @@ mod approve_tests {
 
         let err = validate_and_persist_approval(&ws, "run-evil-001", true).unwrap_err();
         assert!(
-            err.contains("symlink escape blocked"),
-            "expected symlink escape rejection, got: {err}"
+            err.message().contains("symlink escape blocked"),
+            "expected symlink escape rejection, got: {}",
+            err.message()
         );
         assert!(
             !ws.join(".riffty/state/approvals/run-evil-001.json").exists(),
@@ -1802,5 +2282,53 @@ mod approve_tests {
             forwarded_default,
             vec!["--repo", "/tmp/other", "--api-key-env", "OPENAI_API_KEY"]
         );
+
+        // Flags MUST be inserted BEFORE `--` separator if present
+        let dd_args = SolveArgs {
+            api_key_env: Some("GEMINI_API_KEY".to_string()),
+            workspace: PathBuf::from("/tmp/target-repo"),
+            args: vec![
+                "--goal".to_string(),
+                "fix bug".to_string(),
+                "--".to_string(),
+                "--repo".to_string(),
+                "positional-arg".to_string(),
+            ],
+        };
+        let forwarded_dd = build_solve_forward_args(&dd_args);
+        assert_eq!(
+            forwarded_dd,
+            vec![
+                "--goal",
+                "fix bug",
+                "--api-key-env",
+                "GEMINI_API_KEY",
+                "--repo",
+                "/tmp/target-repo",
+                "--",
+                "--repo",
+                "positional-arg",
+            ]
+        );
+    }
+
+    #[test]
+    fn root_cli_exposes_strictly_seven_primary_task_verbs_and_hides_replay() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let visible: Vec<&str> = cmd
+            .get_subcommands()
+            .filter(|sc| !sc.is_hide_set() && sc.get_name() != "help")
+            .map(|sc| sc.get_name())
+            .collect();
+        assert_eq!(
+            visible,
+            vec!["check", "solve", "approve", "resume", "status", "doctor", "mcp"]
+        );
+        let replay_sc = cmd
+            .get_subcommands()
+            .find(|sc| sc.get_name() == "replay")
+            .expect("hidden replay subcommand must be registered");
+        assert!(replay_sc.is_hide_set(), "replay must stay hidden from root --help");
     }
 }

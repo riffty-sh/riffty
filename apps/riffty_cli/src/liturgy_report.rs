@@ -50,6 +50,10 @@ pub struct ReportArgs {
     /// Optional RFC 3339 UTC timestamp override for reproducible builds (also honors `SOURCE_DATE_EPOCH`)
     #[arg(long)]
     pub timestamp: Option<String>,
+
+    /// Exit with code 1 when `overall_status` is `FAIL` (CI gate enforcement)
+    #[arg(long, alias = "strict", default_value_t = false)]
+    pub fail_on_gate_failure: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -336,7 +340,14 @@ pub fn run_report(args: ReportArgs) -> ExitCode {
                 outcome.report_md_sha256
             );
             println!("  SHA256SUMS.txt: {}", outcome.sha256sums_path.display());
-            ExitCode::SUCCESS
+            if args.fail_on_gate_failure && outcome.report.overall_status == "FAIL" {
+                eprintln!(
+                    "riffty report: gate failure detected (overall_status=FAIL) with --fail-on-gate-failure; exiting 1."
+                );
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(err) => {
             eprintln!("riffty report error: {err}");
@@ -819,8 +830,8 @@ fn parse_memory_jsonl(path: &Path) -> Result<(MemorySummary, InputDigest), Strin
         })?;
 
         entry_count += 1;
-        if let Some(sv) = obj.get("schema_version") {
-            match sv.as_str() {
+        match obj.get("schema_version") {
+            Some(sv) => match sv.as_str() {
                 Some("memory-interaction.v1") => {}
                 other => {
                     return Err(format!(
@@ -829,10 +840,17 @@ fn parse_memory_jsonl(path: &Path) -> Result<(MemorySummary, InputDigest), Strin
                         idx + 1
                     ));
                 }
+            },
+            None => {
+                return Err(format!(
+                    "missing required `schema_version` in --memory-jsonl `{}` at line {}: expected `memory-interaction.v1`",
+                    path.display(),
+                    idx + 1
+                ));
             }
         }
-        if let Some(adv) = obj.get("advisory_only") {
-            match adv.as_bool() {
+        match obj.get("advisory_only") {
+            Some(adv) => match adv.as_bool() {
                 Some(true) => advisory_only_count += 1,
                 Some(false) => {
                     return Err(format!(
@@ -848,6 +866,13 @@ fn parse_memory_jsonl(path: &Path) -> Result<(MemorySummary, InputDigest), Strin
                         idx + 1
                     ));
                 }
+            },
+            None => {
+                return Err(format!(
+                    "missing required `advisory_only` in --memory-jsonl `{}` at line {}: expected boolean true (fail-closed)",
+                    path.display(),
+                    idx + 1
+                ));
             }
         }
         if let Some(verdict) = obj.get("verdict").and_then(|v| v.as_str()) {
@@ -1486,6 +1511,7 @@ mod tests {
             memory_jsonl: Some(mem_path),
             checks_json: Some(checks_path),
             timestamp: None,
+            fail_on_gate_failure: false,
         };
 
         let outcome = generate_liturgy_report(&args).expect("report generation should succeed");
@@ -1545,6 +1571,7 @@ mod tests {
             memory_jsonl: None,
             checks_json: None,
             timestamp: None,
+            fail_on_gate_failure: false,
         };
         assert!(generate_liturgy_report(&args).is_err());
         assert!(!out_dir.exists(), "fail-closed must not write partial outputs");
@@ -1575,6 +1602,7 @@ mod tests {
             memory_jsonl: None,
             checks_json: Some(checks_path.clone()),
             timestamp: None,
+            fail_on_gate_failure: false,
         };
         let args2 = ReportArgs {
             stage: "stage-2-repro".to_string(),
@@ -1585,6 +1613,7 @@ mod tests {
             memory_jsonl: None,
             checks_json: Some(checks_path.clone()),
             timestamp: None,
+            fail_on_gate_failure: false,
         };
         let args3 = ReportArgs {
             stage: "stage-2-repro".to_string(),
@@ -1595,6 +1624,7 @@ mod tests {
             memory_jsonl: None,
             checks_json: Some(checks_path),
             timestamp: Some("2026-12-09T14:21:42Z".to_string()),
+            fail_on_gate_failure: false,
         };
 
         let r1 = generate_liturgy_report_with_epoch(&args1, Some("1796826102")).unwrap();
@@ -1646,6 +1676,7 @@ mod tests {
             memory_jsonl: Some(bad_adv),
             checks_json: None,
             timestamp: None,
+            fail_on_gate_failure: false,
         })
         .err()
         .expect("advisory_only=false must fail closed");
@@ -1671,6 +1702,7 @@ mod tests {
             memory_jsonl: Some(bad_schema),
             checks_json: None,
             timestamp: None,
+            fail_on_gate_failure: false,
         })
         .err()
         .expect("non-canonical schema_version must fail closed");
@@ -1679,6 +1711,109 @@ mod tests {
             "unexpected error: {err_schema}"
         );
         assert!(!out_schema.exists());
+
+        // Missing `advisory_only` field must fail closed (CDO-R2-3)
+        let missing_adv = dir.join("missing_advisory.jsonl");
+        fs::write(
+            &missing_adv,
+            r#"{"schema_version":"memory-interaction.v1","memory_id":"m1","run_id":"r1","timestamp_utc":"2026-12-09T14:00:00Z","stage":"stage-3","verdict":"PASS","lessons_learned":[],"rsi_candidates":[]}"#,
+        )
+        .unwrap();
+        let out_missing_adv = dir.join("out_missing_adv");
+        let err_missing_adv = generate_liturgy_report(&ReportArgs {
+            stage: "stage-3".to_string(),
+            out_dir: out_missing_adv.clone(),
+            ab_json: None,
+            perf_json: None,
+            finops_json: None,
+            memory_jsonl: Some(missing_adv),
+            checks_json: None,
+            timestamp: None,
+            fail_on_gate_failure: false,
+        })
+        .err()
+        .expect("missing advisory_only must fail closed");
+        assert!(
+            err_missing_adv.contains("missing required `advisory_only`"),
+            "unexpected error: {err_missing_adv}"
+        );
+        assert!(!out_missing_adv.exists());
+
+        // Missing `schema_version` field must fail closed (CDO-R2-3)
+        let missing_sv = dir.join("missing_schema.jsonl");
+        fs::write(
+            &missing_sv,
+            r#"{"memory_id":"m1","run_id":"r1","timestamp_utc":"2026-12-09T14:00:00Z","stage":"stage-3","advisory_only":true,"verdict":"PASS","lessons_learned":[],"rsi_candidates":[]}"#,
+        )
+        .unwrap();
+        let out_missing_sv = dir.join("out_missing_sv");
+        let err_missing_sv = generate_liturgy_report(&ReportArgs {
+            stage: "stage-3".to_string(),
+            out_dir: out_missing_sv.clone(),
+            ab_json: None,
+            perf_json: None,
+            finops_json: None,
+            memory_jsonl: Some(missing_sv),
+            checks_json: None,
+            timestamp: None,
+            fail_on_gate_failure: false,
+        })
+        .err()
+        .expect("missing schema_version must fail closed");
+        assert!(
+            err_missing_sv.contains("missing required `schema_version`"),
+            "unexpected error: {err_missing_sv}"
+        );
+        assert!(!out_missing_sv.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_on_gate_failure_exits_1_when_overall_status_is_fail() {
+        let dir = make_temp_dir("gate_fail_exit");
+        let checks_fail = dir.join("checks_fail.json");
+        fs::write(
+            &checks_fail,
+            r#"{"checks":[{"name":"security_gate","status":"FAIL","detail":"regression"}]}"#,
+        )
+        .unwrap();
+        let out_fail = dir.join("out_fail");
+        let code_fail = run_report(ReportArgs {
+            stage: "stage-3".to_string(),
+            out_dir: out_fail.clone(),
+            ab_json: None,
+            perf_json: None,
+            finops_json: None,
+            memory_jsonl: None,
+            checks_json: Some(checks_fail.clone()),
+            timestamp: Some("2026-12-09T15:00:00Z".to_string()),
+            fail_on_gate_failure: true,
+        });
+        assert_eq!(
+            code_fail,
+            ExitCode::from(1),
+            "--fail-on-gate-failure must exit 1 on overall_status=FAIL"
+        );
+        assert!(
+            out_fail.join("REPORT.json").is_file(),
+            "report artifacts should still be written before exiting 1"
+        );
+
+        // Without --fail-on-gate-failure, FAIL still exits 0
+        let out_nonstrict = dir.join("out_nonstrict");
+        let code_nonstrict = run_report(ReportArgs {
+            stage: "stage-3".to_string(),
+            out_dir: out_nonstrict,
+            ab_json: None,
+            perf_json: None,
+            finops_json: None,
+            memory_jsonl: None,
+            checks_json: Some(checks_fail),
+            timestamp: Some("2026-12-09T15:00:00Z".to_string()),
+            fail_on_gate_failure: false,
+        });
+        assert_eq!(code_nonstrict, ExitCode::SUCCESS);
 
         let _ = fs::remove_dir_all(&dir);
     }
