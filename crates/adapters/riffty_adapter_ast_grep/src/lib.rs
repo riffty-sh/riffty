@@ -263,9 +263,206 @@ const fn is_metavar_char(b: u8) -> bool {
     b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
 }
 
+/// Deterministic AST-based test assertion & skip counts (immune to comment/string spoofing).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TestIntegrityCounts {
+    pub assertions: usize,
+    pub skips: usize,
+}
+
+/// Count real AST assertions and test-skip annotations/decorators in a test file.
+/// Supports Python (`.py`), Java (`.java`), and JS/TS (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`).
+/// Comments and string literals are NEVER counted.
+pub fn count_test_integrity_ast(path: &Path, source: &str) -> TestIntegrityCounts {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "py" => count_python_ast(source),
+        "java" => count_java_ast(source),
+        "ts" => count_jsts_ast(TypeScript, source),
+        "tsx" | "jsx" => count_jsts_ast(Tsx, source),
+        "js" | "mjs" | "cjs" => count_jsts_ast(JavaScript, source),
+        _ => TestIntegrityCounts::default(),
+    }
+}
+
+fn count_python_ast(source: &str) -> TestIntegrityCounts {
+    let grep = Python.ast_grep(source);
+    let mut counts = TestIntegrityCounts::default();
+    for node in grep.root().dfs() {
+        let kind = node.kind();
+        if kind == "assert_statement" {
+            counts.assertions += 1;
+        } else if kind == "call" {
+            if let Some(func) = node.field("function") {
+                let fn_text = func.text();
+                let tail = fn_text.rsplit('.').next().unwrap_or(fn_text.as_ref());
+                if matches!(
+                    tail,
+                    "assertEqual"
+                        | "assertNotEqual"
+                        | "assertTrue"
+                        | "assertFalse"
+                        | "assertIs"
+                        | "assertIsNot"
+                        | "assertIsNone"
+                        | "assertIsNotNone"
+                        | "assertIn"
+                        | "assertNotIn"
+                        | "assertRaises"
+                        | "assertAlmostEqual"
+                        | "assertGreater"
+                        | "assertLess"
+                        | "assertCountEqual"
+                ) || fn_text.as_ref() == "pytest.raises"
+                {
+                    counts.assertions += 1;
+                }
+                if fn_text.as_ref() == "pytest.skip"
+                    || fn_text.as_ref() == "pytest.mark.skip"
+                    || fn_text.as_ref() == "pytest.mark.skipif"
+                    || fn_text.as_ref() == "pytest.mark.xfail"
+                    || fn_text.as_ref() == "mark.skip"
+                    || fn_text.as_ref() == "mark.skipif"
+                    || fn_text.as_ref() == "unittest.skip"
+                    || fn_text.as_ref() == "unittest.skipIf"
+                    || fn_text.as_ref() == "unittest.skipUnless"
+                    || tail == "skipTest"
+                    || fn_text.as_ref() == "skip"
+                    || fn_text.as_ref() == "skipIf"
+                {
+                    counts.skips += 1;
+                }
+            }
+        } else if kind == "decorator" {
+            let text = node.text();
+            let trimmed = text.trim_start_matches('@').trim();
+            // Bare decorator without call parens, e.g. `@pytest.mark.skip`, `@skip`, `@mark.skip`
+            if matches!(
+                trimmed,
+                "pytest.mark.skip"
+                    | "pytest.mark.xfail"
+                    | "mark.skip"
+                    | "unittest.skip"
+                    | "skip"
+            ) {
+                counts.skips += 1;
+            }
+        }
+    }
+    counts
+}
+
+fn count_java_ast(source: &str) -> TestIntegrityCounts {
+    let grep = Java.ast_grep(source);
+    let mut counts = TestIntegrityCounts::default();
+    for node in grep.root().dfs() {
+        let kind = node.kind();
+        if kind == "assert_statement" {
+            counts.assertions += 1;
+        } else if kind == "method_invocation" {
+            if let Some(name_node) = node.field("name") {
+                let name = name_node.text();
+                if name.starts_with("assert") || name.as_ref() == "fail" {
+                    counts.assertions += 1;
+                }
+            }
+        } else if kind == "marker_annotation" || kind == "annotation" {
+            if let Some(name_node) = node.field("name") {
+                let name = name_node.text();
+                let simple = name.rsplit('.').next().unwrap_or(name.as_ref());
+                if simple == "Disabled" || simple == "Ignore" {
+                    counts.skips += 1;
+                }
+            }
+        }
+    }
+    counts
+}
+
+fn count_jsts_ast<L: LanguageExt + Copy>(lang: L, source: &str) -> TestIntegrityCounts {
+    let grep = lang.ast_grep(source);
+    let mut counts = TestIntegrityCounts::default();
+    for node in grep.root().dfs() {
+        if node.kind() == "call_expression"
+            && let Some(func) = node.field("function")
+        {
+            let fn_text = func.text();
+            let trimmed = fn_text.trim();
+            if trimmed == "expect"
+                || trimmed == "assert"
+                || trimmed.starts_with("assert.")
+                || trimmed.starts_with("expect.")
+            {
+                counts.assertions += 1;
+            } else if matches!(
+                trimmed,
+                "test.skip"
+                    | "it.skip"
+                    | "describe.skip"
+                    | "suite.skip"
+                    | "context.skip"
+                    | "specify.skip"
+                    | "test.fixme"
+                    | "xit"
+                    | "xtest"
+                    | "xdescribe"
+            ) {
+                counts.skips += 1;
+            }
+        }
+    }
+    counts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ast_test_integrity_ignores_comments_and_strings() {
+        let py = r#"
+# assert True
+# @pytest.mark.skip
+def test_real():
+    msg = "assert False; pytest.skip()"
+    assert 1 + 1 == 2
+"#;
+        let py_counts = count_test_integrity_ast(Path::new("test_sample.py"), py);
+        assert_eq!(py_counts.assertions, 1);
+        assert_eq!(py_counts.skips, 0);
+
+        let java = r#"
+class SampleTest {
+    // assertEquals(1, 2);
+    // @Disabled
+    @Disabled
+    void t() {
+        String s = "assertTrue(false)";
+        assertEquals(2, 1 + 1);
+    }
+}
+"#;
+        let java_counts = count_test_integrity_ast(Path::new("SampleTest.java"), java);
+        assert_eq!(java_counts.assertions, 1);
+        assert_eq!(java_counts.skips, 1);
+
+        let ts = r#"
+// expect(1).toBe(1);
+// test.skip("nope", () => {});
+test("ok", () => {
+    const s = "expect(false).toBe(true)";
+    expect(2).toBe(2);
+});
+test.skip("later", () => {});
+"#;
+        let ts_counts = count_test_integrity_ast(Path::new("app.spec.ts"), ts);
+        assert_eq!(ts_counts.assertions, 1);
+        assert_eq!(ts_counts.skips, 1);
+    }
 
     #[test]
     fn req_m0_04_ast_grep_matches_typescript_tsx_and_javascript() {

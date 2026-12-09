@@ -406,3 +406,52 @@ jobs:
           docker build -t "ghcr.io/riffty-sh/riffty:${TAG}" -t "ghcr.io/riffty-sh/riffty:latest" .
           docker push "ghcr.io/riffty-sh/riffty:${TAG}"
           docker push "ghcr.io/riffty-sh/riffty:latest"
+
+  update-homebrew-tap:
+    name: Update Homebrew Tap Formula with Verified Release SHA-256 Digests
+    needs: [publish-release]
+    if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: actions/checkout@v7
+        with:
+          repository: riffty-sh/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Update Formula/riffty.rb with verified SHA-256 checksums
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          MAC_ARM_SHA="$(awk '{print $1}' artifacts/riffty-aarch64-apple-darwin.tar.gz.sha256)"
+          MAC_X64_SHA="$(awk '{print $1}' artifacts/riffty-x86_64-apple-darwin.tar.gz.sha256)"
+          LIN_ARM_SHA="$(awk '{print $1}' artifacts/riffty-aarch64-unknown-linux-gnu.tar.gz.sha256)"
+          LIN_X64_SHA="$(awk '{print $1}' artifacts/riffty-x86_64-unknown-linux-gnu.tar.gz.sha256)"
+          python3 - "$VER" "$MAC_ARM_SHA" "$MAC_X64_SHA" "$LIN_ARM_SHA" "$LIN_X64_SHA" <<'PY'
+          import re, sys
+          from pathlib import Path
+          ver, mac_arm, mac_x64, lin_arm, lin_x64 = sys.argv[1:6]
+          p = Path("tap/Formula/riffty.rb")
+          text = p.read_text(encoding="utf-8")
+          text = re.sub(r'version "[^"]+"', f'version "{ver}"', text, count=1)
+          shas = [mac_arm, mac_x64, lin_arm, lin_x64]
+          idx = 0
+          def repl(_m):
+              nonlocal idx
+              s = f'sha256 "{shas[idx]}"'
+              idx += 1
+              return s
+          text = re.sub(r'sha256 "[0-9a-f]{64}"', repl, text)
+          assert idx == 4, f"Expected 4 sha256 entries, replaced {idx}"
+          p.write_text(text, encoding="utf-8")
+          PY
+          ruby -c tap/Formula/riffty.rb
+          cd tap
+          git config user.name "riffty-release-bot"
+          git config user.email "release@riffty.sh"
+          git add Formula/riffty.rb
+          git commit -m "riffty ${VER}: update pre-compiled binary SHA-256 digests"
+          git push

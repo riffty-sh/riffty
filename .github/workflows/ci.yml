@@ -23,6 +23,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+      - name: 3-Tier Fail-Closed License Gate (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: check licenses bans sources
       - name: Run Unified Verification Pipeline (Build/CI Parity)
         run: bash scripts/verify-all.sh
       - name: Deterministic Component Contract Check (Levels 1-4)

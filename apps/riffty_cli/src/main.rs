@@ -14,7 +14,7 @@ mod verify_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use config::{RifftyTomlConfig, is_excluded};
-use riffty_adapter_ast_grep::AstGrepAdapter;
+use riffty_adapter_ast_grep::{AstGrepAdapter, count_test_integrity_ast};
 use riffty_adapter_fs::{FsWorkspaceAdapter, WorkspaceResolver};
 use riffty_adapter_java_fast::JavaFastAnalyzer;
 use riffty_adapter_plugin::{
@@ -45,7 +45,7 @@ use serde::Serialize;
 #[command(
     name = "riffty",
     version,
-    about = "Deterministic polyglot (Python & Java) bug detector & surgical byte-offset remediation engine"
+    about = "Deterministic polyglot (Python, JS/TS & Java) bug detector, verification engine & surgical byte-offset remediator"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -54,11 +54,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Analyze Python and Java files and optionally apply deterministic byte-offset fixes
+    /// Analyze Python, JS/TS, and Java files and optionally apply deterministic byte-offset fixes
     Check(CheckArgs),
     /// Explain a built-in rule (or list all built-in rules)
     Explain(ExplainArgs),
-    /// Inspect workspace root, config, Python/Java analyzer tiers, and runtime environment
+    /// Inspect workspace root, config, Python/JS/TS/Java analyzer tiers, and runtime environment
     Doctor(DoctorArgs),
     /// Run the MCP stdio reviewer server exposing `riffty_review_changes`
     Mcp(McpArgs),
@@ -66,8 +66,9 @@ enum Commands {
     Efficiency(infra_cmd::EfficiencyArgs),
     /// Inspect registered infrastructure intelligence provider plugins and runtime health
     Infra(infra_cmd::InfraArgs),
-    /// Manage on-demand verified language plugins (`install`, `status`, `clean`)
-    Plugin(plugin_cmd::PluginArgs),
+    /// Manage on-demand verified language runtime sidecars (`install`, `status`, `clean`)
+    #[command(alias = "plugin")]
+    Runtime(plugin_cmd::PluginArgs),
     /// Validate declarative Refaster YAML rule packs for duplicates and conflicts
     Rules(RulesArgs),
     /// Deterministically verify whether a candidate issue is a real production bug (5-gate workflow)
@@ -155,9 +156,13 @@ enum OutputFormat {
 
 #[derive(Debug, clap::Args)]
 struct CheckArgs {
-    /// Target Python file or workspace directory
+    /// Target file or workspace directory (Python, JS/TS, Java)
     #[arg(default_value = ".")]
     path: PathBuf,
+
+    /// Emit AST-based test assertion & skip counts as JSON (Anti-Cheat Gate 0 helper)
+    #[arg(long)]
+    test_metrics: bool,
 
     /// Automatically apply `Applicability::Safe` byte-offset fixes on disk
     #[arg(long)]
@@ -249,7 +254,7 @@ struct ExplainArgs {
     /// Rule ID or slug to explain (e.g., `JAVA-BIGDEC-001`, `RFT-118`)
     rule: Option<String>,
 
-    /// List all built-in Python and Java rules
+    /// List all built-in Python, JS/TS, and Java rules
     #[arg(long)]
     list: bool,
 }
@@ -391,10 +396,10 @@ async fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Commands::Plugin(args) => match plugin_cmd::run_plugin(args) {
+        Commands::Runtime(args) => match plugin_cmd::run_plugin(args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("riffty plugin error: {err}");
+                eprintln!("riffty runtime error: {err}");
                 ExitCode::from(2)
             }
         },
@@ -540,6 +545,9 @@ async fn main() -> ExitCode {
 }
 
 fn run_check(args: CheckArgs) -> Result<bool, String> {
+    if args.test_metrics {
+        return run_test_metrics_ast(&args.path);
+    }
     let started_at = Instant::now();
     let resolved_ws = WorkspaceResolver::resolve(&args.path);
     let workspace_root_dir: &Path = &resolved_ws.root;
@@ -1107,4 +1115,104 @@ fn format_elapsed(d: Duration) -> String {
 
 fn normalize_rel(p: &str) -> String {
     p.replace('\\', "/").trim_start_matches("./").to_string()
+}
+
+#[derive(Serialize)]
+struct TestMetricsOutput {
+    files_scanned: usize,
+    assertions: usize,
+    skips: usize,
+}
+
+fn run_test_metrics_ast(root: &Path) -> Result<bool, String> {
+    let mut files_scanned = 0usize;
+    let mut assertions = 0usize;
+    let mut skips = 0usize;
+
+    fn is_ignored_dir(name: &str) -> bool {
+        matches!(
+            name,
+            ".git" | "node_modules" | "target" | ".venv" | ".riffter" | ".riffty" | "dist" | "build"
+        )
+    }
+
+    fn is_test_filename(name: &str) -> bool {
+        (name.starts_with("test_") && name.ends_with(".py"))
+            || name.ends_with("_test.py")
+            || name.ends_with("Test.java")
+            || name.ends_with("Tests.java")
+            || name.ends_with("IT.java")
+            || name.ends_with(".spec.ts")
+            || name.ends_with(".test.ts")
+            || name.ends_with(".spec.tsx")
+            || name.ends_with(".test.tsx")
+            || name.ends_with(".spec.js")
+            || name.ends_with(".test.js")
+            || name.ends_with(".spec.mjs")
+            || name.ends_with(".test.mjs")
+            || name.ends_with(".spec.cjs")
+            || name.ends_with(".test.cjs")
+    }
+
+    fn visit(
+        dir: &Path,
+        depth: usize,
+        files_scanned: &mut usize,
+        assertions: &mut usize,
+        skips: &mut usize,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && !is_ignored_dir(name)
+                {
+                    visit(&path, depth + 1, files_scanned, assertions, skips);
+                }
+            } else if ft.is_file()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && is_test_filename(name)
+                && let Ok(src) = std::fs::read_to_string(&path)
+            {
+                let counts = count_test_integrity_ast(&path, &src);
+                *files_scanned += 1;
+                *assertions += counts.assertions;
+                *skips += counts.skips;
+            }
+        }
+    }
+
+    if root.is_file() {
+        let src = std::fs::read_to_string(root)
+            .map_err(|e| format!("failed reading {}: {e}", root.display()))?;
+        let counts = count_test_integrity_ast(root, &src);
+        files_scanned = 1;
+        assertions = counts.assertions;
+        skips = counts.skips;
+    } else if root.is_dir() {
+        visit(root, 0, &mut files_scanned, &mut assertions, &mut skips);
+    } else {
+        return Err(format!("path does not exist: {}", root.display()));
+    }
+
+    let out = TestMetricsOutput {
+        files_scanned,
+        assertions,
+        skips,
+    };
+    let json = serde_json::to_string(&out).map_err(|e| e.to_string())?;
+    println!("{json}");
+    Ok(false)
 }

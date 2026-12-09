@@ -12,24 +12,26 @@ pub struct PluginArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum PluginSubcommand {
-    /// Pre-hydrate a verified self-contained language plugin (for offline / air-gapped CI)
+    /// Pre-hydrate a verified self-contained language runtime sidecar (for offline / air-gapped CI)
     Install(PluginInstallArgs),
-    /// Show status and SHA-256 verification of bundled / cached language plugins
+    /// Show status and SHA-256 verification of bundled / cached language runtimes
     Status,
-    /// Remove cached lazily hydrated language plugins
+    /// Remove cached lazily hydrated language runtime sidecars
     Clean,
 }
 
+/// Verified Tier-2 language runtime sidecar targets (separate from external orchestrator plugins).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum PluginTarget {
-    Java,
+pub enum RuntimeSidecarTarget {
+    #[value(name = "java-tier2", alias = "java")]
+    JavaTier2,
 }
 
 #[derive(Debug, Args)]
 pub struct PluginInstallArgs {
-    /// Plugin to install (`java`)
+    /// Language runtime sidecar to install (`java-tier2`, alias `java`)
     #[arg(value_enum)]
-    pub target: PluginTarget,
+    pub target: RuntimeSidecarTarget,
 
     /// Re-download and re-verify even if already cached
     #[arg(long)]
@@ -39,7 +41,7 @@ pub struct PluginInstallArgs {
 pub fn run_plugin(args: PluginArgs) -> Result<(), String> {
     match args.command {
         PluginSubcommand::Install(install) => match install.target {
-            PluginTarget::Java => {
+            RuntimeSidecarTarget::JavaTier2 => {
                 let version = env!("CARGO_PKG_VERSION");
                 let triple = current_target_triple()?;
                 eprintln!("riffty: hydrating verified riffty-java v{version} ({triple})...");
@@ -83,7 +85,7 @@ pub fn run_plugin(args: PluginArgs) -> Result<(), String> {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "~/.cache/riffty/plugins/riffty-java".to_string());
                     println!(
-                        "  java   (Tier 2):   NOT HYDRATED (auto-downloads on first .java check, or run `riffty plugin install java`)"
+                        "  java   (Tier 2):   NOT HYDRATED (auto-downloads on first .java check, or run `riffty runtime install java-tier2`)"
                     );
                     println!("    cache_dir:  {cache_hint}");
                 }
@@ -92,8 +94,8 @@ pub fn run_plugin(args: PluginArgs) -> Result<(), String> {
         }
         PluginSubcommand::Clean => {
             match clean_java_sidecar_cache()? {
-                Some(removed) => println!("Removed cached plugins at {}", removed.display()),
-                None => println!("No cached plugins to remove."),
+                Some(removed) => println!("Removed cached language runtime sidecars at {}", removed.display()),
+                None => println!("No cached language runtime sidecars to remove."),
             }
             Ok(())
         }
