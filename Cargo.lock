@@ -1993,6 +1993,7 @@ dependencies = [
  "riffty_verify",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
 ]

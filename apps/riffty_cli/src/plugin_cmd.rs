@@ -18,6 +18,12 @@ pub enum PluginSubcommand {
     Status,
     /// Remove cached lazily hydrated language runtime sidecars
     Clean,
+    /// Pin installed platform binaries in out-of-repo `~/.riffty/plugins.lock` with SHA-256 digests
+    LockInit {
+        /// Optional custom out-of-repo lockfile path (defaults to `~/.riffty/plugins.lock`)
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
 }
 
 /// Verified Tier-2 language runtime sidecar targets (separate from external orchestrator plugins).
@@ -97,6 +103,19 @@ pub fn run_plugin(args: PluginArgs) -> Result<(), String> {
                 Some(removed) => println!("Removed cached language runtime sidecars at {}", removed.display()),
                 None => println!("No cached language runtime sidecars to remove."),
             }
+            Ok(())
+        }
+        PluginSubcommand::LockInit { out } => {
+            let lock_path = match out {
+                Some(p) => p,
+                None => crate::dispatcher::default_lockfile_path().map_err(|e| e.to_string())?,
+            };
+            let count = crate::dispatcher::init_default_plugins_lock(&lock_path)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "Pinned {count} verified platform binary entry(ies) into {}",
+                lock_path.display()
+            );
             Ok(())
         }
     }

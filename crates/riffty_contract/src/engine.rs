@@ -17,7 +17,8 @@ use crate::model::{
 use crate::semver_range::{SemVer, matches_range};
 
 const VALID_INTERFACES: &[&str] = &[
-    "cli", "library", "api", "mcp", "docs", "plugin", "service", "pack",
+    "cli", "library", "api", "http_api", "mcp", "docs", "schema", "plugin", "service", "pack",
+    "assets", "packaging", "daemon",
 ];
 const VALID_LIFECYCLE_STATUSES: &[&str] = &[
     "active",
@@ -41,6 +42,13 @@ const KNOWN_WIRE_CONTRACTS: &[&str] = &[
     "perf.alloc.v1",
     "security.license_sbom.v1",
     "riffty-contract/v1",
+    "handover.v1",
+    "decision-shield.v1",
+    "ledger.event.v1",
+    "specialist-review.v1",
+    "executive-review.v1",
+    "rsi-proposal.v1",
+    "memory-interaction.v1",
 ];
 
 #[derive(Debug, Clone)]

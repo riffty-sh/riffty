@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 mod commands;
 mod config;
 mod contract_cmd;
+mod dispatcher;
 mod infra_cmd;
 mod plugin_cmd;
 mod sarif;
@@ -45,7 +46,8 @@ use serde::Serialize;
 #[command(
     name = "riffty",
     version,
-    about = "Deterministic polyglot (Python, JS/TS & Java) bug detector, verification engine & surgical byte-offset remediator"
+    about = "Deterministic polyglot (Python, JS/TS & Java) bug detector, verification engine & surgical byte-offset remediator",
+    after_help = "Secondary Modules (run `riffty <module> --help` for details):\n  runtime, rules, verify, contract, explain, spec, e2e, govern,\n  review (craft|board), rsi, ledger, ab, efficiency, infra"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -54,27 +56,132 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    // === 7 Primary Task Verbs (visible in root `--help`) ===
     /// Analyze Python, JS/TS, and Java files and optionally apply deterministic byte-offset fixes
     Check(CheckArgs),
-    /// Explain a built-in rule (or list all built-in rules)
-    Explain(ExplainArgs),
+    /// Run bounded autonomous solve loop via verified out-of-repo `~/.riffty/plugins.lock`
+    Solve(SolveArgs),
+    /// Approve a pending human escalation / seal gate (`AWAITING_HUMAN_SEAL` / `ESCALATE`)
+    Approve(ApproveArgs),
+    /// Resume a paused deterministic pipeline after human approval or Ed25519 seal
+    Resume(PassthroughArgs),
+    /// Show active pipeline state, language runtimes, and `~/.riffty/plugins.lock` trust status
+    Status(StatusArgs),
     /// Inspect workspace root, config, Python/JS/TS/Java analyzer tiers, and runtime environment
     Doctor(DoctorArgs),
-    /// Run the MCP stdio reviewer server exposing `riffty_review_changes`
+    /// Run the unified stdio MCP server exposing deterministic review & governance tools
     Mcp(McpArgs),
+
+    // === Secondary Modules (hidden from root `--help` to keep root <= 7 task verbs) ===
+    /// Explain a built-in rule (or list all built-in rules)
+    #[command(hide = true)]
+    Explain(ExplainArgs),
     /// Analyze before/after workload efficiency, SLO compliance, and estimated cloud cost savings
+    #[command(hide = true)]
     Efficiency(infra_cmd::EfficiencyArgs),
     /// Inspect registered infrastructure intelligence provider plugins and runtime health
+    #[command(hide = true)]
     Infra(infra_cmd::InfraArgs),
-    /// Manage on-demand verified language runtime sidecars (`install`, `status`, `clean`)
-    #[command(alias = "plugin")]
+    /// Manage on-demand verified language runtime sidecars (`install`, `status`, `clean`, `lock-init`)
+    #[command(hide = true, alias = "plugin")]
     Runtime(plugin_cmd::PluginArgs),
     /// Validate declarative Refaster YAML rule packs for duplicates and conflicts
+    #[command(hide = true)]
     Rules(RulesArgs),
     /// Deterministically verify whether a candidate issue is a real production bug (5-gate workflow)
+    #[command(hide = true)]
     Verify(verify_cmd::VerifyArgs),
     /// Deterministically validate component contracts (`check`, `snapshot`, `schema`)
+    #[command(hide = true)]
     Contract(contract_cmd::ContractArgs),
+    /// EventStorming v2.0 spec & Ed25519 human seal (`riffty-spec` / `albevs`)
+    #[command(hide = true)]
+    Spec(PassthroughArgs),
+    /// Playwright deterministic E2E & anti-Potemkin verification (`riffty-e2e`)
+    #[command(hide = true)]
+    E2e(PassthroughArgs),
+    /// Ontology-First AFM-xxx affirmation governance (`riffty-governor`)
+    #[command(hide = true)]
+    Govern(PassthroughArgs),
+    /// Complementary two-layer review (`craft` 10 specialists | `board` 9 C-Levels + CEO)
+    #[command(hide = true)]
+    Review(ReviewArgs),
+    /// Recursive Skill & System Improvement discovery and isolated verification (`riffty-cloud`)
+    #[command(hide = true)]
+    Rsi(PassthroughArgs),
+    /// Inspect immutable hash-chained audit ledger events
+    #[command(hide = true)]
+    Ledger(PassthroughArgs),
+    /// Empirical alternating AB/BA comparative benchmarking (`riffty-ab`)
+    #[command(hide = true)]
+    Ab(PassthroughArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct SolveArgs {
+    /// Optional explicit BYO LLM API key env var name permitted through environment scrubbing
+    #[arg(long)]
+    api_key_env: Option<String>,
+
+    /// Target workspace directory used to enforce out-of-repo lockfile/binary boundaries
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+
+    /// Arguments forwarded verbatim to the verified out-of-process orchestrator binary
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+struct PassthroughArgs {
+    /// Target workspace directory used to enforce out-of-repo lockfile/binary boundaries
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+
+    /// Arguments forwarded verbatim to the verified out-of-process binary
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+struct ApproveArgs {
+    /// Approval or run ID to approve
+    id: String,
+
+    /// Target repository root
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Debug, clap::Args)]
+struct StatusArgs {
+    /// Target repository root
+    #[arg(default_value = ".")]
+    path: PathBuf,
+}
+
+#[derive(Debug, clap::Args)]
+struct ReviewArgs {
+    #[command(subcommand)]
+    layer: ReviewLayerCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ReviewLayerCommand {
+    /// Layer 1: 10 operational specialists (Production Readiness Matrix P0-P3)
+    Craft {
+        #[arg(long, default_value = "implementation")]
+        scope: String,
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// Layer 2: Independent C-Levels + Validator + CEO Orchestrator
+    Board {
+        #[arg(long, default_value = "architecture")]
+        scope: String,
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, clap::Args)]
@@ -403,6 +510,173 @@ async fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Commands::Solve(args) => dispatcher::dispatch_locked_plugin(
+            "solve",
+            &args.args,
+            &args.workspace,
+            args.api_key_env.as_deref(),
+        ),
+        Commands::Resume(args) => dispatcher::dispatch_locked_plugin(
+            "resume",
+            &args.args,
+            &args.workspace,
+            None,
+        ),
+        Commands::Approve(args) => {
+            if !std::io::stdin().is_terminal() {
+                eprintln!(
+                    "REJECT: `riffty approve {}` requires an interactive human TTY (or out-of-repo Ed25519 signature in CI/strict mode); non-TTY/agent self-approval is blocked.",
+                    args.id
+                );
+                return ExitCode::from(dispatcher::EXIT_REJECT);
+            }
+            let ws_root = WorkspaceResolver::resolve(&args.repo).root;
+            let state_path = if ws_root.join(".riffty/state/state.json").is_file() {
+                ws_root.join(".riffty/state/state.json")
+            } else {
+                ws_root.join(".riffter/state.json")
+            };
+            let raw_state = match std::fs::read_to_string(&state_path) {
+                Ok(s) => s,
+                Err(_) => {
+                    eprintln!(
+                        "REJECT: No pending pipeline state found at `{}` for approval ID `{}`.",
+                        state_path.display(),
+                        args.id
+                    );
+                    return ExitCode::from(dispatcher::EXIT_REJECT);
+                }
+            };
+            let state_json: serde_json::Value = match serde_json::from_str(&raw_state) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("REJECT: Corrupt pipeline state JSON: {e}");
+                    return ExitCode::from(dispatcher::EXIT_REJECT);
+                }
+            };
+            let run_id = state_json.get("runId").and_then(|v| v.as_str()).unwrap_or("");
+            let last_status = state_json.get("lastStatus").and_then(|v| v.as_str()).unwrap_or("");
+            if run_id != args.id || last_status != "AWAITING_HUMAN_SEAL" {
+                eprintln!(
+                    "REJECT: Approval ID `{}` does not match a pending AWAITING_HUMAN_SEAL run (found runId=`{run_id}`, status=`{last_status}`).",
+                    args.id
+                );
+                return ExitCode::from(dispatcher::EXIT_REJECT);
+            }
+            dispatcher::dispatch_locked_plugin(
+                "resume",
+                &["--repo".to_string(), ws_root.display().to_string()],
+                &ws_root,
+                None,
+            )
+        }
+        Commands::Status(args) => {
+            println!("riffty v{} unified status", env!("CARGO_PKG_VERSION"));
+            let ws_root = WorkspaceResolver::resolve(&args.path).root;
+            println!("  workspace:    {}", ws_root.display());
+            let state_dir = if ws_root.join(".riffty").is_dir() {
+                ws_root.join(".riffty")
+            } else if ws_root.join(".riffter").is_dir() {
+                ws_root.join(".riffter")
+            } else {
+                ws_root.join(".riffty")
+            };
+            println!(
+                "  state_dir:    {} ({})",
+                state_dir.display(),
+                if state_dir.is_dir() { "present" } else { "not initialized" }
+            );
+            let mut lock_ok = true;
+            match dispatcher::default_lockfile_path() {
+                Ok(lock_path) => match dispatcher::verify_all_locked_plugins(&lock_path, &ws_root) {
+                    Ok((verified, failures)) => {
+                        if failures.is_empty() {
+                            println!(
+                                "  plugins.lock: {} ({verified} pinned binary/binaries SHA-256 verified out-of-repo)",
+                                lock_path.display()
+                            );
+                        } else {
+                            lock_ok = false;
+                            println!(
+                                "  plugins.lock: INTEGRITY_FAILURE ({verified} verified, {} failed)",
+                                failures.len()
+                            );
+                            for f in failures {
+                                eprintln!("    - {f}");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        lock_ok = false;
+                        println!("  plugins.lock: UNVERIFIED ({err})");
+                    }
+                },
+                Err(err) => {
+                    lock_ok = false;
+                    println!("  plugins.lock: UNAVAILABLE ({err})");
+                }
+            }
+            let _ = plugin_cmd::run_plugin(plugin_cmd::PluginArgs {
+                command: plugin_cmd::PluginSubcommand::Status,
+            });
+            if lock_ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(dispatcher::EXIT_REJECT)
+            }
+        }
+        Commands::Spec(args) => dispatcher::dispatch_locked_plugin(
+            "spec",
+            &args.args,
+            &args.workspace,
+            None,
+        ),
+        Commands::E2e(args) => dispatcher::dispatch_locked_plugin(
+            "e2e",
+            &args.args,
+            &args.workspace,
+            None,
+        ),
+        Commands::Govern(args) => dispatcher::dispatch_locked_plugin(
+            "govern",
+            &args.args,
+            &args.workspace,
+            None,
+        ),
+        Commands::Review(args) => match args.layer {
+            ReviewLayerCommand::Craft { scope, path } => {
+                eprintln!(
+                    "riffty review craft (scope={scope}, path={}): CLI runner wired in Stage 4; invoke via Layer 1 skill `riffty-reviewer-craft` until Stage 4 completes.",
+                    path.display()
+                );
+                ExitCode::from(2)
+            }
+            ReviewLayerCommand::Board { scope, path } => {
+                eprintln!(
+                    "riffty review board (scope={scope}, path={}): CLI runner wired in Stage 4; invoke via Layer 2 skill `riffty-reviewer-board` until Stage 4 completes.",
+                    path.display()
+                );
+                ExitCode::from(2)
+            }
+        },
+        Commands::Rsi(args) => dispatcher::dispatch_locked_plugin(
+            "rsi",
+            &args.args,
+            &args.workspace,
+            None,
+        ),
+        Commands::Ledger(args) => dispatcher::dispatch_locked_plugin(
+            "ledger",
+            &args.args,
+            &args.workspace,
+            None,
+        ),
+        Commands::Ab(args) => dispatcher::dispatch_locked_plugin(
+            "ab",
+            &args.args,
+            &args.workspace,
+            None,
+        ),
         Commands::Verify(args) => verify_cmd::run_verify(args),
         Commands::Contract(args) => contract_cmd::run_contract(args),
         Commands::Rules(args) => match args.command {
