@@ -254,14 +254,82 @@ pub(crate) fn format_utc_now() -> String {
     format_unix_secs_utc(secs)
 }
 
+fn is_leap_year(year: u32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Validate a basic RFC 3339 UTC timestamp: `YYYY-MM-DDTHH:MM:SSZ` or
+/// `YYYY-MM-DDTHH:MM:SS.<1..=9 digits>Z` with calendar/clock range checks.
+pub(crate) fn is_valid_rfc3339_utc(ts: &str) -> bool {
+    let b = ts.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    let parse_digits = |slice: &[u8]| -> Option<u32> {
+        if slice.is_empty() || !slice.iter().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<u32>().ok()
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        parse_digits(&b[0..4]),
+        parse_digits(&b[5..7]),
+        parse_digits(&b[8..10]),
+        parse_digits(&b[11..13]),
+        parse_digits(&b[14..16]),
+        parse_digits(&b[17..19]),
+    ) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) {
+        return false;
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return false;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return false;
+    }
+    let rest = &b[19..];
+    if rest == b"Z" {
+        return true;
+    }
+    if rest.starts_with(b".") && rest.ends_with(b"Z") {
+        let frac = &rest[1..rest.len() - 1];
+        return (1..=9).contains(&frac.len()) && frac.iter().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
 fn resolve_report_timestamp(
     explicit: Option<&str>,
     source_date_epoch: Option<&str>,
 ) -> Result<String, String> {
     if let Some(ts) = explicit {
         let trimmed = ts.trim();
-        if trimmed.is_empty() {
-            return Err("--timestamp must be a non-empty RFC 3339 timestamp".to_string());
+        if trimmed.is_empty() || !is_valid_rfc3339_utc(trimmed) {
+            return Err(format!(
+                "invalid --timestamp `{trimmed}` (expected RFC 3339 UTC `YYYY-MM-DDTHH:MM:SSZ` or fractional `YYYY-MM-DDTHH:MM:SS.fffZ`)"
+            ));
         }
         return Ok(trimmed.to_string());
     }
@@ -511,8 +579,10 @@ fn parse_ab_summary(path: &Path) -> Result<(AbSummary, InputDigest), String> {
             || up.contains("TAMPER")
             || up.contains("INVALID")
     });
-    let passed_gate =
-        !verdict_failed && equivalent != Some(false) && regressed_tests_count.unwrap_or(0) == 0;
+    let passed_gate = !verdict_failed
+        && equivalent != Some(false)
+        && idempotent != Some(false)
+        && regressed_tests_count.unwrap_or(0) == 0;
 
     let path_str = path.display().to_string();
     let digest = InputDigest {
@@ -1009,6 +1079,131 @@ fn parse_checks_summary(path: &Path) -> Result<(ChecksSummary, InputDigest), Str
                 }
                 items.push(item);
             }
+        } else if obj.get("suites").and_then(|v| v.as_array()).is_some()
+            || obj.contains_key("suites_passed")
+            || obj.contains_key("suites_failed")
+        {
+            if let Some(suites_arr) = obj.get("suites").and_then(|v| v.as_array())
+                && !suites_arr.is_empty()
+            {
+                for (idx, suite) in suites_arr.iter().enumerate() {
+                    let suite_id = suite
+                        .get("suite_id")
+                        .or_else(|| suite.get("id"))
+                        .or_else(|| suite.get("name"))
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("suite_{}", idx + 1));
+                    let name = match suite.get("title").and_then(|v| v.as_str()) {
+                        Some(title) if !title.trim().is_empty() => format!("{suite_id}: {title}"),
+                        _ => suite_id,
+                    };
+                    let status_str = suite
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("FAIL");
+                    let up = status_str.to_ascii_uppercase();
+                    let passed = up == "PASS" || up == "PASSED" || up == "OK";
+                    if passed {
+                        passed_checks += 1;
+                    } else {
+                        failed_checks += 1;
+                    }
+                    let mut detail_parts = Vec::new();
+                    if let (Some(cp), Some(ct)) = (
+                        suite.get("cases_passed").and_then(|v| v.as_u64()),
+                        suite.get("cases_total").and_then(|v| v.as_u64()),
+                    ) {
+                        detail_parts.push(format!("cases={cp}/{ct}"));
+                    }
+                    if let Some(dur) = suite.get("duration_ms").and_then(|v| v.as_u64()) {
+                        detail_parts.push(format!("duration_ms={dur}"));
+                    }
+                    if let Some(errs) = suite.get("errors").and_then(|v| v.as_array())
+                        && !errs.is_empty()
+                    {
+                        detail_parts.push(format!("errors={}", errs.len()));
+                    }
+                    let detail = if !detail_parts.is_empty() {
+                        Some(detail_parts.join(", "))
+                    } else {
+                        suite
+                            .get("detail")
+                            .or_else(|| suite.get("message"))
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    };
+                    items.push(CheckSummaryItem {
+                        name,
+                        status: status_str.to_string(),
+                        detail,
+                    });
+                }
+            } else {
+                passed_checks = obj
+                    .get("suites_passed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let s_failed = obj
+                    .get("suites_failed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let s_skipped = obj
+                    .get("suites_skipped")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                failed_checks = s_failed + s_skipped;
+                let status = obj
+                    .get("verdict")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        if passed_checks > 0 && failed_checks == 0 {
+                            "PASS".to_string()
+                        } else {
+                            "FAIL".to_string()
+                        }
+                    });
+                items.push(CheckSummaryItem {
+                    name: "conformance_suites".to_string(),
+                    status,
+                    detail: Some(format!(
+                        "suites_passed={passed_checks}, suites_failed={s_failed}, suites_skipped={s_skipped}"
+                    )),
+                });
+            }
+
+            if obj.get("within_budget").and_then(|v| v.as_bool()) == Some(false) {
+                failed_checks += 1;
+                let dur = obj
+                    .get("total_duration_s")
+                    .and_then(|v| v.as_f64())
+                    .map(|d| format!("{d:.3}s"))
+                    .unwrap_or_else(|| "?".to_string());
+                let budget = obj
+                    .get("budget_seconds")
+                    .and_then(|v| v.as_f64())
+                    .map(|b| format!("{b:.1}s"))
+                    .unwrap_or_else(|| "?".to_string());
+                items.push(CheckSummaryItem {
+                    name: "conformance_budget".to_string(),
+                    status: "FAIL".to_string(),
+                    detail: Some(format!("runtime={dur} exceeded budget={budget}")),
+                });
+            }
+
+            if let Some(verdict) = obj.get("verdict").and_then(|v| v.as_str()) {
+                let up = verdict.to_ascii_uppercase();
+                let verdict_ok = up == "PASS" || up == "PASSED" || up == "OK";
+                if !verdict_ok && failed_checks == 0 {
+                    failed_checks += 1;
+                    items.push(CheckSummaryItem {
+                        name: "conformance_verdict".to_string(),
+                        status: verdict.to_string(),
+                        detail: Some(format!("non-passing conformance verdict `{verdict}`")),
+                    });
+                }
+            }
         } else if obj.contains_key("diagnostics_count") && obj.contains_key("files_checked") {
             let files = obj
                 .get("files_checked")
@@ -1043,7 +1238,7 @@ fn parse_checks_summary(path: &Path) -> Result<(ChecksSummary, InputDigest), Str
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| {
-                    if failed_checks == 0 {
+                    if passed_checks > 0 && failed_checks == 0 {
                         "PASS".to_string()
                     } else {
                         "FAIL".to_string()
@@ -1056,7 +1251,7 @@ fn parse_checks_summary(path: &Path) -> Result<(ChecksSummary, InputDigest), Str
             });
         } else {
             return Err(format!(
-                "malformed --checks-json `{}`: expected `checks` array, `riffty check` JSON, or `passed`/`failed` counters",
+                "malformed --checks-json `{}`: expected `checks` array, conformance `suites` JSON, `riffty check` JSON, or `passed`/`failed` counters",
                 path.display()
             ));
         }
@@ -1068,7 +1263,7 @@ fn parse_checks_summary(path: &Path) -> Result<(ChecksSummary, InputDigest), Str
     }
 
     let total_checks = passed_checks + failed_checks;
-    let overall_pass = failed_checks == 0;
+    let overall_pass = total_checks > 0 && failed_checks == 0;
     let path_str = path.display().to_string();
     let digest = InputDigest {
         path: path_str.clone(),
@@ -1814,6 +2009,300 @@ mod tests {
             fail_on_gate_failure: false,
         });
         assert_eq!(code_nonstrict, ExitCode::SUCCESS);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checks_json_ingests_run_conformance_py_json_out_format() {
+        let dir = make_temp_dir("conformance_json");
+
+        // 1. Passing conformance report (6/6 PASS, within_budget=true, verdict=PASS)
+        let pass_path = dir.join("conformance_pass.json");
+        fs::write(
+            &pass_path,
+            r#"{
+              "tool": "riffty-assets/conformance/run_conformance.py",
+              "timestamp_utc": "2026-12-09T15:00:00Z",
+              "verdict": "PASS",
+              "total_duration_s": 8.42,
+              "budget_seconds": 30.0,
+              "within_budget": true,
+              "suites_total": 2,
+              "suites_executed": 2,
+              "suites_passed": 2,
+              "suites_failed": 0,
+              "suites_skipped": 0,
+              "suites": [
+                {
+                  "suite_id": "TCK-01",
+                  "title": "3-Tier License Hygiene",
+                  "status": "PASS",
+                  "duration_ms": 120,
+                  "cases_passed": 1,
+                  "cases_total": 1,
+                  "cases": [],
+                  "errors": []
+                },
+                {
+                  "suite_id": "TCK-02",
+                  "title": "CLI Parity & Exit Codes",
+                  "status": "PASS",
+                  "duration_ms": 340,
+                  "cases_passed": 5,
+                  "cases_total": 5,
+                  "cases": [],
+                  "errors": []
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let out_pass = dir.join("out_pass");
+        let res_pass = generate_liturgy_report(&ReportArgs {
+            stage: "stage-4b".to_string(),
+            out_dir: out_pass,
+            ab_json: None,
+            perf_json: None,
+            finops_json: None,
+            memory_jsonl: None,
+            checks_json: Some(pass_path),
+            timestamp: Some("2026-12-09T15:10:00Z".to_string()),
+            fail_on_gate_failure: true,
+        })
+        .expect("passing run_conformance.py JSON should be accepted");
+        assert_eq!(res_pass.report.overall_status, "PASS");
+        let cs = res_pass.report.checks_summary.as_ref().unwrap();
+        assert_eq!(cs.total_checks, 2);
+        assert_eq!(cs.passed_checks, 2);
+        assert_eq!(cs.failed_checks, 0);
+        assert!(cs.overall_pass);
+        assert_eq!(cs.items[0].name, "TCK-01: 3-Tier License Hygiene");
+
+        // 2. INCOMPLETE/SKIPPED or budget-exceeded conformance report MUST fail overall_status
+        let fail_path = dir.join("conformance_incomplete.json");
+        fs::write(
+            &fail_path,
+            r#"{
+              "tool": "riffty-assets/conformance/run_conformance.py",
+              "verdict": "INCOMPLETE",
+              "total_duration_s": 35.5,
+              "budget_seconds": 30.0,
+              "within_budget": false,
+              "suites_total": 2,
+              "suites_executed": 1,
+              "suites_passed": 1,
+              "suites_failed": 0,
+              "suites_skipped": 1,
+              "suites": [
+                {
+                  "suite_id": "TCK-01",
+                  "title": "3-Tier License Hygiene",
+                  "status": "PASS",
+                  "duration_ms": 100,
+                  "cases_passed": 1,
+                  "cases_total": 1,
+                  "errors": []
+                },
+                {
+                  "suite_id": "TCK-04",
+                  "title": "Decision Shield Replay",
+                  "status": "SKIPPED",
+                  "duration_ms": 0,
+                  "cases_passed": 0,
+                  "cases_total": 0,
+                  "errors": []
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let out_fail = dir.join("out_fail");
+        let res_fail = generate_liturgy_report(&ReportArgs {
+            stage: "stage-4b".to_string(),
+            out_dir: out_fail,
+            ab_json: None,
+            perf_json: None,
+            finops_json: None,
+            memory_jsonl: None,
+            checks_json: Some(fail_path),
+            timestamp: Some("2026-12-09T15:10:00.250Z".to_string()),
+            fail_on_gate_failure: false,
+        })
+        .expect("incomplete conformance JSON should parse and mark overall_status=FAIL");
+        assert_eq!(res_fail.report.overall_status, "FAIL");
+        let cs_fail = res_fail.report.checks_summary.as_ref().unwrap();
+        assert!(!cs_fail.overall_pass);
+        assert_eq!(cs_fail.passed_checks, 1);
+        assert_eq!(cs_fail.failed_checks, 2); // SKIPPED suite + exceeded budget
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ab_idempotent_false_fails_passed_gate_and_overall_status() {
+        let dir = make_temp_dir("ab_non_idempotent");
+        let ab_path = dir.join("ab_non_idem.json");
+        fs::write(
+            &ab_path,
+            r#"{
+              "case_id": "non-idem-case",
+              "verdict": "PROVEN_FIX",
+              "equivalent": true,
+              "treatment": { "idempotent": false },
+              "comparison": { "fixed_tests": ["t1"], "regressed_tests": [] }
+            }"#,
+        )
+        .unwrap();
+        let out_dir = dir.join("out");
+
+        let outcome = generate_liturgy_report(&ReportArgs {
+            stage: "stage-4b".to_string(),
+            out_dir: out_dir.clone(),
+            ab_json: Some(ab_path.clone()),
+            perf_json: None,
+            finops_json: None,
+            memory_jsonl: None,
+            checks_json: None,
+            timestamp: Some("2026-12-09T15:15:00Z".to_string()),
+            fail_on_gate_failure: false,
+        })
+        .expect("report generation should succeed and mark FAIL");
+        let ab = outcome.report.ab_summary.as_ref().unwrap();
+        assert_eq!(ab.idempotent, Some(false));
+        assert!(!ab.passed_gate, "idempotent=false must fail ab.passed_gate");
+        assert_eq!(outcome.report.overall_status, "FAIL");
+
+        let strict_code = run_report(ReportArgs {
+            stage: "stage-4b".to_string(),
+            out_dir: dir.join("out_strict"),
+            ab_json: Some(ab_path),
+            perf_json: None,
+            finops_json: None,
+            memory_jsonl: None,
+            checks_json: None,
+            timestamp: Some("2026-12-09T15:15:00Z".to_string()),
+            fail_on_gate_failure: true,
+        });
+        assert_eq!(strict_code, ExitCode::from(1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timestamp_validation_accepts_rfc3339_utc_and_rejects_garbage_with_exit_2() {
+        for valid in [
+            "1970-01-01T00:00:00Z",
+            "2024-02-29T23:59:59Z",
+            "2026-12-09T15:15:06Z",
+            "2026-12-09T15:15:06.1Z",
+            "2026-12-09T15:15:06.123456789Z",
+        ] {
+            assert!(
+                is_valid_rfc3339_utc(valid),
+                "expected `{valid}` to be accepted"
+            );
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "not-a-timestamp",
+            "2026-12-09",
+            "2026-12-09 15:15:06Z",
+            "2026-12-09T15:15:06",
+            "2026-12-09T15:15:06+00:00",
+            "2026-12-09T15:15:06.Z",
+            "2026-12-09T15:15:06.1234567890Z",
+            "2025-02-29T15:15:06Z",
+            "2026-13-01T00:00:00Z",
+            "2026-12-09T24:00:00Z",
+            "2026-12-09T15:60:00Z",
+            "2026-12-09T15:15:61Z",
+            "2026-12-09T15:15:06Z; rm -rf /",
+        ] {
+            assert!(
+                !is_valid_rfc3339_utc(invalid),
+                "expected `{invalid}` to be rejected"
+            );
+        }
+
+        let dir = make_temp_dir("bad_ts");
+        let out_dir = dir.join("out");
+        let code = run_report(ReportArgs {
+            stage: "stage-4b".to_string(),
+            out_dir: out_dir.clone(),
+            ab_json: None,
+            perf_json: None,
+            finops_json: None,
+            memory_jsonl: None,
+            checks_json: None,
+            timestamp: Some("garbage-not-rfc3339".to_string()),
+            fail_on_gate_failure: false,
+        });
+        assert_eq!(code, ExitCode::from(2));
+        assert!(
+            !out_dir.exists(),
+            "invalid --timestamp must fail closed without creating output directory"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checks_json_fails_closed_on_empty_suites_or_empty_checks() {
+        let dir = make_temp_dir("empty_checks");
+
+        for (name, payload) in [
+            ("empty_suites.json", r#"{"suites":[]}"#),
+            ("empty_suites_pass_verdict.json", r#"{"suites":[],"verdict":"PASS"}"#),
+            ("empty_checks.json", r#"{"checks":[]}"#),
+            ("empty_array.json", r#"[]"#),
+            ("zero_counters.json", r#"{"passed":0,"failed":0}"#),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, payload).unwrap();
+            let out_dir = dir.join(format!("out_{name}"));
+            let outcome = generate_liturgy_report(&ReportArgs {
+                stage: "stage-4b-r2".to_string(),
+                out_dir: out_dir.clone(),
+                ab_json: None,
+                perf_json: None,
+                finops_json: None,
+                memory_jsonl: None,
+                checks_json: Some(p.clone()),
+                timestamp: Some("2026-12-09T15:36:15Z".to_string()),
+                fail_on_gate_failure: false,
+            })
+            .expect("empty checks payload should parse and fail gate closed");
+
+            let cs = outcome.report.checks_summary.as_ref().unwrap();
+            assert_eq!(cs.total_checks, 0, "expected total_checks==0 for {name}");
+            assert!(!cs.overall_pass, "expected overall_pass==false for {name}");
+            assert_eq!(
+                outcome.report.overall_status, "FAIL",
+                "expected overall_status==FAIL for {name}"
+            );
+
+            let strict_code = run_report(ReportArgs {
+                stage: "stage-4b-r2".to_string(),
+                out_dir: dir.join(format!("out_strict_{name}")),
+                ab_json: None,
+                perf_json: None,
+                finops_json: None,
+                memory_jsonl: None,
+                checks_json: Some(p),
+                timestamp: Some("2026-12-09T15:36:15Z".to_string()),
+                fail_on_gate_failure: true,
+            });
+            assert_eq!(
+                strict_code,
+                ExitCode::from(1),
+                "strict gate must exit 1 on empty checks payload {name}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

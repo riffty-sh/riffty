@@ -175,6 +175,21 @@ struct StatusArgs {
     path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ReviewFormat {
+    Json,
+    Markdown,
+}
+
+impl ReviewFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Markdown => "markdown",
+        }
+    }
+}
+
 #[derive(Debug, clap::Args)]
 struct ReviewArgs {
     #[command(subcommand)]
@@ -185,17 +200,39 @@ struct ReviewArgs {
 enum ReviewLayerCommand {
     /// Layer 1: 10 operational specialists (Production Readiness Matrix P0-P3)
     Craft {
+        /// Target workspace directory
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Review scope (e.g., `implementation`, `architecture`, `release`)
         #[arg(long, default_value = "implementation")]
         scope: String,
-        #[arg(default_value = ".")]
-        path: PathBuf,
+        /// Output format (`json` or `markdown`)
+        #[arg(long, value_enum)]
+        format: Option<ReviewFormat>,
+        /// Optional output directory for review artifacts
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Additional arguments forwarded verbatim to `riffty-governor review craft`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Layer 2: Independent C-Levels + Validator + CEO Orchestrator
     Board {
+        /// Target workspace directory
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Review scope (`architecture`, `implementation`, `release`, or `product-strategy`)
         #[arg(long, default_value = "architecture")]
         scope: String,
-        #[arg(default_value = ".")]
-        path: PathBuf,
+        /// Output format (`json` or `markdown`)
+        #[arg(long, value_enum)]
+        format: Option<ReviewFormat>,
+        /// Optional output directory for review artifacts
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Additional arguments forwarded verbatim to `riffty-governor review board`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -637,22 +674,43 @@ async fn main() -> ExitCode {
             &args.workspace,
             None,
         ),
-        Commands::Review(args) => match args.layer {
-            ReviewLayerCommand::Craft { scope, path } => {
-                eprintln!(
-                    "riffty review craft (scope={scope}, path={}): CLI runner wired in Stage 4; invoke via Layer 1 skill `riffty-reviewer-craft` until Stage 4 completes.",
-                    path.display()
-                );
-                ExitCode::from(2)
+        Commands::Review(args) => {
+            let (layer, workspace, scope, format, out_dir, extra_args) = match args.layer {
+                ReviewLayerCommand::Craft {
+                    workspace,
+                    scope,
+                    format,
+                    out_dir,
+                    args,
+                } => ("craft", workspace, scope, format, out_dir, args),
+                ReviewLayerCommand::Board {
+                    workspace,
+                    scope,
+                    format,
+                    out_dir,
+                    args,
+                } => ("board", workspace, scope, format, out_dir, args),
+            };
+            let ws_root = workspace
+                .canonicalize()
+                .unwrap_or_else(|_| workspace.clone());
+            match build_review_forward_args(
+                layer,
+                &ws_root,
+                &scope,
+                format,
+                out_dir.as_deref(),
+                &extra_args,
+            ) {
+                Ok(forward_args) => {
+                    dispatcher::dispatch_locked_plugin("review", &forward_args, &ws_root, None)
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::from(2)
+                }
             }
-            ReviewLayerCommand::Board { scope, path } => {
-                eprintln!(
-                    "riffty review board (scope={scope}, path={}): CLI runner wired in Stage 4; invoke via Layer 2 skill `riffty-reviewer-board` until Stage 4 completes.",
-                    path.display()
-                );
-                ExitCode::from(2)
-            }
-        },
+        }
         Commands::Rsi(args) => dispatcher::dispatch_locked_plugin(
             "rsi",
             &args.args,
@@ -2009,6 +2067,57 @@ fn build_solve_forward_args(args: &SolveArgs) -> Vec<String> {
     forward
 }
 
+const ALLOWED_BOARD_SCOPES: &[&str] = &[
+    "architecture",
+    "implementation",
+    "release",
+    "product-strategy",
+];
+
+fn validate_review_scope(layer: &str, scope: &str) -> Result<String, String> {
+    let trimmed = scope.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "riffty review {layer} error: `--scope` must be non-empty"
+        ));
+    }
+    if layer == "board" && !ALLOWED_BOARD_SCOPES.contains(&trimmed) {
+        return Err(format!(
+            "riffty review board error: invalid `--scope` `{trimmed}` (allowed: {})",
+            ALLOWED_BOARD_SCOPES.join(", ")
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_review_forward_args(
+    layer: &str,
+    ws_root: &Path,
+    scope: &str,
+    format: Option<ReviewFormat>,
+    out_dir: Option<&Path>,
+    extra_args: &[String],
+) -> Result<Vec<String>, String> {
+    let valid_scope = validate_review_scope(layer, scope)?;
+    let mut forward = vec![
+        layer.to_string(),
+        "--workspace".to_string(),
+        ws_root.display().to_string(),
+        "--scope".to_string(),
+        valid_scope,
+    ];
+    if let Some(fmt) = format {
+        forward.push("--format".to_string());
+        forward.push(fmt.as_str().to_string());
+    }
+    if let Some(dir) = out_dir {
+        forward.push("--out-dir".to_string());
+        forward.push(dir.display().to_string());
+    }
+    forward.extend(extra_args.iter().cloned());
+    Ok(forward)
+}
+
 #[cfg(test)]
 mod approve_tests {
     use super::*;
@@ -2330,5 +2439,153 @@ mod approve_tests {
             .find(|sc| sc.get_name() == "replay")
             .expect("hidden replay subcommand must be registered");
         assert!(replay_sc.is_hide_set(), "replay must stay hidden from root --help");
+        let review_sc = cmd
+            .get_subcommands()
+            .find(|sc| sc.get_name() == "review")
+            .expect("hidden review subcommand must be registered");
+        assert!(review_sc.is_hide_set(), "review must stay hidden from root --help");
+    }
+
+    #[test]
+    fn review_board_validates_scope_fail_closed_and_builds_forward_args() {
+        let ws = PathBuf::from("/tmp/example-ws");
+        let out = PathBuf::from("/tmp/review-out");
+
+        // All 4 allowed board scopes succeed
+        for valid_scope in [
+            "architecture",
+            "implementation",
+            "release",
+            "product-strategy",
+        ] {
+            let args = build_review_forward_args(
+                "board",
+                &ws,
+                valid_scope,
+                Some(ReviewFormat::Json),
+                Some(&out),
+                &["--strict".to_string()],
+            )
+            .expect("valid board scope must succeed");
+            assert_eq!(
+                args,
+                vec![
+                    "board",
+                    "--workspace",
+                    "/tmp/example-ws",
+                    "--scope",
+                    valid_scope,
+                    "--format",
+                    "json",
+                    "--out-dir",
+                    "/tmp/review-out",
+                    "--strict",
+                ]
+            );
+        }
+
+        // Invalid board scopes MUST fail closed
+        for bad_scope in ["", "   ", "security", "Architecture", "all", "../escape"] {
+            let err = build_review_forward_args("board", &ws, bad_scope, None, None, &[])
+                .expect_err("invalid board scope must fail closed");
+            assert!(
+                err.contains("invalid `--scope`") || err.contains("must be non-empty"),
+                "unexpected error for `{bad_scope}`: {err}"
+            );
+        }
+
+        // Craft builds clean forward args with optional format/out_dir and extra args
+        let craft_args = build_review_forward_args(
+            "craft",
+            &ws,
+            "implementation",
+            Some(ReviewFormat::Markdown),
+            None,
+            &["--round".to_string(), "3".to_string()],
+        )
+        .expect("craft forward args should succeed");
+        assert_eq!(
+            craft_args,
+            vec![
+                "craft",
+                "--workspace",
+                "/tmp/example-ws",
+                "--scope",
+                "implementation",
+                "--format",
+                "markdown",
+                "--round",
+                "3",
+            ]
+        );
+
+        // Clap CLI parser accepts craft & board with all flags and trailing extra args
+        let parsed_board = Cli::try_parse_from([
+            "riffty",
+            "review",
+            "board",
+            "--workspace",
+            "/tmp/example-ws",
+            "--scope",
+            "product-strategy",
+            "--format",
+            "json",
+            "--out-dir",
+            "/tmp/review-out",
+            "--extra-flag",
+            "val",
+        ])
+        .expect("cli should parse review board");
+        match parsed_board.command {
+            Commands::Review(ReviewArgs {
+                layer:
+                    ReviewLayerCommand::Board {
+                        workspace,
+                        scope,
+                        format,
+                        out_dir,
+                        args,
+                    },
+            }) => {
+                assert_eq!(workspace, PathBuf::from("/tmp/example-ws"));
+                assert_eq!(scope, "product-strategy");
+                assert_eq!(format, Some(ReviewFormat::Json));
+                assert_eq!(out_dir, Some(PathBuf::from("/tmp/review-out")));
+                assert_eq!(args, vec!["--extra-flag", "val"]);
+            }
+            other => panic!("expected Commands::Review(Board), got {other:?}"),
+        }
+
+        let parsed_craft = Cli::try_parse_from([
+            "rfft",
+            "review",
+            "craft",
+            "--workspace",
+            "/tmp/example-ws",
+            "--scope",
+            "implementation",
+            "--format",
+            "markdown",
+        ])
+        .expect("rfft alias should parse review craft identically");
+        match parsed_craft.command {
+            Commands::Review(ReviewArgs {
+                layer:
+                    ReviewLayerCommand::Craft {
+                        workspace,
+                        scope,
+                        format,
+                        out_dir,
+                        args,
+                    },
+            }) => {
+                assert_eq!(workspace, PathBuf::from("/tmp/example-ws"));
+                assert_eq!(scope, "implementation");
+                assert_eq!(format, Some(ReviewFormat::Markdown));
+                assert_eq!(out_dir, None);
+                assert!(args.is_empty());
+            }
+            other => panic!("expected Commands::Review(Craft), got {other:?}"),
+        }
     }
 }

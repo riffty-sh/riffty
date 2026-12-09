@@ -27,6 +27,7 @@ use rmcp::{ErrorData, ServerHandler, serve_server};
 use serde::Deserialize;
 
 pub const REVIEW_TOOL_NAME: &str = "riffty_review_changes";
+pub const REVIEW_CAPABILITIES_TOOL_NAME: &str = "riffty_review_capabilities";
 
 #[derive(Debug, Clone, Deserialize)]
 struct McpReviewToolInput {
@@ -119,6 +120,83 @@ impl RifftyMcpServer {
                 .idempotent(true)
                 .open_world(false),
         )
+    }
+
+    pub fn review_capabilities_tool_definition() -> Tool {
+        let schema_val = serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        });
+        let schema_obj = match schema_val {
+            serde_json::Value::Object(map) => Arc::new(map),
+            _ => Arc::new(serde_json::Map::new()),
+        };
+
+        Tool::new(
+            REVIEW_CAPABILITIES_TOOL_NAME,
+            "Read-only metadata describing Riffty's complementary two-layer review capabilities (`riffty review craft` Layer 1 10-specialist PRM and `riffty review board` Layer 2 9 C-Levels + CEO), allowed scopes, formats, and strict subordination to the deterministic Riffty Certification Core.",
+            schema_obj,
+        )
+        .with_annotations(
+            ToolAnnotations::with_title("Inspect Riffty Two-Layer Review Capabilities")
+                .read_only(true)
+                .destructive(false)
+                .idempotent(true)
+                .open_world(false),
+        )
+    }
+
+    pub fn review_capabilities_payload() -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": "riffty-review-capabilities.v1",
+            "riffty_version": env!("CARGO_PKG_VERSION"),
+            "subordinate_to_certification_core": true,
+            "deterministic_diff_tool": REVIEW_TOOL_NAME,
+            "layers": {
+                "craft": {
+                    "layer": 1,
+                    "cli": "riffty review craft",
+                    "specialists": 10,
+                    "default_scope": "implementation",
+                    "allowed_scopes": ["architecture", "implementation", "release", "product-strategy"],
+                    "verdicts": ["APPROVE", "APPROVE_WITH_CONDITIONS", "REJECT", "INCOMPLETE"],
+                    "formats": ["json", "markdown"],
+                    "dispatch_plugin": "review"
+                },
+                "board": {
+                    "layer": 2,
+                    "cli": "riffty review board",
+                    "c_levels": 9,
+                    "orchestrator": "CEO",
+                    "validator": "Evidence & Consistency Validator",
+                    "default_scope": "architecture",
+                    "allowed_scopes": ["architecture", "implementation", "release", "product-strategy"],
+                    "verdicts": ["APPROVE", "APPROVE_WITH_CONDITIONS", "REJECT", "INCOMPLETE"],
+                    "formats": ["json", "markdown"],
+                    "dispatch_plugin": "review"
+                }
+            }
+        })
+    }
+
+    pub fn validate_review_capabilities_arguments(
+        arguments: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<(), ErrorData> {
+        if let Some(map) = arguments
+            && !map.is_empty()
+        {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "`{REVIEW_CAPABILITIES_TOOL_NAME}` accepts no arguments; unexpected key(s): {}",
+                    keys.join(", ")
+                ),
+                None,
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -294,10 +372,10 @@ impl ServerHandler for RifftyMcpServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        if name == REVIEW_TOOL_NAME {
-            Some(Self::review_tool_definition())
-        } else {
-            None
+        match name {
+            REVIEW_TOOL_NAME => Some(Self::review_tool_definition()),
+            REVIEW_CAPABILITIES_TOOL_NAME => Some(Self::review_capabilities_tool_definition()),
+            _ => None,
         }
     }
 
@@ -308,6 +386,7 @@ impl ServerHandler for RifftyMcpServer {
     ) -> Result<ListToolsResult, ErrorData> {
         Ok(ListToolsResult::with_all_items(vec![
             Self::review_tool_definition(),
+            Self::review_capabilities_tool_definition(),
         ]))
     }
 
@@ -316,6 +395,19 @@ impl ServerHandler for RifftyMcpServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if request.name == REVIEW_CAPABILITIES_TOOL_NAME {
+            Self::validate_review_capabilities_arguments(request.arguments.as_ref())?;
+            let payload = Self::review_capabilities_payload();
+            let compact_json = serde_json::to_string(&payload).map_err(|e| {
+                ErrorData::internal_error(
+                    format!("failed to serialize review capabilities: {e}"),
+                    None,
+                )
+            })?;
+            let mut res = CallToolResult::success(vec![ContentBlock::text(compact_json)]);
+            res.structured_content = Some(payload);
+            return Ok(CallToolResponse::Complete(res));
+        }
         if request.name != REVIEW_TOOL_NAME {
             return Err(ErrorData::method_not_found::<CallToolRequestMethod>());
         }
@@ -559,6 +651,55 @@ message = "Domain layer must not import Prisma."
         assert!(instructions.contains("Python"));
         assert!(instructions.contains("Java"));
         assert!(instructions.contains("JS/TS"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_exposes_read_only_review_capabilities_alongside_review_changes() {
+        let root = make_temp_dir("mcp_caps");
+        let server = RifftyMcpServer::new(root.clone(), None);
+
+        assert!(server.get_tool(REVIEW_TOOL_NAME).is_some());
+        let caps_tool = server
+            .get_tool(REVIEW_CAPABILITIES_TOOL_NAME)
+            .expect("riffty_review_capabilities must be registered");
+        assert_eq!(caps_tool.name, REVIEW_CAPABILITIES_TOOL_NAME);
+        assert_eq!(
+            caps_tool.annotations.as_ref().and_then(|a| a.read_only_hint),
+            Some(true)
+        );
+
+        let payload = RifftyMcpServer::review_capabilities_payload();
+        assert_eq!(payload["schema_version"], "riffty-review-capabilities.v1");
+        assert_eq!(payload["subordinate_to_certification_core"], true);
+        assert_eq!(payload["layers"]["craft"]["cli"], "riffty review craft");
+        assert_eq!(
+            payload["layers"]["craft"]["allowed_scopes"],
+            serde_json::json!(["architecture", "implementation", "release", "product-strategy"])
+        );
+        assert_eq!(
+            payload["layers"]["craft"]["verdicts"],
+            serde_json::json!(["APPROVE", "APPROVE_WITH_CONDITIONS", "REJECT", "INCOMPLETE"])
+        );
+        assert_eq!(payload["layers"]["board"]["cli"], "riffty review board");
+        assert_eq!(
+            payload["layers"]["board"]["allowed_scopes"],
+            serde_json::json!(["architecture", "implementation", "release", "product-strategy"])
+        );
+
+        // Empty or absent arguments succeed; non-empty unknown arguments MUST be rejected fail-closed
+        assert!(RifftyMcpServer::validate_review_capabilities_arguments(None).is_ok());
+        let empty_map = serde_json::Map::new();
+        assert!(RifftyMcpServer::validate_review_capabilities_arguments(Some(&empty_map)).is_ok());
+        let mut non_empty = serde_json::Map::new();
+        non_empty.insert("unexpected".to_string(), serde_json::json!(true));
+        let err = RifftyMcpServer::validate_review_capabilities_arguments(Some(&non_empty))
+            .expect_err("non-empty unknown arguments must be rejected");
+        assert!(
+            err.message.contains("accepts no arguments") && err.message.contains("unexpected"),
+            "unexpected error: {err:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

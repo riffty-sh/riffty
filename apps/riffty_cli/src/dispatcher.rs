@@ -71,6 +71,7 @@ const INJECTION_ENV_DENYLIST: &[&str] = &[
 
 /// Strict allowlist of BYO LLM API key variable names permitted via `riffty solve --api-key-env`.
 const ALLOWED_BYO_LLM_KEY_ENVS: &[&str] = &[
+    "RIFFTY_LLM_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -192,14 +193,64 @@ pub fn is_secret_env_name(name: &str) -> bool {
     SECRET_ENV_SUBSTRINGS.iter().any(|s| upper.contains(s))
 }
 
+/// Sanitize `PATH` before forwarding to a child process:
+/// - Drops empty or relative entries (`.`, `./bin`, `node_modules/.bin`, etc.).
+/// - Drops entries inside any protected workspace root (including symlinked or non-existent subdirs).
+/// - On Unix, drops unsafe non-sticky world-writable directories (`mode & 0o002 != 0 && mode & 0o1000 == 0`).
+pub fn sanitize_path_env(raw_path: &str, workspace_roots: &[PathBuf]) -> String {
+    let canonical_roots: Vec<PathBuf> = workspace_roots
+        .iter()
+        .map(|r| r.canonicalize().unwrap_or_else(|_| r.clone()))
+        .collect();
+
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(raw_path) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        let resolved = dir
+            .canonicalize()
+            .or_else(|_| resolve_path_via_nearest_existing_ancestor(&dir))
+            .unwrap_or_else(|_| dir.clone());
+
+        if canonical_roots
+            .iter()
+            .any(|root| resolved.starts_with(root) || dir.starts_with(root))
+        {
+            continue;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(&resolved) {
+                let mode = meta.permissions().mode();
+                if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
+                    continue;
+                }
+            }
+        }
+
+        kept.push(dir);
+    }
+
+    std::env::join_paths(&kept)
+        .ok()
+        .and_then(|os| os.into_string().ok())
+        .unwrap_or_default()
+}
+
 /// Produce a scrubbed child environment from `parent_env`.
 /// - Unconditionally drops linker/runtime code-injection variables (`LD_*`, `DYLD_*`, `JAVA_TOOL_OPTIONS`, etc.).
 /// - Drops all secret variables unless `explicit_secret_passthrough` is in `ALLOWED_BYO_LLM_KEY_ENVS`.
+/// - Sanitizes `PATH` by filtering out empty/relative entries, paths inside `workspace_roots`,
+///   and unsafe non-sticky world-writable directories.
 /// - Retains only safe baseline vars + non-secret, non-injection `extra_allow_env` vars.
 pub fn scrub_environment<'a, I>(
     parent_env: I,
     extra_allow_env: &[String],
     explicit_secret_passthrough: Option<&str>,
+    workspace_roots: &[PathBuf],
 ) -> Result<Vec<(String, String)>, DispatchError>
 where
     I: IntoIterator<Item = (String, String)>,
@@ -230,7 +281,12 @@ where
         let is_base = SAFE_BASE_ENV_KEYS.iter().any(|base| *base == k);
         let is_extra = extra_allow_env.iter().any(|a| a == &k);
         if is_base || is_extra {
-            out.push((k, v));
+            if k == "PATH" {
+                let sanitized = sanitize_path_env(&v, workspace_roots);
+                out.push((k, sanitized));
+            } else {
+                out.push((k, v));
+            }
         }
     }
     Ok(out)
@@ -548,7 +604,12 @@ pub fn dispatch_locked_plugin_with_lockfile(
         }
     };
 
-    let scrubbed = match scrub_environment(std::env::vars(), &entry.allow_env, explicit_api_key_env) {
+    let scrubbed = match scrub_environment(
+        std::env::vars(),
+        &entry.allow_env,
+        explicit_api_key_env,
+        &roots,
+    ) {
         Ok(env) => env,
         Err(err) => {
             eprintln!("riffty dispatch {err}");
@@ -643,6 +704,7 @@ fn init_plugins_lock_with_dirs(
         ("replay", "riffty-orchestrator", &["replay"], &["JAVA_HOME"]),
         ("spec", "riffty-spec", &[], &["JAVA_HOME"]),
         ("govern", "riffty-governor", &[], &[]),
+        ("review", "riffty-governor", &["review"], &[]),
         ("ab", "riffty-ab", &[], &[]),
         ("e2e", "riffty-e2e", &[], &[]),
         ("rsi", "riffty-governance", &[], &[]),
@@ -825,6 +887,7 @@ mod tests {
             parent.clone(),
             &["CUSTOM_SAFE_VAR".into(), "PYTHONPATH".into(), "LD_PRELOAD".into()],
             None,
+            &[],
         )
         .unwrap();
         let keys: Vec<&str> = scrubbed.iter().map(|(k, _)| k.as_str()).collect();
@@ -846,16 +909,89 @@ mod tests {
             assert!(!keys.contains(&forbidden), "leaked forbidden env: {forbidden}");
         }
 
-        // Valid BYO LLM key passthrough succeeds and exposes ONLY that key
-        let with_byo = scrub_environment(parent.clone(), &[], Some("GEMINI_API_KEY")).unwrap();
+        // Valid BYO LLM key passthrough succeeds and exposes ONLY that key (including RIFFTY_LLM_API_KEY)
+        let with_byo = scrub_environment(parent.clone(), &[], Some("GEMINI_API_KEY"), &[]).unwrap();
         let byo_keys: Vec<&str> = with_byo.iter().map(|(k, _)| k.as_str()).collect();
         assert!(byo_keys.contains(&"GEMINI_API_KEY"));
         assert!(!byo_keys.contains(&"OPENAI_API_KEY"));
 
+        let mut parent_with_riffty_key = parent.clone();
+        parent_with_riffty_key.push(("RIFFTY_LLM_API_KEY".into(), "sk-riffty-byo".into()));
+        let without_riffty_key = scrub_environment(parent_with_riffty_key.clone(), &[], None, &[]).unwrap();
+        assert!(
+            !without_riffty_key.iter().any(|(k, _)| k == "RIFFTY_LLM_API_KEY"),
+            "RIFFTY_LLM_API_KEY must remain stripped unless explicitly allowed"
+        );
+        let with_riffty_key = scrub_environment(
+            parent_with_riffty_key,
+            &[],
+            Some("RIFFTY_LLM_API_KEY"),
+            &[],
+        )
+        .unwrap();
+        assert!(with_riffty_key.iter().any(|(k, v)| k == "RIFFTY_LLM_API_KEY" && v == "sk-riffty-byo"));
+
         // Non-LLM secrets or injection vars via --api-key-env MUST be rejected!
-        assert!(scrub_environment(parent.clone(), &[], Some("AWS_SECRET_ACCESS_KEY")).is_err());
-        assert!(scrub_environment(parent.clone(), &[], Some("LD_PRELOAD")).is_err());
-        assert!(scrub_environment(parent, &[], Some("RIFFTY_GOVERNANCE_SIGNING_KEY")).is_err());
+        assert!(scrub_environment(parent.clone(), &[], Some("AWS_SECRET_ACCESS_KEY"), &[]).is_err());
+        assert!(scrub_environment(parent.clone(), &[], Some("LD_PRELOAD"), &[]).is_err());
+        assert!(scrub_environment(parent, &[], Some("RIFFTY_GOVERNANCE_SIGNING_KEY"), &[]).is_err());
+    }
+
+    #[test]
+    fn scrub_environment_sanitizes_path_stripping_relative_in_workspace_and_world_writable_dirs() {
+        let ws = make_temp_dir("path_ws");
+        let ws_bin = ws.join("bin");
+        let outside = make_temp_dir("path_outside");
+        let safe_bin = outside.join("safe_bin");
+        let ww_bin = outside.join("ww_bin");
+        let sticky_bin = outside.join("sticky_bin");
+        fs::create_dir_all(&ws_bin).unwrap();
+        fs::create_dir_all(&safe_bin).unwrap();
+        fs::create_dir_all(&ww_bin).unwrap();
+        fs::create_dir_all(&sticky_bin).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&safe_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&ww_bin, fs::Permissions::from_mode(0o777)).unwrap();
+            fs::set_permissions(&sticky_bin, fs::Permissions::from_mode(0o1777)).unwrap();
+        }
+
+        let raw_path = format!(
+            ".::./node_modules/.bin:relative/bin:{}:{}:{}:{}:/usr/bin",
+            ws_bin.display(),
+            ww_bin.display(),
+            safe_bin.display(),
+            sticky_bin.display(),
+        );
+        let parent = vec![("PATH".to_string(), raw_path)];
+        let scrubbed = scrub_environment(parent, &[], None, &[ws.clone()]).unwrap();
+        let (_, sanitized_path) = scrubbed
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .expect("PATH must remain present after sanitization");
+
+        let entries: Vec<PathBuf> = std::env::split_paths(sanitized_path).collect();
+        assert!(entries.contains(&safe_bin), "safe external dir must be kept: {entries:?}");
+        assert!(entries.contains(&sticky_bin), "sticky-bit dir must be kept: {entries:?}");
+        assert!(entries.contains(&PathBuf::from("/usr/bin")), "/usr/bin must be kept: {entries:?}");
+        assert!(!entries.iter().any(|p| p.as_os_str().is_empty()), "empty PATH entry must be stripped");
+        assert!(!entries.contains(&PathBuf::from(".")), "relative `.` must be stripped");
+        assert!(!entries.contains(&PathBuf::from("./node_modules/.bin")), "relative dir must be stripped");
+        assert!(!entries.contains(&PathBuf::from("relative/bin")), "relative dir must be stripped");
+        assert!(!entries.contains(&ws_bin), "in-workspace PATH entry must be stripped");
+        #[cfg(unix)]
+        assert!(!entries.contains(&ww_bin), "unsafe non-sticky world-writable PATH dir must be stripped");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&ww_bin, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&sticky_bin, fs::Permissions::from_mode(0o755));
+        }
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -1033,7 +1169,7 @@ mod tests {
 
         let count = init_plugins_lock_with_dirs(&out_lock, &search_dirs, &[real_ws.clone()])
             .expect("lock init outside workspace should succeed");
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
 
         let parsed = load_and_verify_lockfile(&out_lock, &ws).expect("generated lockfile valid");
         assert_eq!(
@@ -1055,6 +1191,13 @@ mod tests {
             gov_path.canonicalize().unwrap(),
             "must fall back to $PATH"
         );
+        assert_eq!(
+            parsed.plugins["review"].binary,
+            gov_path.canonicalize().unwrap(),
+            "review must also pin riffty-governor from $PATH"
+        );
+        assert_eq!(parsed.plugins["review"].default_args, vec!["review".to_string()]);
+        assert!(parsed.plugins["review"].allow_env.is_empty());
         #[cfg(unix)]
         assert_eq!(
             parsed.plugins["e2e"].binary,
@@ -1253,6 +1396,38 @@ mod tests {
         assert_eq!(replay.binary, orch_bin.canonicalize().unwrap());
         assert_eq!(replay.default_args, vec!["replay".to_string()]);
         assert_eq!(replay.allow_env, vec!["JAVA_HOME".to_string()]);
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn init_plugins_lock_pins_review_command_pointing_to_riffty_governor() {
+        let ws = make_temp_dir("review_ws");
+        let outside = make_temp_dir("review_outside");
+        let bin_dir = outside.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let gov_bin = bin_dir.join("riffty-governor");
+        fs::write(&gov_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&gov_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let out_lock = outside.join("plugins.lock");
+        let real_ws = ws.canonicalize().unwrap();
+        let count = init_plugins_lock_with_dirs(&out_lock, &[bin_dir], &[real_ws])
+            .expect("lock init should pin governor subcommands including review");
+        assert_eq!(count, 2); // govern, review
+
+        let parsed = load_and_verify_lockfile(&out_lock, &ws).expect("lockfile valid");
+        let review = parsed.plugins.get("review").expect("review plugin pinned");
+        assert_eq!(review.binary, gov_bin.canonicalize().unwrap());
+        assert_eq!(review.sha256, compute_file_sha256(&gov_bin).unwrap());
+        assert_eq!(review.default_args, vec!["review".to_string()]);
+        assert!(review.allow_env.is_empty());
 
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&outside);
