@@ -266,6 +266,9 @@ enum RulesCommand {
         /// YAML rule files or directories to validate
         #[arg(required = true)]
         paths: Vec<PathBuf>,
+        /// Fail closed on any duplicate rule ID, duplicate pattern, or conflicting replacement across all validated files
+        #[arg(long)]
+        strict_unique: bool,
     },
     /// Scaffold a new local rule file with inline must_match / must_not_match tests
     New {
@@ -721,19 +724,61 @@ async fn main() -> ExitCode {
         Commands::Verify(args) => verify_cmd::run_verify(args),
         Commands::Contract(args) => contract_cmd::run_contract(args),
         Commands::Rules(args) => match args.command {
-            RulesCommand::Validate { paths } => match validate_yaml_paths(&paths) {
+            RulesCommand::Validate {
+                paths,
+                strict_unique,
+            } => match validate_yaml_paths(&paths) {
                 Ok((count, issues)) => {
                     if issues.is_empty() {
-                        println!("riffty rules validate: OK ({count} rules checked, 0 issues)");
+                        if strict_unique {
+                            println!(
+                                "riffty rules validate --strict-unique: OK ({count} rules checked, 0 issue(s))"
+                            );
+                        } else {
+                            println!("riffty rules validate: OK ({count} rules checked, 0 issues)");
+                        }
                         ExitCode::SUCCESS
                     } else {
                         for issue in &issues {
-                            eprintln!("[{:?}] {}: {}", issue.kind, issue.rule_id, issue.detail);
+                            match (&issue.source_path, &issue.other_source_path) {
+                                (Some(src), Some(other)) => {
+                                    eprintln!(
+                                        "[{:?}] {} ({} vs {}): {}",
+                                        issue.kind,
+                                        issue.rule_id,
+                                        src.display(),
+                                        other.display(),
+                                        issue.detail
+                                    );
+                                }
+                                (Some(src), None) => {
+                                    eprintln!(
+                                        "[{:?}] {} ({}): {}",
+                                        issue.kind,
+                                        issue.rule_id,
+                                        src.display(),
+                                        issue.detail
+                                    );
+                                }
+                                _ => {
+                                    eprintln!(
+                                        "[{:?}] {}: {}",
+                                        issue.kind, issue.rule_id, issue.detail
+                                    );
+                                }
+                            }
                         }
-                        eprintln!(
-                            "riffty rules validate: FAILED ({count} rules checked, {} issue(s))",
-                            issues.len()
-                        );
+                        if strict_unique {
+                            eprintln!(
+                                "riffty rules validate --strict-unique: FAILED ({count} rules checked, {} issue(s))",
+                                issues.len()
+                            );
+                        } else {
+                            eprintln!(
+                                "riffty rules validate: FAILED ({count} rules checked, {} issue(s))",
+                                issues.len()
+                            );
+                        }
                         ExitCode::from(1)
                     }
                 }

@@ -128,6 +128,10 @@ pub struct RuleValidationIssue {
     pub kind: RuleValidationKind,
     pub rule_id: String,
     pub other_rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_source_path: Option<PathBuf>,
     pub detail: String,
 }
 
@@ -636,24 +640,47 @@ fn guards_signature(guards: &[RefasterGuard]) -> String {
 /// Validates a collection of Refaster rule specs for duplicate IDs, duplicate
 /// `(language, normalized_pattern, guards)` signatures, and conflicting replacements.
 pub fn validate_rule_specs(specs: &[RefasterRuleSpec]) -> Vec<RuleValidationIssue> {
-    let mut issues = Vec::new();
-    let mut seen_ids: HashMap<String, usize> = HashMap::new();
-    let mut seen_sigs: HashMap<(Language, String, String), (String, Option<String>)> =
-        HashMap::new();
+    let with_sources: Vec<(Option<PathBuf>, RefasterRuleSpec)> =
+        specs.iter().cloned().map(|spec| (None, spec)).collect();
+    validate_rule_specs_with_sources(&with_sources)
+}
 
-    for (idx, spec) in specs.iter().enumerate() {
-        if let Some(&first_idx) = seen_ids.get(&spec.id) {
-            issues.push(RuleValidationIssue {
-                kind: RuleValidationKind::DuplicateId,
-                rule_id: spec.id.clone(),
-                other_rule_id: Some(specs[first_idx].id.clone()),
-                detail: format!(
+/// Validates Refaster rule specs paired with their optional source YAML file paths,
+/// recording both conflicting source paths on every `RuleValidationIssue`.
+pub fn validate_rule_specs_with_sources(
+    specs: &[(Option<PathBuf>, RefasterRuleSpec)],
+) -> Vec<RuleValidationIssue> {
+    let mut issues = Vec::new();
+    let mut seen_ids: HashMap<String, (usize, Option<PathBuf>)> = HashMap::new();
+    let mut seen_sigs: HashMap<
+        (Language, String, String),
+        (String, Option<String>, Option<PathBuf>),
+    > = HashMap::new();
+
+    for (idx, (src, spec)) in specs.iter().enumerate() {
+        if let Some((first_idx, first_src)) = seen_ids.get(&spec.id) {
+            let detail = match (first_src, src) {
+                (Some(first_p), Some(cur_p)) => format!(
+                    "Duplicate rule id `{}` (first seen in `{}` at index {first_idx}, repeated in `{}` at {idx})",
+                    spec.id,
+                    first_p.display(),
+                    cur_p.display()
+                ),
+                _ => format!(
                     "Duplicate rule id `{}` (first seen at index {first_idx}, repeated at {idx})",
                     spec.id
                 ),
+            };
+            issues.push(RuleValidationIssue {
+                kind: RuleValidationKind::DuplicateId,
+                rule_id: spec.id.clone(),
+                other_rule_id: Some(specs[*first_idx].1.id.clone()),
+                source_path: src.clone(),
+                other_source_path: first_src.clone(),
+                detail,
             });
         } else {
-            seen_ids.insert(spec.id.clone(), idx);
+            seen_ids.insert(spec.id.clone(), (idx, src.clone()));
         }
 
         let sig = (
@@ -662,36 +689,62 @@ pub fn validate_rule_specs(specs: &[RefasterRuleSpec]) -> Vec<RuleValidationIssu
             guards_signature(&spec.guards),
         );
         let norm_replace = spec.replace.as_deref().map(normalize_pattern_signature);
-        if let Some((first_id, first_replace)) = seen_sigs.get(&sig) {
+        if let Some((first_id, first_replace, first_src)) = seen_sigs.get(&sig) {
             if first_id != &spec.id {
                 if first_replace != &norm_replace {
-                    issues.push(RuleValidationIssue {
-                        kind: RuleValidationKind::ConflictingReplacement,
-                        rule_id: spec.id.clone(),
-                        other_rule_id: Some(first_id.clone()),
-                        detail: format!(
+                    let detail = match (src, first_src) {
+                        (Some(cur_p), Some(first_p)) => format!(
+                            "Rule `{}` in `{}` conflicts with `{}` in `{}` on identical ({}, pattern, guards) with different replacements",
+                            spec.id,
+                            cur_p.display(),
+                            first_id,
+                            first_p.display(),
+                            spec.language.as_str()
+                        ),
+                        _ => format!(
                             "Rule `{}` conflicts with `{}` on identical ({}, pattern, guards) with different replacements",
                             spec.id,
                             first_id,
                             spec.language.as_str()
                         ),
-                    });
-                } else {
+                    };
                     issues.push(RuleValidationIssue {
-                        kind: RuleValidationKind::DuplicatePattern,
+                        kind: RuleValidationKind::ConflictingReplacement,
                         rule_id: spec.id.clone(),
                         other_rule_id: Some(first_id.clone()),
-                        detail: format!(
+                        source_path: src.clone(),
+                        other_source_path: first_src.clone(),
+                        detail,
+                    });
+                } else {
+                    let detail = match (src, first_src) {
+                        (Some(cur_p), Some(first_p)) => format!(
+                            "Rule `{}` in `{}` duplicates `{}` in `{}` with identical ({}, pattern, guards)",
+                            spec.id,
+                            cur_p.display(),
+                            first_id,
+                            first_p.display(),
+                            spec.language.as_str()
+                        ),
+                        _ => format!(
                             "Rule `{}` duplicates `{}` with identical ({}, pattern, guards)",
                             spec.id,
                             first_id,
                             spec.language.as_str()
                         ),
+                    };
+                    issues.push(RuleValidationIssue {
+                        kind: RuleValidationKind::DuplicatePattern,
+                        rule_id: spec.id.clone(),
+                        other_rule_id: Some(first_id.clone()),
+                        source_path: src.clone(),
+                        other_source_path: first_src.clone(),
+                        detail,
                     });
                 }
             }
         } else {
-            seen_sigs.insert(sig, (spec.id.clone(), norm_replace));
+            seen_sigs.insert(sig, (spec.id.clone(), norm_replace, src.clone()));
         }
     }
 
@@ -708,9 +761,11 @@ pub fn validate_yaml_paths(paths: &[PathBuf]) -> Result<(usize, Vec<RuleValidati
     let mut all_specs = Vec::new();
     for file in &yaml_files {
         let specs = RefasterYamlRule::load_specs_from_file(file)?;
-        all_specs.extend(specs);
+        for spec in specs {
+            all_specs.push((Some(file.clone()), spec));
+        }
     }
-    let issues = validate_rule_specs(&all_specs);
+    let issues = validate_rule_specs_with_sources(&all_specs);
     Ok((all_specs.len(), issues))
 }
 
@@ -2216,5 +2271,99 @@ rules:
                 .any(|i| i.kind == RuleValidationKind::ConflictingReplacement),
             "got: {issues:#?}"
         );
+    }
+
+    #[test]
+    fn validate_yaml_paths_strict_unique_reports_source_paths_and_passes_on_unique_sets() {
+        let unique_dir = std::env::temp_dir().join(format!(
+            "riffty_strict_unique_ok_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&unique_dir);
+        std::fs::create_dir_all(&unique_dir).unwrap();
+
+        let file_a = unique_dir.join("a.yml");
+        let file_b = unique_dir.join("b.yml");
+        std::fs::write(
+            &file_a,
+            r#"
+rules:
+  - id: UNIQ-1
+    name: rule-a
+    message: "a"
+    pattern: "$X.old_a()"
+    replace: "$X.new_a()"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &file_b,
+            r#"
+rules:
+  - id: UNIQ-2
+    name: rule-b
+    message: "b"
+    pattern: "$X.old_b()"
+    replace: "$X.new_b()"
+"#,
+        )
+        .unwrap();
+
+        let (count, issues) = validate_yaml_paths(&[unique_dir.clone()]).unwrap();
+        assert_eq!(count, 2);
+        assert!(issues.is_empty(), "expected 0 issues, got: {issues:#?}");
+
+        // Now add a third file with a duplicate ID, duplicate pattern, and conflicting replacement
+        let file_c = unique_dir.join("c.yml");
+        std::fs::write(
+            &file_c,
+            r#"
+rules:
+  - id: UNIQ-1
+    name: dup-id
+    message: "dup id"
+    pattern: "$X.old_c()"
+    replace: "$X.new_c()"
+  - id: UNIQ-3
+    name: dup-pattern
+    message: "dup pattern"
+    pattern: "$X.old_a()"
+    replace: "$X.new_a()"
+  - id: UNIQ-4
+    name: conflict-replace
+    message: "conflict"
+    pattern: "$X.old_b()"
+    replace: "$X.other_b()"
+"#,
+        )
+        .unwrap();
+
+        let (count, issues) = validate_yaml_paths(&[unique_dir.clone()]).unwrap();
+        assert_eq!(count, 5);
+        assert_eq!(issues.len(), 3, "got: {issues:#?}");
+
+        let dup_id = issues
+            .iter()
+            .find(|i| i.kind == RuleValidationKind::DuplicateId)
+            .expect("missing DuplicateId");
+        assert_eq!(dup_id.source_path.as_ref(), Some(&file_c));
+        assert_eq!(dup_id.other_source_path.as_ref(), Some(&file_a));
+        assert!(dup_id.detail.contains("a.yml") && dup_id.detail.contains("c.yml"));
+
+        let dup_pat = issues
+            .iter()
+            .find(|i| i.kind == RuleValidationKind::DuplicatePattern)
+            .expect("missing DuplicatePattern");
+        assert_eq!(dup_pat.source_path.as_ref(), Some(&file_c));
+        assert_eq!(dup_pat.other_source_path.as_ref(), Some(&file_a));
+
+        let conflict = issues
+            .iter()
+            .find(|i| i.kind == RuleValidationKind::ConflictingReplacement)
+            .expect("missing ConflictingReplacement");
+        assert_eq!(conflict.source_path.as_ref(), Some(&file_c));
+        assert_eq!(conflict.other_source_path.as_ref(), Some(&file_b));
+
+        let _ = std::fs::remove_dir_all(&unique_dir);
     }
 }
