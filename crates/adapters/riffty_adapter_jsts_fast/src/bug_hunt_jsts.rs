@@ -1974,11 +1974,47 @@ fn expr_looks_numeric(expr: &Expression<'_>) -> bool {
     }
 }
 
+fn expr_derives_from_full_year(expr: &Expression<'_>) -> bool {
+    match expr.without_parentheses() {
+        Expression::CallExpression(call) => {
+            matches!(
+                call.callee.without_parentheses(),
+                Expression::StaticMemberExpression(mem)
+                    if matches!(mem.property.name.as_str(), "getFullYear" | "getUTCFullYear")
+            )
+        }
+        Expression::ChainExpression(chain) => match &chain.expression {
+            oxc_ast::ast::ChainElement::CallExpression(call) => {
+                matches!(
+                    call.callee.without_parentheses(),
+                    Expression::StaticMemberExpression(mem)
+                        if matches!(mem.property.name.as_str(), "getFullYear" | "getUTCFullYear")
+                )
+            }
+            _ => false,
+        },
+        Expression::BinaryExpression(bin) => {
+            !matches!(bin.operator, BinaryOperator::Remainder)
+                && (expr_derives_from_full_year(&bin.left)
+                    || expr_derives_from_full_year(&bin.right))
+        }
+        Expression::ConditionalExpression(cond) => {
+            expr_derives_from_full_year(&cond.consequent)
+                && expr_derives_from_full_year(&cond.alternate)
+        }
+        _ => false,
+    }
+}
+
 fn first_arg_can_be_two_digit_year(args: &[Argument<'_>]) -> bool {
     let Some(first) = args.first().and_then(Argument::as_expression) else {
         return false;
     };
-    match first.without_parentheses() {
+    let expr = first.without_parentheses();
+    if expr_derives_from_full_year(expr) {
+        return false;
+    }
+    match expr {
         // Explicit 4-digit (or >= 100) numeric literal is safe
         Expression::NumericLiteral(n) => n.value >= 0.0 && n.value < 100.0,
         // Any variable or computed expression can be in 0..99
@@ -2221,7 +2257,13 @@ mod tests {
                 .contains(&"JSTS-DATE-UTC-CENTURY-TRAP-001".to_string())
         );
 
-        // Negative: guarded with setUTCFullYear, or literal 4-digit year
+        let bad_two_digit_lit = "export function y99() { return Date.UTC(99, 0, 1); }\n";
+        assert!(
+            rules_in("src/conversions.js", bad_two_digit_lit)
+                .contains(&"JSTS-DATE-UTC-CENTURY-TRAP-001".to_string())
+        );
+
+        // Negative: guarded with setUTCFullYear, literal 4-digit year, or derived from getFullYear/getUTCFullYear
         let good1 = "export function objToLocalTS(y, m, d) { let dt = new Date(Date.UTC(y, m - 1, d)); if (y >= 0 && y < 100) dt.setUTCFullYear(y); return +dt; }\n";
         assert!(
             !rules_in("src/util.js", good1).contains(&"JSTS-DATE-UTC-CENTURY-TRAP-001".to_string())
@@ -2230,6 +2272,19 @@ mod tests {
         let good2 = "export function y2k() { return Date.UTC(2000, 0, 1); }\n";
         assert!(
             !rules_in("src/util.js", good2).contains(&"JSTS-DATE-UTC-CENTURY-TRAP-001".to_string())
+        );
+
+        let good_full_year_utc = "export function futureUtc(now) { return Date.UTC(now.getUTCFullYear() + 50, 0, 1); }\n";
+        assert!(
+            !rules_in("src/retry-timing.ts", good_full_year_utc)
+                .contains(&"JSTS-DATE-UTC-CENTURY-TRAP-001".to_string())
+        );
+
+        let good_full_year_local =
+            "export function prevYear(d) { return new Date(d.getFullYear() - 1, 0, 1); }\n";
+        assert!(
+            !rules_in("src/util.js", good_full_year_local)
+                .contains(&"JSTS-DATE-UTC-CENTURY-TRAP-001".to_string())
         );
 
         assert!(rules_in("test/conversions.test.js", bad).is_empty());
