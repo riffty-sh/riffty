@@ -21,7 +21,8 @@ use executor::SandboxMode;
 #[command(
     name = "riffty-ab",
     version,
-    about = "Deterministic A/B empirical verification runner & read-only discovery CLI for riffty"
+    about = "Deterministic A/B empirical verification runner & read-only discovery CLI for riffty",
+    after_help = "Note: `riffty ab <subcommand>` is the unified CLI entry point delegating to this `riffty-ab` binary."
 )]
 struct Cli {
     #[command(subcommand)]

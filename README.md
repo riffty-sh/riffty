@@ -21,7 +21,7 @@
 
 1. **Fail-Closed Semantic Remediation (`riffty check`)** — Pure-Rust Tier 1+2 analysis for Python (`ruff-ast` + `ty`) and JS/TS (`oxc` + `tsrs`), plus Tier 1 (`tree-sitter-java`) and lazily hydrated Tier 2 (`jlink` JDK 25 + Leyden AOT + `javac` `Trees` / Error Prone / Picnic) for Java.
 2. **Deterministic Bug & Contract Proof (`riffty verify`, `riffty contract`)** — 5-gate Anti-Potemkin bug verification (`FAIL -> riffty --fix -> PASS`) and `riffty-contract/v1` component validation.
-3. **Empirical A/B & FinOps Impact (`riffty-ab`, `riffty efficiency`)** — Alternating `AB/BA` crossover statistics with Student-t 95% CI, SHA-256 attestations, and modeled infrastructure cost analysis (`CoreOnly` or Prometheus/K8s/OpenCost `Connected`).
+3. **Empirical A/B & FinOps Impact (`riffty ab` / `riffty-ab`, `riffty efficiency`)** — Alternating `AB/BA` crossover statistics with Student-t 95% CI, SHA-256 attestations, and modeled infrastructure cost analysis (`CoreOnly` or Prometheus/K8s/OpenCost `Connected`). `riffty ab` is the unified entry point delegating to `riffty-ab`.
 4. **Native Agent Governance (`riffty mcp`)** — Stdio MCP server exposing `riffty_review_changes` for AI coding agents without recursive LLM wrapping.
 
 ---
@@ -72,8 +72,8 @@ riffty check --baseline .riffty-baseline.json path/to/repo
 riffty runtime install java-tier2
 riffty runtime status
 
-# 6. Empirical AB/BA comparison & FinOps efficiency analysis
-riffty-ab compare-metrics --input metrics_input.json --out-json ab_report.json --out-md ab_report.md
+# 6. Empirical AB/BA comparison (`riffty ab` delegates to `riffty-ab`) & FinOps efficiency analysis
+riffty ab compare-metrics --input metrics_input.json --out-json ab_report.json --out-md ab_report.md
 riffty efficiency analyze --baseline metrics.json --pricing aws-us-east-1 --format markdown
 
 # 7. Deterministic 5-gate bug verification & component contract check
@@ -105,7 +105,7 @@ riffty/
 ├── plugins/riffty-java/              # Bundled JDK 25 / Leyden AOT / javac Trees / Error Prone / Picnic runner
 ├── apps/
 │   ├── riffty_cli/                   # Canonical CLI (`riffty` / `rfft`)
-│   ├── riffty_ab/                    # Empirical AB/BA runner & `compare-metrics`
+│   ├── riffty_ab/                    # Empirical AB/BA runner & `compare-metrics` (invoked via `riffty ab` or `riffty-ab`)
 │   └── riffty_mcp/                   # Stdio MCP server (`riffty_review_changes`)
 └── tests/conformance/                # Adapter contract tests & golden fixtures
 ```

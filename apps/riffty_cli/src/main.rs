@@ -116,8 +116,12 @@ enum Commands {
     /// [handover.v1 driver: riffty-orchestrator (Commercial)] Deterministic Flight Recorder offline replay
     #[command(hide = true)]
     Replay(PassthroughArgs),
-    /// Empirical alternating AB/BA comparative benchmarking (`riffty-ab`)
-    #[command(hide = true)]
+    /// Empirical alternating AB/BA comparative benchmarking (unified entry point delegating to `riffty-ab`)
+    #[command(
+        hide = true,
+        long_about = "Empirical alternating AB/BA comparative benchmarking.\n\n`riffty ab` is the unified CLI entry point that delegates directly to the pinned `riffty-ab` binary (`run`, `scan`, `verify-report`, `init`, `attest`, `compare-metrics`, `python-pytest`). You can also invoke `riffty-ab` directly.",
+        after_help = "Examples:\n  riffty ab compare-metrics --input metrics_input.json --out-json ab_report.json --out-md ab_report.md\n  riffty ab run ab-case.toml --plan-only\n  riffty ab -- --help   (show full `riffty-ab` subcommand help)"
+    )]
     Ab(PassthroughArgs),
     /// Generate deterministic SHA-256 stage liturgy reports (`REPORT.md`, `REPORT.json`, `SHA256SUMS.txt`)
     #[command(hide = true)]
@@ -212,6 +216,15 @@ enum ReviewLayerCommand {
         /// Optional output directory for review artifacts
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// Review only git-changed & untracked files plus mapped test files
+        #[arg(long)]
+        diff: bool,
+        /// Optional git base ref for `--diff` (e.g., `HEAD~1`, `main`)
+        #[arg(long, alias = "base-ref", value_name = "REF")]
+        base: Option<String>,
+        /// Optional maximum number of files included in the review snapshot
+        #[arg(long, value_name = "N")]
+        max_files: Option<usize>,
         /// Additional arguments forwarded verbatim to `riffty-governor review craft`
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -230,6 +243,15 @@ enum ReviewLayerCommand {
         /// Optional output directory for review artifacts
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// Review only git-changed & untracked files plus mapped test files
+        #[arg(long)]
+        diff: bool,
+        /// Optional git base ref for `--diff` (e.g., `HEAD~1`, `main`)
+        #[arg(long, alias = "base-ref", value_name = "REF")]
+        base: Option<String>,
+        /// Optional maximum number of files included in the review snapshot
+        #[arg(long, value_name = "N")]
+        max_files: Option<usize>,
         /// Additional arguments forwarded verbatim to `riffty-governor review board`
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -399,97 +421,130 @@ struct CheckArgs {
     #[arg(value_name = "PATHS")]
     paths: Vec<PathBuf>,
 
-    /// Rule profile (`all`, `bug-hunt`, `security`, `perf`)
-    #[arg(long, value_enum, default_value_t = CheckProfile::All)]
-    profile: CheckProfile,
-
-    /// Emit AST-based test assertion & skip counts as JSON (Anti-Cheat Gate 0 helper)
-    #[arg(long)]
-    test_metrics: bool,
-
+    // === Core ===
     /// Automatically apply `Applicability::Safe` byte-offset fixes on disk
-    #[arg(long)]
+    #[arg(long, help_heading = "Core")]
     fix: bool,
 
     /// With `--fix`, print unified diffs without modifying files on disk (exits 1 if changes pending)
-    #[arg(long)]
+    #[arg(long, help_heading = "Core")]
     dry_run: bool,
 
     /// Allow `Applicability::Unsafe` fixes when `--fix` is enabled
-    #[arg(long)]
+    #[arg(long, help_heading = "Core")]
     unsafe_fixes: bool,
 
-    /// Restrict analysis to git-diff hunks plus `reverse_dependents` callers
-    #[arg(long)]
-    diff: bool,
-
-    /// With `--diff`, inspect staged (`--cached`) changes instead of unstaged changes
-    #[arg(long)]
-    staged: bool,
-
-    /// With `--diff --base-ref <REF>`, inspect branch diff `<REF>...HEAD`
-    #[arg(long)]
-    base_ref: Option<String>,
-
-    /// Optional Refaster declarative YAML ruleset file
-    #[arg(long, env = "RIFFTY_RULES_PATH")]
-    rules: Option<PathBuf>,
-
     /// Output format (`text`, `json`, or `sarif`)
-    #[arg(long, value_enum, env = "RIFFTY_FORMAT", default_value_t = OutputFormat::Text)]
+    #[arg(
+        long,
+        value_enum,
+        env = "RIFFTY_FORMAT",
+        default_value_t = OutputFormat::Text,
+        help_heading = "Core"
+    )]
     format: OutputFormat,
 
     /// Print a compact per-language provenance and per-rule summary table
-    #[arg(long)]
+    #[arg(long, help_heading = "Core")]
     summary: bool,
 
-    /// Fail closed (exit code 2) if any analyzed language degrades below Tier 2 semantic analysis
-    #[arg(long)]
-    require_tier2: bool,
+    // === Diff & Scoping ===
+    /// Restrict analysis to git-diff hunks plus `reverse_dependents` callers
+    #[arg(long, help_heading = "Diff & Scoping")]
+    diff: bool,
 
-    /// Maximum fixpoint convergence passes (1..=10)
-    #[arg(long, env = "RIFFTY_MAX_PASSES", default_value_t = DEFAULT_MAX_FIXPOINT_PASSES)]
-    max_passes: usize,
+    /// With `--diff`, inspect staged (`--cached`) changes instead of unstaged changes
+    #[arg(long, help_heading = "Diff & Scoping")]
+    staged: bool,
 
-    /// Optional Python virtual environment path for third-party `.pyi` stub mounting
-    #[arg(long, env = "RIFFTY_PYTHON_VENV")]
-    python_venv: Option<PathBuf>,
-
-    /// Disable semantic type oracle (`NullTypeOracle` syntactic-only fallback)
-    #[arg(long)]
-    no_type_oracle: bool,
-
-    /// Disable on-demand network hydration of missing language plugins (air-gapped mode)
-    #[arg(long, env = "RIFFTY_OFFLINE")]
-    offline: bool,
-
-    /// Force zero-JVM Java Tier 1 (`tree-sitter-java`) even if Tier 2 `riffty-java` is available
-    #[arg(long)]
-    java_tier1_only: bool,
-
-    /// Additional static Java classpath entries (`:` separated) for Tier 2 `riffty-java`
-    #[arg(long, env = "RIFFTY_JAVA_CLASSPATH")]
-    java_classpath: Option<String>,
-
-    /// Use Milestone 3 warm Unix-socket JDK 25 daemon for interactive sub-100ms Java Tier 2 analysis
-    #[arg(long, env = "RIFFTY_JAVA_DAEMON")]
-    java_daemon: bool,
-
-    /// Custom Unix domain socket path for `--java-daemon`
-    #[arg(long, env = "RIFFTY_JAVA_DAEMON_SOCKET")]
-    java_daemon_socket: Option<PathBuf>,
-
-    /// Opt-in Level-1 build-tool classpath resolution (`mvn -o dependency:build-classpath`); never enabled in MCP
-    #[arg(long)]
-    allow_build_tool: bool,
+    /// With `--diff --base-ref <REF>`, inspect branch diff `<REF>...HEAD`
+    #[arg(long, help_heading = "Diff & Scoping")]
+    base_ref: Option<String>,
 
     /// Freeze legacy violations using a JSON baseline file (only new regressions fail CI)
-    #[arg(long, env = "RIFFTY_BASELINE")]
+    #[arg(long, env = "RIFFTY_BASELINE", help_heading = "Diff & Scoping")]
     baseline: Option<PathBuf>,
 
     /// Write/ratchet current remaining diagnostics into the baseline file and exit 0
-    #[arg(long)]
+    #[arg(long, help_heading = "Diff & Scoping")]
     update_baseline: bool,
+
+    // === Rules & Profiles ===
+    /// Rule profile (`all`, `bug-hunt`, `security`, `perf`)
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CheckProfile::All,
+        help_heading = "Rules & Profiles"
+    )]
+    profile: CheckProfile,
+
+    /// Refaster declarative YAML ruleset file(s), directories, or SQLite DB (repeatable)
+    #[arg(
+        long,
+        env = "RIFFTY_RULES_PATH",
+        value_name = "PATH",
+        help_heading = "Rules & Profiles"
+    )]
+    rules: Vec<PathBuf>,
+
+    // === Advanced / Runtime ===
+    /// Fail closed (exit code 2) if any analyzed language degrades below Tier 2 semantic analysis
+    #[arg(long, help_heading = "Advanced / Runtime")]
+    require_tier2: bool,
+
+    /// Maximum fixpoint convergence passes (1..=10)
+    #[arg(
+        long,
+        env = "RIFFTY_MAX_PASSES",
+        default_value_t = DEFAULT_MAX_FIXPOINT_PASSES,
+        help_heading = "Advanced / Runtime"
+    )]
+    max_passes: usize,
+
+    /// Optional Python virtual environment path for third-party `.pyi` stub mounting
+    #[arg(long, env = "RIFFTY_PYTHON_VENV", help_heading = "Advanced / Runtime")]
+    python_venv: Option<PathBuf>,
+
+    /// Disable semantic type oracle (`NullTypeOracle` syntactic-only fallback)
+    #[arg(long, help_heading = "Advanced / Runtime")]
+    no_type_oracle: bool,
+
+    /// Disable on-demand network hydration of missing language plugins (air-gapped mode)
+    #[arg(long, env = "RIFFTY_OFFLINE", help_heading = "Advanced / Runtime")]
+    offline: bool,
+
+    /// Force zero-JVM Java Tier 1 (`tree-sitter-java`) even if Tier 2 `riffty-java` is available
+    #[arg(long, help_heading = "Advanced / Runtime")]
+    java_tier1_only: bool,
+
+    /// Additional static Java classpath entries (`:` separated) for Tier 2 `riffty-java`
+    #[arg(
+        long,
+        env = "RIFFTY_JAVA_CLASSPATH",
+        help_heading = "Advanced / Runtime"
+    )]
+    java_classpath: Option<String>,
+
+    /// Use Milestone 3 warm Unix-socket JDK 25 daemon for interactive sub-100ms Java Tier 2 analysis
+    #[arg(long, env = "RIFFTY_JAVA_DAEMON", help_heading = "Advanced / Runtime")]
+    java_daemon: bool,
+
+    /// Custom Unix domain socket path for `--java-daemon`
+    #[arg(
+        long,
+        env = "RIFFTY_JAVA_DAEMON_SOCKET",
+        help_heading = "Advanced / Runtime"
+    )]
+    java_daemon_socket: Option<PathBuf>,
+
+    /// Opt-in Level-1 build-tool classpath resolution (`mvn -o dependency:build-classpath`); never enabled in MCP
+    #[arg(long, help_heading = "Advanced / Runtime")]
+    allow_build_tool: bool,
+
+    /// Emit AST-based test assertion & skip counts as JSON (Anti-Cheat Gate 0 helper)
+    #[arg(long, help_heading = "Advanced / Runtime")]
+    test_metrics: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -753,22 +808,33 @@ async fn main() -> ExitCode {
             dispatcher::dispatch_locked_plugin("govern", &args.args, &args.workspace, None)
         }
         Commands::Review(args) => {
-            let (layer, workspace, scope, format, out_dir, extra_args) = match args.layer {
-                ReviewLayerCommand::Craft {
-                    workspace,
-                    scope,
-                    format,
-                    out_dir,
-                    args,
-                } => ("craft", workspace, scope, format, out_dir, args),
-                ReviewLayerCommand::Board {
-                    workspace,
-                    scope,
-                    format,
-                    out_dir,
-                    args,
-                } => ("board", workspace, scope, format, out_dir, args),
-            };
+            let (layer, workspace, scope, format, out_dir, diff, base, max_files, extra_args) =
+                match args.layer {
+                    ReviewLayerCommand::Craft {
+                        workspace,
+                        scope,
+                        format,
+                        out_dir,
+                        diff,
+                        base,
+                        max_files,
+                        args,
+                    } => (
+                        "craft", workspace, scope, format, out_dir, diff, base, max_files, args,
+                    ),
+                    ReviewLayerCommand::Board {
+                        workspace,
+                        scope,
+                        format,
+                        out_dir,
+                        diff,
+                        base,
+                        max_files,
+                        args,
+                    } => (
+                        "board", workspace, scope, format, out_dir, diff, base, max_files, args,
+                    ),
+                };
             let ws_root = workspace
                 .canonicalize()
                 .unwrap_or_else(|_| workspace.clone());
@@ -778,6 +844,9 @@ async fn main() -> ExitCode {
                 &scope,
                 format,
                 out_dir.as_deref(),
+                diff,
+                base.as_deref(),
+                max_files,
                 &extra_args,
             ) {
                 Ok(forward_args) => {
@@ -999,7 +1068,13 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
     let workspace_root_dir: &Path = &resolved_ws.root;
     let toml_cfg = RifftyTomlConfig::discover(workspace_root_dir)?;
     let effective_python_venv = args.python_venv.or_else(|| toml_cfg.python_venv.clone());
-    let effective_rules = args.rules.or_else(|| toml_cfg.rules.clone());
+    let effective_rules: Vec<PathBuf> = if !args.rules.is_empty() {
+        args.rules
+    } else if let Some(ref cfg_rules) = toml_cfg.rules {
+        vec![cfg_rules.clone()]
+    } else {
+        Vec::new()
+    };
     let effective_baseline: Option<PathBuf> = args
         .baseline
         .or_else(|| {
@@ -1047,39 +1122,14 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
     let mut jsts_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut java_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rules_paths: Vec<PathBuf> = Vec::new();
-    if let Some(ref rules_path) = effective_rules {
-        let is_sqlite = matches!(
-            rules_path.extension().and_then(|e| e.to_str()),
-            Some("db" | "sqlite" | "sqlite3")
-        );
-        if is_sqlite {
-            let (py_db, jsts_db, java_db, _query) =
-                load_rules_from_sqlite_for_workspace(rules_path, workspace_root_dir)?;
-            rules.extend(py_db);
-            jsts_rules.extend(jsts_db);
-            java_yaml_rules.extend(java_db);
-            rules_paths.push(rules_path.clone());
-        } else {
-            let yaml_rules =
-                RefasterYamlRule::from_yaml_file_for_language(rules_path, Language::Python)?;
-            rules.extend(yaml_rules);
-            jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(rules_path)?);
-            java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(rules_path)?);
-            rules_paths.push(rules_path.clone());
-        }
-    }
-    // Auto-discover local `.riffty/rules/*.yml` workspace rules
-    for local_rule_file in discover_local_workspace_rule_files(workspace_root_dir) {
-        if !rules_paths.contains(&local_rule_file) {
-            rules.extend(RefasterYamlRule::from_yaml_file_for_language(
-                &local_rule_file,
-                Language::Python,
-            )?);
-            jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(&local_rule_file)?);
-            java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(&local_rule_file)?);
-            rules_paths.push(local_rule_file);
-        }
-    }
+    load_rules_from_inputs(
+        &effective_rules,
+        workspace_root_dir,
+        &mut rules,
+        &mut jsts_rules,
+        &mut java_yaml_rules,
+        &mut rules_paths,
+    )?;
 
     // Filter Python rules up front for `--profile` so suppressed rules do not emit diagnostics or edits.
     if args.profile != CheckProfile::All {
@@ -2327,12 +2377,128 @@ fn validate_review_scope(layer: &str, scope: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn collect_yaml_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read rules directory `{}`: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("failed to read directory entry in `{}`: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_yaml_files_recursive(&path, out)?;
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Expands `--rules` inputs (individual YAML/SQLite files and/or directories) into an ordered,
+/// deduplicated list of rule files. Each directory is recursively walked for `.yml` / `.yaml` files
+/// and sorted in deterministic lexicographical order.
+fn expand_rule_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut expanded: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    for input in inputs {
+        if input.is_dir() {
+            let mut dir_files = Vec::new();
+            collect_yaml_files_recursive(input, &mut dir_files)?;
+            dir_files.sort();
+            for file in dir_files {
+                let key = file.canonicalize().unwrap_or_else(|_| file.clone());
+                if seen.insert(key) {
+                    expanded.push(file);
+                }
+            }
+        } else if input.is_file() {
+            let key = input.canonicalize().unwrap_or_else(|_| input.clone());
+            if seen.insert(key) {
+                expanded.push(input.clone());
+            }
+        } else {
+            return Err(format!("rules path does not exist: `{}`", input.display()));
+        }
+    }
+
+    Ok(expanded)
+}
+
+fn load_rules_from_inputs(
+    inputs: &[PathBuf],
+    workspace_root_dir: &Path,
+    py_rules: &mut Vec<Box<dyn RulePlugin>>,
+    jsts_rules: &mut Vec<RefasterYamlRule>,
+    java_yaml_rules: &mut Vec<RefasterYamlRule>,
+    loaded_paths: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let expanded = expand_rule_inputs(inputs)?;
+    let mut seen: std::collections::HashSet<PathBuf> = loaded_paths
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
+
+    for rules_path in expanded {
+        let key = rules_path
+            .canonicalize()
+            .unwrap_or_else(|_| rules_path.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        let is_sqlite = matches!(
+            rules_path.extension().and_then(|e| e.to_str()),
+            Some("db" | "sqlite" | "sqlite3")
+        );
+        if is_sqlite {
+            let (py_db, jsts_db, java_db, _query) =
+                load_rules_from_sqlite_for_workspace(&rules_path, workspace_root_dir)?;
+            py_rules.extend(py_db);
+            jsts_rules.extend(jsts_db);
+            java_yaml_rules.extend(java_db);
+            loaded_paths.push(rules_path);
+        } else {
+            let yaml_rules =
+                RefasterYamlRule::from_yaml_file_for_language(&rules_path, Language::Python)?;
+            py_rules.extend(yaml_rules);
+            jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(&rules_path)?);
+            java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(&rules_path)?);
+            loaded_paths.push(rules_path);
+        }
+    }
+
+    // Auto-discover local `.riffty/rules/*.yml` workspace rules
+    for local_rule_file in discover_local_workspace_rule_files(workspace_root_dir) {
+        let key = local_rule_file
+            .canonicalize()
+            .unwrap_or_else(|_| local_rule_file.clone());
+        if seen.insert(key) {
+            py_rules.extend(RefasterYamlRule::from_yaml_file_for_language(
+                &local_rule_file,
+                Language::Python,
+            )?);
+            jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(&local_rule_file)?);
+            java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(&local_rule_file)?);
+            loaded_paths.push(local_rule_file);
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_review_forward_args(
     layer: &str,
     ws_root: &Path,
     scope: &str,
     format: Option<ReviewFormat>,
     out_dir: Option<&Path>,
+    diff: bool,
+    base: Option<&str>,
+    max_files: Option<usize>,
     extra_args: &[String],
 ) -> Result<Vec<String>, String> {
     let valid_scope = validate_review_scope(layer, scope)?;
@@ -2350,6 +2516,17 @@ fn build_review_forward_args(
     if let Some(dir) = out_dir {
         forward.push("--out-dir".to_string());
         forward.push(dir.display().to_string());
+    }
+    if diff {
+        forward.push("--diff".to_string());
+    }
+    if let Some(base_ref) = base {
+        forward.push("--base".to_string());
+        forward.push(base_ref.to_string());
+    }
+    if let Some(max_f) = max_files {
+        forward.push("--max-files".to_string());
+        forward.push(max_f.to_string());
     }
     forward.extend(extra_args.iter().cloned());
     Ok(forward)
@@ -2732,6 +2909,9 @@ mod approve_tests {
                 valid_scope,
                 Some(ReviewFormat::Json),
                 Some(&out),
+                false,
+                None,
+                None,
                 &["--strict".to_string()],
             )
             .expect("valid board scope must succeed");
@@ -2754,21 +2934,34 @@ mod approve_tests {
 
         // Invalid board scopes MUST fail closed
         for bad_scope in ["", "   ", "security", "Architecture", "all", "../escape"] {
-            let err = build_review_forward_args("board", &ws, bad_scope, None, None, &[])
-                .expect_err("invalid board scope must fail closed");
+            let err = build_review_forward_args(
+                "board",
+                &ws,
+                bad_scope,
+                None,
+                None,
+                false,
+                None,
+                None,
+                &[],
+            )
+            .expect_err("invalid board scope must fail closed");
             assert!(
                 err.contains("invalid `--scope`") || err.contains("must be non-empty"),
                 "unexpected error for `{bad_scope}`: {err}"
             );
         }
 
-        // Craft builds clean forward args with optional format/out_dir and extra args
+        // Craft builds clean forward args with optional diff/base/max-files/format/out_dir and extra args
         let craft_args = build_review_forward_args(
             "craft",
             &ws,
             "implementation",
             Some(ReviewFormat::Markdown),
             None,
+            true,
+            Some("HEAD~1"),
+            Some(50),
             &["--round".to_string(), "3".to_string()],
         )
         .expect("craft forward args should succeed");
@@ -2782,12 +2975,17 @@ mod approve_tests {
                 "implementation",
                 "--format",
                 "markdown",
+                "--diff",
+                "--base",
+                "HEAD~1",
+                "--max-files",
+                "50",
                 "--round",
                 "3",
             ]
         );
 
-        // Clap CLI parser accepts craft & board with all flags and trailing extra args
+        // Clap CLI parser accepts craft & board with diff, base/base-ref, max-files, and trailing extra args
         let parsed_board = Cli::try_parse_from([
             "riffty",
             "review",
@@ -2800,6 +2998,11 @@ mod approve_tests {
             "json",
             "--out-dir",
             "/tmp/review-out",
+            "--diff",
+            "--base-ref",
+            "origin/main",
+            "--max-files",
+            "25",
             "--extra-flag",
             "val",
         ])
@@ -2812,6 +3015,9 @@ mod approve_tests {
                         scope,
                         format,
                         out_dir,
+                        diff,
+                        base,
+                        max_files,
                         args,
                     },
             }) => {
@@ -2819,6 +3025,9 @@ mod approve_tests {
                 assert_eq!(scope, "product-strategy");
                 assert_eq!(format, Some(ReviewFormat::Json));
                 assert_eq!(out_dir, Some(PathBuf::from("/tmp/review-out")));
+                assert!(diff);
+                assert_eq!(base.as_deref(), Some("origin/main"));
+                assert_eq!(max_files, Some(25));
                 assert_eq!(args, vec!["--extra-flag", "val"]);
             }
             other => panic!("expected Commands::Review(Board), got {other:?}"),
@@ -2834,6 +3043,11 @@ mod approve_tests {
             "implementation",
             "--format",
             "markdown",
+            "--diff",
+            "--base",
+            "HEAD~2",
+            "--max-files",
+            "40",
         ])
         .expect("rfft alias should parse review craft identically");
         match parsed_craft.command {
@@ -2844,6 +3058,9 @@ mod approve_tests {
                         scope,
                         format,
                         out_dir,
+                        diff,
+                        base,
+                        max_files,
                         args,
                     },
             }) => {
@@ -2851,6 +3068,9 @@ mod approve_tests {
                 assert_eq!(scope, "implementation");
                 assert_eq!(format, Some(ReviewFormat::Markdown));
                 assert_eq!(out_dir, None);
+                assert!(diff);
+                assert_eq!(base.as_deref(), Some("HEAD~2"));
+                assert_eq!(max_files, Some(40));
                 assert!(args.is_empty());
             }
             other => panic!("expected Commands::Review(Craft), got {other:?}"),
@@ -2948,5 +3168,223 @@ mod approve_tests {
         assert!(is_test_file_path(Path::new("a/b/foo.test.ts")));
         assert!(!is_test_file_path(Path::new("src/index.ts")));
         assert!(!is_test_file_path(Path::new("src/__tests__/README.md")));
+    }
+
+    #[test]
+    fn check_rules_supports_single_file_directory_and_repeated_flags() {
+        let ws = make_temp_dir("rules_multi");
+        let rules_dir = ws.join("custom_rules");
+        let nested_dir = rules_dir.join("nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+
+        let single_file = ws.join("standalone.yml");
+        std::fs::write(
+            &single_file,
+            scaffold_rule_yaml("standalone", Language::Python),
+        )
+        .unwrap();
+
+        let file_z = rules_dir.join("z_last.yml");
+        let file_a = rules_dir.join("a_first.yaml");
+        let file_nested = nested_dir.join("b_nested.yml");
+        let ignored_txt = rules_dir.join("README.txt");
+
+        std::fs::write(&file_z, scaffold_rule_yaml("z-last", Language::Python)).unwrap();
+        std::fs::write(&file_a, scaffold_rule_yaml("a-first", Language::Python)).unwrap();
+        std::fs::write(
+            &file_nested,
+            scaffold_rule_yaml("b-nested", Language::Python),
+        )
+        .unwrap();
+        std::fs::write(&ignored_txt, "not a yaml rule file").unwrap();
+
+        // (a) Single file works (CLI parsing + loading)
+        let parsed_single =
+            Cli::try_parse_from(["riffty", "check", "--rules", single_file.to_str().unwrap()])
+                .expect("single --rules should parse");
+        match parsed_single.command {
+            Commands::Check(args) => assert_eq!(args.rules, vec![single_file.clone()]),
+            other => panic!("expected Check, got {other:?}"),
+        }
+
+        let mut py_single: Vec<Box<dyn RulePlugin>> = Vec::new();
+        let mut jsts_single = Vec::new();
+        let mut java_single = Vec::new();
+        let mut loaded_single = Vec::new();
+        load_rules_from_inputs(
+            std::slice::from_ref(&single_file),
+            &ws,
+            &mut py_single,
+            &mut jsts_single,
+            &mut java_single,
+            &mut loaded_single,
+        )
+        .expect("single file should load");
+        assert_eq!(loaded_single, vec![single_file.clone()]);
+        assert_eq!(
+            py_single.iter().map(|r| r.id()).collect::<Vec<_>>(),
+            vec!["CUSTOM-STANDALONE-001"]
+        );
+
+        // (b) Directory loads all .yml/.yaml files recursively in deterministic lexicographical order
+        let expanded_dir =
+            expand_rule_inputs(std::slice::from_ref(&rules_dir)).expect("dir should expand");
+        assert_eq!(
+            expanded_dir,
+            vec![file_a.clone(), file_nested.clone(), file_z.clone()]
+        );
+
+        let mut py_dir: Vec<Box<dyn RulePlugin>> = Vec::new();
+        let mut jsts_dir = Vec::new();
+        let mut java_dir = Vec::new();
+        let mut loaded_dir = Vec::new();
+        load_rules_from_inputs(
+            std::slice::from_ref(&rules_dir),
+            &ws,
+            &mut py_dir,
+            &mut jsts_dir,
+            &mut java_dir,
+            &mut loaded_dir,
+        )
+        .expect("directory should load");
+        assert_eq!(
+            py_dir.iter().map(|r| r.id()).collect::<Vec<_>>(),
+            vec![
+                "CUSTOM-A_FIRST-001",
+                "CUSTOM-B_NESTED-001",
+                "CUSTOM-Z_LAST-001",
+            ]
+        );
+
+        // (c) Repeated --rules flags merge cleanly (and deduplicate overlapping files)
+        let parsed_repeated = Cli::try_parse_from([
+            "riffty",
+            "check",
+            "--rules",
+            single_file.to_str().unwrap(),
+            "--rules",
+            rules_dir.to_str().unwrap(),
+            "--rules",
+            file_a.to_str().unwrap(),
+        ])
+        .expect("repeated --rules should parse");
+        let repeated_inputs = match parsed_repeated.command {
+            Commands::Check(args) => args.rules,
+            other => panic!("expected Check, got {other:?}"),
+        };
+        assert_eq!(
+            repeated_inputs,
+            vec![single_file.clone(), rules_dir.clone(), file_a.clone()]
+        );
+
+        let mut py_merged: Vec<Box<dyn RulePlugin>> = Vec::new();
+        let mut jsts_merged = Vec::new();
+        let mut java_merged = Vec::new();
+        let mut loaded_merged = Vec::new();
+        load_rules_from_inputs(
+            &repeated_inputs,
+            &ws,
+            &mut py_merged,
+            &mut jsts_merged,
+            &mut java_merged,
+            &mut loaded_merged,
+        )
+        .expect("repeated --rules should merge cleanly");
+        assert_eq!(
+            loaded_merged,
+            vec![
+                single_file.clone(),
+                file_a.clone(),
+                file_nested.clone(),
+                file_z.clone(),
+            ]
+        );
+        assert_eq!(
+            py_merged.iter().map(|r| r.id()).collect::<Vec<_>>(),
+            vec![
+                "CUSTOM-STANDALONE-001",
+                "CUSTOM-A_FIRST-001",
+                "CUSTOM-B_NESTED-001",
+                "CUSTOM-Z_LAST-001",
+            ]
+        );
+
+        // (d) Missing path returns a clear error, and malformed YAML returns a parse error
+        let missing = ws.join("does_not_exist.yml");
+        let missing_err = expand_rule_inputs(std::slice::from_ref(&missing))
+            .expect_err("missing rules path must return error");
+        assert!(
+            missing_err.contains("does not exist") && missing_err.contains("does_not_exist.yml"),
+            "unexpected missing path error: {missing_err}"
+        );
+
+        let broken_yaml = ws.join("broken.yml");
+        std::fs::write(&broken_yaml, "rules:\n  - id: [unterminated\n").unwrap();
+        let mut py_err: Vec<Box<dyn RulePlugin>> = Vec::new();
+        let mut jsts_err = Vec::new();
+        let mut java_err = Vec::new();
+        let mut loaded_err = Vec::new();
+        let parse_err = load_rules_from_inputs(
+            std::slice::from_ref(&broken_yaml),
+            &ws,
+            &mut py_err,
+            &mut jsts_err,
+            &mut java_err,
+            &mut loaded_err,
+        )
+        .expect_err("malformed YAML must return parse error");
+        assert!(!parse_err.is_empty(), "expected non-empty YAML parse error");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn cli_help_exposes_grouped_check_headings_ab_clarification_and_review_flags() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+
+        let check_help = cmd
+            .find_subcommand_mut("check")
+            .expect("check subcommand exists")
+            .render_long_help()
+            .to_string();
+        for heading in [
+            "Core:",
+            "Diff & Scoping:",
+            "Rules & Profiles:",
+            "Advanced / Runtime:",
+        ] {
+            assert!(
+                check_help.contains(heading),
+                "expected `{heading}` section in `riffty check --help`, got:\n{check_help}"
+            );
+        }
+
+        let ab_help = cmd
+            .find_subcommand_mut("ab")
+            .expect("ab subcommand exists")
+            .render_long_help()
+            .to_string();
+        assert!(
+            ab_help.contains("riffty-ab") && ab_help.contains("unified"),
+            "expected `riffty ab --help` to clarify delegation to `riffty-ab`, got:\n{ab_help}"
+        );
+
+        let review_cmd = cmd
+            .find_subcommand_mut("review")
+            .expect("review subcommand exists");
+        for layer in ["craft", "board"] {
+            let layer_help = review_cmd
+                .find_subcommand_mut(layer)
+                .unwrap_or_else(|| panic!("review {layer} subcommand exists"))
+                .render_long_help()
+                .to_string();
+            for flag in ["--diff", "--base", "--max-files"] {
+                assert!(
+                    layer_help.contains(flag),
+                    "expected `{flag}` in `riffty review {layer} --help`, got:\n{layer_help}"
+                );
+            }
+        }
     }
 }
