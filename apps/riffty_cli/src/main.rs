@@ -360,11 +360,13 @@ impl CheckProfile {
         match self {
             Self::All => true,
             Self::BugHunt => {
-                !matches!(id_upper.as_str(), "RFT-118" | "RFT-119")
-                    && !matches!(
-                        name_upper.as_str(),
-                        "WARNINGS-WARN-MISSING-STACKLEVEL" | "WARNINGS-NARROW-SKIP-FILE-PREFIXES"
-                    )
+                !matches!(
+                    id_upper.as_str(),
+                    "RFT-118" | "RFT-119" | "JSTS-CLONE-001" | "JSTS-DUP-AWAIT-001"
+                ) && !matches!(
+                    name_upper.as_str(),
+                    "WARNINGS-WARN-MISSING-STACKLEVEL" | "WARNINGS-NARROW-SKIP-FILE-PREFIXES"
+                )
             }
             Self::Security => {
                 const SEC_TOKENS: &[&str] = &[
@@ -3115,8 +3117,13 @@ mod approve_tests {
             other => panic!("expected Check, got {other:?}"),
         }
 
-        // Profile filtering: bug-hunt suppresses RFT-118 while keeping RFT-004, F821, PARSE_ERROR
+        // Profile filtering: bug-hunt suppresses style/perf noise (RFT-118, JSTS-CLONE-001, JSTS-DUP-AWAIT-001)
+        // while keeping correctness rules (RFT-004, F821, PARSE_ERROR, bug-hunt AST rules)
         assert!(!CheckProfile::BugHunt.allows_rule("RFT-118", "warnings-warn-missing-stacklevel"));
+        assert!(!CheckProfile::BugHunt.allows_rule("JSTS-CLONE-001", "json-clone"));
+        assert!(!CheckProfile::BugHunt.allows_rule("JSTS-DUP-AWAIT-001", "redundant-return-await"));
+        assert!(CheckProfile::All.allows_rule("JSTS-CLONE-001", "json-clone"));
+        assert!(CheckProfile::Perf.allows_rule("JSTS-CLONE-001", "json-clone"));
         assert!(CheckProfile::BugHunt.allows_rule("RFT-004", "unawaited-coroutine"));
         assert!(CheckProfile::BugHunt.allows_rule("F821", "undefined-name"));
         assert!(CheckProfile::BugHunt.allows_rule("PARSE_ERROR", "parse-error"));

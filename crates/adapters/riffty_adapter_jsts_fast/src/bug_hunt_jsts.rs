@@ -152,6 +152,20 @@ pub const BUG_HUNT_JSTS_RULE_DOCS: &[JsTsRuleDoc] = &[
             "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Remainder",
         ),
     },
+    JsTsRuleDoc {
+        id: "JSTS-SORT-NO-COMPARE-001",
+        name: "array-sort-without-compare",
+        language: Language::JsTs,
+        severity: Severity::Warning,
+        default_applicability: "ManualOnly",
+        summary: "Calling `.sort()` without a comparator function sorts elements lexicographically as strings.",
+        rationale: "JavaScript's `Array.prototype.sort()` converts elements to strings and compares UTF-16 code units when no compare function is passed (e.g. `[10, 2, 1].sort()` yields `[1, 10, 2]`, and DateTime/object arrays sort by `.toString()`). Always pass a comparator `(a, b) => ...` unless sorting a known string array.",
+        bad_example: "const sorted = dateTimes.map(toDateTime).filter(ok).sort();",
+        good_example: "const sorted = dateTimes.map(toDateTime).filter(ok).sort((a, b) => a.toMillis() - b.toMillis());",
+        reference_url: Some(
+            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/sort",
+        ),
+    },
 ];
 
 /// Returns `true` when `path` belongs to a test, spec, mock, fixture, or benchmark suite.
@@ -170,6 +184,8 @@ pub fn is_test_path(path: &Path) -> bool {
                 | "__mocks__"
                 | "fixtures"
                 | "__fixtures__"
+                | "bench"
+                | "benches"
                 | "benchmark"
                 | "benchmarks"
         ) {
@@ -509,6 +525,9 @@ impl<'a> BugHuntVisitor<'a> {
         // Rule 9: Unrounded modulo (`x % N`) used in format / padStart / template literal
         self.check_unrounded_mod_format_in_stmts(stmts);
 
+        // Rule 10: Array `.sort()` without a comparator function on non-string arrays
+        self.check_sort_without_compare_in_stmts(stmts);
+
         // Rule 1: typeof x === "object" without null guard (block/else-if aware)
         self.check_typeof_null_in_stmts(stmts, &HashSet::new());
 
@@ -535,7 +554,10 @@ impl<'a> BugHuntVisitor<'a> {
             }
             other => {
                 if let Some(expr) = other.as_expression() {
-                    self.check_typeof_null_in_expr(expr, &HashSet::new());
+                    // Do not flag pure boolean predicate arrows like `(target) => typeof target === "object"`.
+                    if match_typeof_eq_object(expr).is_none() {
+                        self.check_typeof_null_in_expr(expr, &HashSet::new());
+                    }
                     let mut finder = NestedFuncWalker { parent: self };
                     finder.visit_expression(expr);
                 }
@@ -652,6 +674,7 @@ impl<'a> BugHuntVisitor<'a> {
                 let mut guarded = non_null.clone();
                 for part in &parts {
                     collect_truthy_or_non_null_vars(part, &mut guarded);
+                    collect_optional_chained_vars(part, &mut guarded);
                 }
                 for part in &parts {
                     if let Some((var_name, span)) = match_typeof_eq_object(part) {
@@ -691,7 +714,17 @@ impl<'a> BugHuntVisitor<'a> {
                 }
             }
             Expression::ConditionalExpression(cond) => {
-                self.check_typeof_null_in_expr(&cond.test, non_null);
+                // Skip flagging `typeof k === "object" ? ... : ...` when the consequent only uses `k`
+                // in a null-safe position (e.g. computed object key `{ [k]: 0 }`) without dereferencing `k`.
+                let mut test_non_null = non_null.clone();
+                let mut test_typeof_vars = Vec::new();
+                collect_typeof_object_vars(&cond.test, &mut test_typeof_vars);
+                for var in test_typeof_vars {
+                    if !expr_dangerously_uses_var(&cond.consequent, &var) {
+                        test_non_null.insert(var);
+                    }
+                }
+                self.check_typeof_null_in_expr(&cond.test, &test_non_null);
                 self.check_typeof_null_in_expr(&cond.consequent, non_null);
                 let mut alt_non_null = non_null.clone();
                 collect_null_checked_vars(&cond.test, &mut alt_non_null);
@@ -754,12 +787,14 @@ impl<'a> BugHuntVisitor<'a> {
             return;
         }
         let mut reassigned_to_fresh: HashSet<String> = HashSet::new();
+        let mut accumulator_params: HashSet<String> = HashSet::new();
         let mut add_sub_calls: HashMap<String, Vec<TextRange>> = HashMap::new();
         let mut array_mutations: Vec<(String, &'static str, TextRange)> = Vec::new();
 
         struct MutateScanner<'b> {
             params: &'b HashSet<String>,
             reassigned_to_fresh: &'b mut HashSet<String>,
+            accumulator_params: &'b mut HashSet<String>,
             add_sub_calls: &'b mut HashMap<String, Vec<TextRange>>,
             array_mutations: &'b mut Vec<(String, &'static str, TextRange)>,
         }
@@ -790,6 +825,9 @@ impl<'a> BugHuntVisitor<'a> {
                     {
                         let range = TextRange::new(it.span.start, it.span.end);
                         match method {
+                            "push" | "pop" | "shift" | "unshift" => {
+                                self.accumulator_params.insert(obj_name.to_string());
+                            }
                             "sort" => {
                                 self.array_mutations
                                     .push((obj_name.to_string(), "sort", range))
@@ -819,6 +857,7 @@ impl<'a> BugHuntVisitor<'a> {
         let mut scanner = MutateScanner {
             params,
             reassigned_to_fresh: &mut reassigned_to_fresh,
+            accumulator_params: &mut accumulator_params,
             add_sub_calls: &mut add_sub_calls,
             array_mutations: &mut array_mutations,
         };
@@ -827,6 +866,9 @@ impl<'a> BugHuntVisitor<'a> {
         }
 
         for (param, method, range) in array_mutations {
+            if accumulator_params.contains(&param) {
+                continue;
+            }
             self.push_diag(
                 "JSTS-MUTATE-ARG-001",
                 "mutate-caller-argument",
@@ -1300,6 +1342,47 @@ impl<'a> BugHuntVisitor<'a> {
             );
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Rule 10: JSTS-SORT-NO-COMPARE-001
+    // -------------------------------------------------------------------------
+    fn check_sort_without_compare_in_stmts(&mut self, stmts: &[Statement<'a>]) {
+        let mut hits: Vec<TextRange> = Vec::new();
+        struct SortScanner<'b> {
+            hits: &'b mut Vec<TextRange>,
+        }
+
+        impl<'a> Visit<'a> for SortScanner<'_> {
+            fn visit_function(&mut self, _it: &Function<'a>, _flags: ScopeFlags) {}
+            fn visit_arrow_function_expression(&mut self, _it: &ArrowFunctionExpression<'a>) {}
+
+            fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+                if it.arguments.is_empty()
+                    && let Expression::StaticMemberExpression(mem) = it.callee.without_parentheses()
+                    && mem.property.name.as_str() == "sort"
+                    && expr_is_likely_non_string_array(&mem.object)
+                {
+                    self.hits.push(TextRange::new(it.span.start, it.span.end));
+                }
+                walk::walk_call_expression(self, it);
+            }
+        }
+
+        let mut scanner = SortScanner { hits: &mut hits };
+        for stmt in stmts {
+            scanner.visit_statement(stmt);
+        }
+
+        for range in hits {
+            self.push_diag(
+                "JSTS-SORT-NO-COMPARE-001",
+                "array-sort-without-compare",
+                Severity::Warning,
+                range,
+                "Calling `.sort()` without a comparator sorts elements lexicographically as strings; pass an explicit compare function `(a, b) => ...`.".to_string(),
+            );
+        }
+    }
 }
 
 impl<'a> Visit<'a> for BugHuntVisitor<'a> {
@@ -1500,6 +1583,269 @@ fn collect_truthy_or_non_null_vars(expr: &Expression<'_>, out: &mut HashSet<Stri
             }
         }
         _ => {}
+    }
+}
+
+/// Collects variables guarded by optional chaining in a conjunct (e.g. `x?.prop`, `x?.[k]`, `x?.()`).
+fn collect_optional_chained_vars(expr: &Expression<'_>, out: &mut HashSet<String>) {
+    struct OptChainFinder<'b>(&'b mut HashSet<String>);
+    impl<'a> Visit<'a> for OptChainFinder<'_> {
+        fn visit_function(&mut self, _it: &Function<'a>, _flags: ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _it: &ArrowFunctionExpression<'a>) {}
+        fn visit_chain_expression(&mut self, it: &oxc_ast::ast::ChainExpression<'a>) {
+            if let Some(root) = chain_element_optional_root(&it.expression) {
+                self.0.insert(root);
+            }
+            walk::walk_chain_expression(self, it);
+        }
+    }
+    OptChainFinder(out).visit_expression(expr);
+}
+
+fn chain_element_optional_root(elem: &oxc_ast::ast::ChainElement<'_>) -> Option<String> {
+    match elem {
+        oxc_ast::ast::ChainElement::StaticMemberExpression(m) => {
+            if m.optional
+                && let Expression::Identifier(id) = m.object.without_parentheses()
+            {
+                return Some(id.name.as_str().to_string());
+            }
+            expr_optional_root(&m.object)
+        }
+        oxc_ast::ast::ChainElement::ComputedMemberExpression(m) => {
+            if m.optional
+                && let Expression::Identifier(id) = m.object.without_parentheses()
+            {
+                return Some(id.name.as_str().to_string());
+            }
+            expr_optional_root(&m.object)
+        }
+        oxc_ast::ast::ChainElement::CallExpression(c) => {
+            if c.optional
+                && let Expression::Identifier(id) = c.callee.without_parentheses()
+            {
+                return Some(id.name.as_str().to_string());
+            }
+            expr_optional_root(&c.callee)
+        }
+        _ => None,
+    }
+}
+
+fn expr_optional_root(expr: &Expression<'_>) -> Option<String> {
+    match expr.without_parentheses() {
+        Expression::StaticMemberExpression(m) => {
+            if m.optional
+                && let Expression::Identifier(id) = m.object.without_parentheses()
+            {
+                return Some(id.name.as_str().to_string());
+            }
+            expr_optional_root(&m.object)
+        }
+        Expression::ComputedMemberExpression(m) => {
+            if m.optional
+                && let Expression::Identifier(id) = m.object.without_parentheses()
+            {
+                return Some(id.name.as_str().to_string());
+            }
+            expr_optional_root(&m.object)
+        }
+        Expression::CallExpression(c) => {
+            if c.optional
+                && let Expression::Identifier(id) = c.callee.without_parentheses()
+            {
+                return Some(id.name.as_str().to_string());
+            }
+            expr_optional_root(&c.callee)
+        }
+        _ => None,
+    }
+}
+
+fn collect_typeof_object_vars(expr: &Expression<'_>, out: &mut Vec<String>) {
+    match expr.without_parentheses() {
+        Expression::LogicalExpression(log) => {
+            collect_typeof_object_vars(&log.left, out);
+            collect_typeof_object_vars(&log.right, out);
+        }
+        other => {
+            if let Some((var, _)) = match_typeof_eq_object(other) {
+                out.push(var);
+            }
+        }
+    }
+}
+
+/// Returns `true` if `expr` dereferences `var`, passes `var` as a call argument, spreads `var`,
+/// or evaluates directly to `var` (e.g. `? var : {}`). Returns `false` when `var` is only used
+/// in null-safe positions such as a computed property key `{ [var]: 0 }`.
+fn expr_dangerously_uses_var(expr: &Expression<'_>, var: &str) -> bool {
+    if is_ident_expr(expr, var) {
+        return true;
+    }
+    let mut dangerous = false;
+    struct DangerCheck<'b> {
+        var: &'b str,
+        dangerous: &'b mut bool,
+    }
+    impl<'a> Visit<'a> for DangerCheck<'_> {
+        fn visit_function(&mut self, _it: &Function<'a>, _flags: ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _it: &ArrowFunctionExpression<'a>) {}
+
+        fn visit_static_member_expression(
+            &mut self,
+            it: &oxc_ast::ast::StaticMemberExpression<'a>,
+        ) {
+            if !it.optional && is_ident_expr(&it.object, self.var) {
+                *self.dangerous = true;
+                return;
+            }
+            walk::walk_static_member_expression(self, it);
+        }
+
+        fn visit_computed_member_expression(
+            &mut self,
+            it: &oxc_ast::ast::ComputedMemberExpression<'a>,
+        ) {
+            if !it.optional && is_ident_expr(&it.object, self.var) {
+                *self.dangerous = true;
+                return;
+            }
+            walk::walk_computed_member_expression(self, it);
+        }
+
+        fn visit_spread_element(&mut self, it: &oxc_ast::ast::SpreadElement<'a>) {
+            if is_ident_expr(&it.argument, self.var) {
+                *self.dangerous = true;
+                return;
+            }
+            walk::walk_spread_element(self, it);
+        }
+
+        fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+            for arg in &it.arguments {
+                if let Some(e) = arg.as_expression()
+                    && is_ident_expr(e, self.var)
+                {
+                    *self.dangerous = true;
+                    return;
+                }
+            }
+            walk::walk_call_expression(self, it);
+        }
+    }
+    DangerCheck {
+        var,
+        dangerous: &mut dangerous,
+    }
+    .visit_expression(expr);
+    dangerous
+}
+
+/// Returns `true` when `expr` is evidently a non-string array (numeric literal array,
+/// date/time/numeric identifier, or `.map(...)/.filter(...)` chain over non-string values),
+/// so `.sort()` without a comparator will produce wrong lexicographical order without causing
+/// FPs on untyped `string[]` variables.
+fn expr_is_likely_non_string_array(expr: &Expression<'_>) -> bool {
+    if expr_is_known_string_array(expr) {
+        return false;
+    }
+    match expr.without_parentheses() {
+        Expression::ArrayExpression(arr) => {
+            !arr.elements.is_empty()
+                && arr.elements.iter().any(|el| {
+                    el.as_expression().is_some_and(|e| {
+                        matches!(e.without_parentheses(), Expression::NumericLiteral(_))
+                    })
+                })
+        }
+        Expression::Identifier(id) => {
+            let low = id.name.as_str().to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "dates"
+                    | "datetimes"
+                    | "timestamps"
+                    | "millis"
+                    | "numbers"
+                    | "nums"
+                    | "ints"
+                    | "floats"
+                    | "offsets"
+                    | "durations"
+                    | "intervals"
+            )
+        }
+        Expression::CallExpression(call) => {
+            if let Expression::StaticMemberExpression(mem) = call.callee.without_parentheses() {
+                match mem.property.name.as_str() {
+                    "filter" | "slice" | "concat" => expr_is_likely_non_string_array(&mem.object),
+                    "map" => {
+                        let maps_to_string = call
+                            .arguments
+                            .first()
+                            .and_then(Argument::as_expression)
+                            .is_some_and(|arg| is_ident_expr(arg, "String"));
+                        !maps_to_string
+                            && (expr_is_likely_non_string_array(&mem.object)
+                                || call
+                                    .arguments
+                                    .first()
+                                    .and_then(Argument::as_expression)
+                                    .is_some_and(|arg| {
+                                        is_ident_expr(arg, "Number")
+                                            || is_ident_expr(arg, "parseInt")
+                                            || is_ident_expr(arg, "parseFloat")
+                                    }))
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `expr` is a known string-array producer (where lexicographical `.sort()` is intended).
+fn expr_is_known_string_array(expr: &Expression<'_>) -> bool {
+    match expr.without_parentheses() {
+        Expression::CallExpression(call) => {
+            if is_static_member_call(&call.callee, "Object", "keys")
+                || is_static_member_call(&call.callee, "Object", "getOwnPropertyNames")
+            {
+                return true;
+            }
+            if let Expression::StaticMemberExpression(mem) = call.callee.without_parentheses() {
+                let m = mem.property.name.as_str();
+                if m == "split" {
+                    return true;
+                }
+                if matches!(m, "slice" | "filter" | "concat") {
+                    return expr_is_known_string_array(&mem.object);
+                }
+            }
+            false
+        }
+        Expression::Identifier(id) => {
+            let low = id.name.as_str().to_ascii_lowercase();
+            low.contains("key")
+                || low.contains("name")
+                || low.contains("str")
+                || low.contains("word")
+                || low.contains("label")
+                || low.contains("tag")
+        }
+        Expression::ArrayExpression(arr) => {
+            !arr.elements.is_empty()
+                && arr.elements.iter().all(|el| {
+                    el.as_expression().is_some_and(|e| {
+                        matches!(e.without_parentheses(), Expression::StringLiteral(_))
+                    })
+                })
+        }
+        _ => false,
     }
 }
 
@@ -1760,7 +2106,8 @@ mod tests {
         let bad2 = "export function f(input) { if (typeof input === 'object') { return Object.keys(input); } }\n";
         assert!(rules_in("src/duration.js", bad2).contains(&"JSTS-TYPEOF-NULL-001".to_string()));
 
-        // Negative: guarded with &&, !== null, or prior else-if null check
+        // Negative: guarded with &&, !== null, prior else-if null check, optional chaining,
+        // pure predicate arrow, or computed-key-only ternary
         let good1 =
             "export function f(x) { if (x && typeof x === 'object') { return Object.keys(x); } }\n";
         assert!(!rules_in("src/index.js", good1).contains(&"JSTS-TYPEOF-NULL-001".to_string()));
@@ -1768,8 +2115,18 @@ mod tests {
         let good2 = "export function f(x) { if (x === null) return {}; else if (typeof x === 'object') return x; }\n";
         assert!(!rules_in("src/index.js", good2).contains(&"JSTS-TYPEOF-NULL-001".to_string()));
 
-        // Test file MUST produce 0 diagnostics
+        let good3 = "export const hasTag = (x) => typeof x === 'object' && x?.tag === 1;\n";
+        assert!(!rules_in("src/index.js", good3).contains(&"JSTS-TYPEOF-NULL-001".to_string()));
+
+        let good4 = "export const isObjectish = (target) => typeof target === 'object';\n";
+        assert!(!rules_in("src/common.ts", good4).contains(&"JSTS-TYPEOF-NULL-001".to_string()));
+
+        let good5 = "export function toPropertyKey(key) { return typeof key === 'object' || typeof key === 'function' ? Reflect.ownKeys({ [key]: 0 })[0] : key; }\n";
+        assert!(!rules_in("src/util.ts", good5).contains(&"JSTS-TYPEOF-NULL-001".to_string()));
+
+        // Test & bench files MUST produce 0 diagnostics
         assert!(rules_in("test/index.test.js", bad1).is_empty());
+        assert!(rules_in("packages/bench/benchUtil.ts", bad1).is_empty());
     }
 
     #[test]
@@ -1798,9 +2155,14 @@ mod tests {
         let bad_add = "export function monthDiff(a, b) { const x = a.add(1, 'm'); const y = a.add(2, 'm'); return x - y; }\n";
         assert!(rules_in("src/utils.js", bad_add).contains(&"JSTS-MUTATE-ARG-001".to_string()));
 
-        // Negative: cloned before sorting
+        // Negative: cloned before sorting, or intentional accumulator parameter (.push + .reverse)
         let good = "export class Interval { static merge(intervals) { return intervals.slice().sort((a, b) => a - b); } }\n";
         assert!(!rules_in("src/interval.js", good).contains(&"JSTS-MUTATE-ARG-001".to_string()));
+
+        let good_accum = "export function getPath(node, path) { path.push(node.key); path.reverse(); return path; }\n";
+        assert!(
+            !rules_in("src/patches.ts", good_accum).contains(&"JSTS-MUTATE-ARG-001".to_string())
+        );
 
         assert!(rules_in("test/interval.test.js", bad_sort).is_empty());
     }
@@ -1930,7 +2292,27 @@ mod tests {
     }
 
     #[test]
-    fn catalog_contains_all_9_bug_hunt_rules_and_suppression_works() {
+    fn rule_10_sort_without_compare_positive_and_negative() {
+        let bad = "export function splitAt(...dateTimes) { const sorted = dateTimes.map(f).filter(ok).sort(); return sorted; }\n";
+        assert!(rules_in("src/interval.js", bad).contains(&"JSTS-SORT-NO-COMPARE-001".to_string()));
+
+        let good_cmp = "export function splitAt(...dateTimes) { return dateTimes.map(f).sort((a, b) => a - b); }\n";
+        assert!(
+            !rules_in("src/interval.js", good_cmp)
+                .contains(&"JSTS-SORT-NO-COMPARE-001".to_string())
+        );
+
+        let good_keys = "export function stable(obj) { return JSON.stringify(obj, Object.keys(obj).sort()); }\n";
+        assert!(
+            !rules_in("src/english.js", good_keys)
+                .contains(&"JSTS-SORT-NO-COMPARE-001".to_string())
+        );
+
+        assert!(rules_in("test/interval.test.js", bad).is_empty());
+    }
+
+    #[test]
+    fn catalog_contains_all_bug_hunt_rules_and_suppression_works() {
         let ids: HashSet<&str> = crate::jsts_fast_rule_catalog()
             .iter()
             .map(|doc| doc.id)
@@ -1945,6 +2327,7 @@ mod tests {
             "JSTS-MUTABLE-CONST-ARRAY-LEAK-001",
             "JSTS-DOMAIN-CTOR-FINITE-001",
             "JSTS-UNROUNDED-MOD-FORMAT-001",
+            "JSTS-SORT-NO-COMPARE-001",
         ] {
             assert!(ids.contains(expected), "missing {expected} in catalog");
         }

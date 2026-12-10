@@ -2098,6 +2098,7 @@ impl RulePlugin for PyStdstreamNoneRule {
             }
             let mut guarded = false;
             let mut in_try_indent: Option<usize> = None;
+            let mut in_redirect_with_indent: Option<usize> = None;
             let mut skip_nested_def_indent: Option<usize> = None;
 
             for l in lines.iter().take(fn_end).skip(fn_start + 1) {
@@ -2123,8 +2124,20 @@ impl RulePlugin for PyStdstreamNoneRule {
                 {
                     in_try_indent = None;
                 }
+                if let Some(wi) = in_redirect_with_indent
+                    && l.indent <= wi
+                {
+                    in_redirect_with_indent = None;
+                }
                 if l.code == "try:" {
                     in_try_indent = Some(l.indent);
+                }
+                if l.code.starts_with("with ")
+                    && (l.code.contains("isolation(")
+                        || (stream == "sys.stdout" && l.code.contains("redirect_stdout("))
+                        || (stream == "sys.stderr" && l.code.contains("redirect_stderr(")))
+                {
+                    in_redirect_with_indent = Some(l.indent);
                 }
 
                 // Rebinding `sys.stdout = <non-None>` guarantees it is not None afterwards.
@@ -2144,7 +2157,7 @@ impl RulePlugin for PyStdstreamNoneRule {
                     guarded = true;
                 }
 
-                if guarded || in_try_indent.is_some() {
+                if guarded || in_try_indent.is_some() || in_redirect_with_indent.is_some() {
                     continue;
                 }
 
@@ -2545,6 +2558,24 @@ mod tests {
                 .iter()
                 .any(|d| d.rule_id == "PY-STDSTREAM-NONE-001"),
             "expected 0 PY-STDSTREAM-NONE-001 on guarded code, got {diags_clean:?}"
+        );
+
+        let redirected = concat!(
+            "import sys\n",
+            "from contextlib import redirect_stdout\n",
+            "def invoke(self, buf):\n",
+            "    with self.isolation() as out:\n",
+            "        sys.stdout.write('ok')\n",
+            "        sys.stdout.flush()\n",
+            "    with redirect_stdout(buf):\n",
+            "        sys.stdout.write('ok')\n",
+        );
+        let diags_redir = run_py_bug_hunt(redirected, "pkg/runner.py");
+        assert!(
+            !diags_redir
+                .iter()
+                .any(|d| d.rule_id == "PY-STDSTREAM-NONE-001"),
+            "expected 0 PY-STDSTREAM-NONE-001 inside isolation/redirect_stdout, got {diags_redir:?}"
         );
     }
 

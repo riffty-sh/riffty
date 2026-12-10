@@ -1356,6 +1356,14 @@ fn collect_ty_f821_diagnostics(
         if is_f821_noqa_suppressed(line_text) {
             continue;
         }
+        // `WindowsError` is a Windows-only Python builtin (aliased to `OSError` on Windows)
+        // that `ty` flags as unresolved when analyzing cross-platform code on POSIX hosts.
+        let sym_slice = source
+            .get(range.start.0 as usize..range.end.0 as usize)
+            .unwrap_or("");
+        if sym_slice == "WindowsError" {
+            continue;
+        }
         let message = diag.concise_message().to_string();
         out.push(Diagnostic {
             rule_id: "F821".to_string(),
@@ -3680,6 +3688,21 @@ mod tests {
         assert!(
             star_ext_diags.is_empty(),
             "expected 0 F821 FPs on unresolved `from pkg import *`, got: {star_ext_diags:?}"
+        );
+
+        // Windows-only builtin `WindowsError` in cross-platform code: 0 FPs on POSIX hosts.
+        let win_err_src = concat!(
+            "def try_win(fn):\n",
+            "    try:\n",
+            "        return fn()\n",
+            "    except WindowsError:\n",
+            "        return None\n",
+        );
+        oracle.index_single_file(FileId(5), "win_compat.py", win_err_src);
+        let win_err_diags = oracle.semantic_diagnostics_for_file(FileId(5));
+        assert!(
+            win_err_diags.is_empty(),
+            "expected 0 F821 FPs on cross-platform `WindowsError`, got: {win_err_diags:?}"
         );
     }
 }
