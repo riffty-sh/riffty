@@ -341,9 +341,10 @@ impl LanguageAnalyzerPort for TsrsSemanticAnalyzer {
 
         // REQ-M3-03 + RSI-P1-06: Content-hash keyed incremental workspace cache in `.riffty/cache/jsts-*.bin`
         // When `tsconfig.json` is absent, key the cache on a deterministic synthetic sentinel under `workspace_root`.
-        let cache_key_tsconfig = tsconfig_path
-            .clone()
-            .unwrap_or_else(|| req.workspace_root.join("__riffty_synthetic_tsconfig__.json"));
+        let cache_key_tsconfig = tsconfig_path.clone().unwrap_or_else(|| {
+            req.workspace_root
+                .join("__riffty_synthetic_tsconfig__.json")
+        });
         let env_fp = compute_env_fingerprint(
             req.workspace_root,
             &cache_key_tsconfig,

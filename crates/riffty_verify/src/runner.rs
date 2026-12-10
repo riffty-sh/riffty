@@ -133,7 +133,10 @@ fn apply_or_reverse_patch(
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("failed to spawn `{docker_bin} exec -i {cid}` for patch: {e}"))?;
-        (child, format!("{docker_bin} exec -i {cid} sh -c {patch_cmd:?}"))
+        (
+            child,
+            format!("{docker_bin} exec -i {cid} sh -c {patch_cmd:?}"),
+        )
     } else {
         let child = Command::new("sh")
             .arg("-c")
@@ -318,13 +321,13 @@ pub fn run_verification(req: &VerifyRequest) -> Result<VerifyReport, String> {
     let patch_bytes_and_files: Option<(Vec<u8>, Vec<String>)> = match &req.patch_file {
         Some(patch_path) => {
             let bytes = fs::read(patch_path).map_err(|e| {
-                format!("failed to read --patch file `{}`: {e}", patch_path.display())
+                format!(
+                    "failed to read --patch file `{}`: {e}",
+                    patch_path.display()
+                )
             })?;
             if bytes.is_empty() {
-                return Err(format!(
-                    "--patch file `{}` is empty",
-                    patch_path.display()
-                ));
+                return Err(format!("--patch file `{}` is empty", patch_path.display()));
             }
             let text = String::from_utf8_lossy(&bytes);
             let touched = parse_patch_touched_files(&text);
@@ -351,10 +354,29 @@ pub fn run_verification(req: &VerifyRequest) -> Result<VerifyReport, String> {
 
     let (targets, target_display, local_targets_exist): (Vec<PathBuf>, Vec<String>, bool) =
         if docker_container.is_some() {
-        let local_ok = req.repo_root.is_dir()
-            && !effective_target_inputs.is_empty()
-            && resolve_targets(&req.repo_root, &effective_target_inputs).is_ok();
-        if local_ok {
+            let local_ok = req.repo_root.is_dir()
+                && !effective_target_inputs.is_empty()
+                && resolve_targets(&req.repo_root, &effective_target_inputs).is_ok();
+            if local_ok {
+                let resolved = resolve_targets(&req.repo_root, &effective_target_inputs)?;
+                let display = resolved
+                    .iter()
+                    .map(|p| {
+                        p.strip_prefix(&req.repo_root)
+                            .unwrap_or(p)
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    })
+                    .collect();
+                (resolved, display, true)
+            } else {
+                let display = effective_target_inputs
+                    .iter()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .collect();
+                (Vec::new(), display, false)
+            }
+        } else {
             let resolved = resolve_targets(&req.repo_root, &effective_target_inputs)?;
             let display = resolved
                 .iter()
@@ -366,26 +388,7 @@ pub fn run_verification(req: &VerifyRequest) -> Result<VerifyReport, String> {
                 })
                 .collect();
             (resolved, display, true)
-        } else {
-            let display = effective_target_inputs
-                .iter()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .collect();
-            (Vec::new(), display, false)
-        }
-    } else {
-        let resolved = resolve_targets(&req.repo_root, &effective_target_inputs)?;
-        let display = resolved
-            .iter()
-            .map(|p| {
-                p.strip_prefix(&req.repo_root)
-                    .unwrap_or(p)
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            })
-            .collect();
-        (resolved, display, true)
-    };
+        };
 
     // Gate 1: Static Reachability
     let gate1 = if local_targets_exist {

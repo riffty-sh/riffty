@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use riffty_ab_core::{
-    CURRENT_SCHEMA_VERSION, DEFAULT_GUARD_NOISE_FLOOR_PCT, PerfComparison,
-    compute_perf_comparison, compute_sha256_hex, is_statistically_significant_improvement,
+    CURRENT_SCHEMA_VERSION, DEFAULT_GUARD_NOISE_FLOOR_PCT, PerfComparison, compute_perf_comparison,
+    compute_sha256_hex, is_statistically_significant_improvement,
     is_statistically_significant_regression,
 };
 use serde::{Deserialize, Serialize};
@@ -131,18 +131,12 @@ pub fn build_multi_metric_report(
         let primary_entry = entries
             .iter()
             .find(|e| e.comparison.metric_name == *primary_name)
-            .ok_or_else(|| {
-                format!(
-                    "primary metric '{primary_name}' not found in input metrics"
-                )
-            })?;
+            .ok_or_else(|| format!("primary metric '{primary_name}' not found in input metrics"))?;
 
         let guard_names: Vec<String> = if !input.guard_metrics.is_empty() {
             for gm in &input.guard_metrics {
                 if !entries.iter().any(|e| e.comparison.metric_name == *gm) {
-                    return Err(format!(
-                        "guard metric '{gm}' not found in input metrics"
-                    ));
+                    return Err(format!("guard metric '{gm}' not found in input metrics"));
                 }
             }
             input.guard_metrics.clone()

@@ -82,6 +82,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: actions/setup-java@v4
+        if: matrix.musl != true
         with:
           distribution: temurin
           java-version: "25"
@@ -90,10 +91,43 @@ jobs:
           name: java-sidecar-jar
           path: plugins/riffty-java/dist
       - name: Package self-contained jlink JDK 25 runtime + Leyden AOT cache
+        if: matrix.musl != true
         shell: bash
         env:
           SKIP_JAR_BUILD: "1"
         run: bash plugins/riffty-java/package_jlink_aot.sh
+      - name: Package self-contained musl jlink JDK 25 runtime + Leyden AOT cache (Alpine 3.21)
+        if: matrix.musl == true
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-musl)  ADOPTIUM_ARCH="x64" ;;
+            aarch64-unknown-linux-musl) ADOPTIUM_ARCH="aarch64" ;;
+            *) echo "Unsupported musl target: ${{ matrix.target }}" >&2; exit 1 ;;
+          esac
+          docker run --rm \
+            -e SKIP_JAR_BUILD=1 \
+            -e ADOPTIUM_ARCH="$ADOPTIUM_ARCH" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            alpine:3.21 sh -eu -c '
+              apk add --no-cache bash curl ca-certificates tar >/dev/null
+              mkdir -p /opt/jdk25
+              curl -fsSL "https://api.adoptium.net/v3/binary/latest/25/ga/alpine-linux/${ADOPTIUM_ARCH}/jdk/hotspot/normal/eclipse" \
+                | tar -xz -C /opt/jdk25 --strip-components=1
+              export JAVA_HOME=/opt/jdk25
+              export PATH="$JAVA_HOME/bin:$PATH"
+              bash plugins/riffty-java/package_jlink_aot.sh
+              ldd plugins/riffty-java/dist/runtime/bin/java | grep -qi musl
+              if ldd plugins/riffty-java/dist/runtime/bin/java | grep -qi "libc\.so\.6"; then
+                echo "ERROR: musl Java runtime unexpectedly linked against glibc" >&2
+                exit 1
+              fi
+              chown -R "$HOST_UID:$HOST_GID" plugins/riffty-java/dist
+            '
       - name: Install musl-tools for static Linux musl build
         if: matrix.musl == true
         run: |
@@ -221,6 +255,70 @@ jobs:
             RIFFTY_PLUGIN_BASE_URL=http://127.0.0.1:18080 riffty check --require-tier2 --fix --dry-run --summary . || rc=$?
             if [ "$rc" -ge 2 ]; then
               echo "ERROR: clean-room Linux check failed with fatal exit $rc" >&2
+              exit "$rc"
+            fi
+            riffty plugin status | grep -q "READY (SHA-256 OK)"
+          '
+
+  verify-bundle-linux-musl:
+    name: Clean-Room Verify (Linux Alpine 3.21 musl — Zero Runtimes)
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-x86_64-unknown-linux-musl
+          path: /tmp/dist
+      - name: Verify installer, SHA-256, and live on-demand musl Java hydration in bare Alpine 3.21
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp scripts/install.sh /tmp/dist/riffty-installer.sh
+          python3 -m http.server 18080 --bind 127.0.0.1 --directory /tmp/dist >/tmp/http.log 2>&1 &
+          HTTP_PID=$!
+          trap 'kill "$HTTP_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/riffty-installer.sh >/dev/null; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          docker run --rm --network=host alpine:3.21 sh -eu -c '
+            apk add --no-cache curl ca-certificates >/dev/null
+
+            # Prove container has zero Python/Node/Java/Cargo preinstalled
+            for bin in java javac python3 node npm cargo; do
+              if command -v "$bin" >/dev/null 2>&1; then
+                echo "ERROR: unexpected runtime $bin in clean-room Alpine container" >&2
+                exit 1
+              fi
+            done
+
+            export HOME="/tmp/clean-home"
+            mkdir -p "$HOME" /tmp/demo
+
+            # Run actual install.sh via curl | sh (must auto-detect Alpine/musl)
+            curl -LsSf http://127.0.0.1:18080/riffty-installer.sh | RIFFTY_BASE_URL=http://127.0.0.1:18080 sh
+            grep -Fq "$HOME/.local/bin" "$HOME/.profile"
+
+            export PATH="$HOME/.local/bin:/usr/bin:/bin"
+            riffty --version
+            riffty-ab --version
+            riffty plugin status
+
+            cd /tmp/demo
+            printf "async def f(): pass\ndef g(): f()\n" > app.py
+            printf "export const x = [3, 1, 2].sort();\n" > app.ts
+            printf "{\"compilerOptions\":{\"strict\":true}}\n" > tsconfig.json
+            printf "import java.math.BigDecimal;\nclass App { BigDecimal x = new BigDecimal(0.1); }\n" > App.java
+
+            # Prove live on-demand SHA-256-verified musl riffty-java hydration + Tier 2 execution
+            rc=0
+            RIFFTY_PLUGIN_BASE_URL=http://127.0.0.1:18080 riffty check --require-tier2 --fix --dry-run --summary . || rc=$?
+            if [ "$rc" -ge 2 ]; then
+              echo "ERROR: clean-room Alpine musl check failed with fatal exit $rc" >&2
               exit "$rc"
             fi
             riffty plugin status | grep -q "READY (SHA-256 OK)"
@@ -368,7 +466,7 @@ jobs:
 
   publish-release:
     name: Publish Attested GitHub Release + SBOM
-    needs: [build-binaries, verify-bundle-linux, verify-bundle-macos, verify-bundle-windows]
+    needs: [build-binaries, verify-bundle-linux, verify-bundle-linux-musl, verify-bundle-macos, verify-bundle-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -446,7 +544,12 @@ jobs:
         run: |
           if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping automated Homebrew tap update."
+            echo "::warning::HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap update"
+            {
+              echo "### Homebrew Tap Update Skipped"
+              echo ""
+              echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap update."
+            } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi

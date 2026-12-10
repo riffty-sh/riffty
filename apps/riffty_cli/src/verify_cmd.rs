@@ -72,13 +72,15 @@ pub struct VerifyArgs {
 
 pub fn run_verify(args: VerifyArgs) -> ExitCode {
     let mut combined_targets = Vec::with_capacity(args.targets.len() + args.paths.len());
-    for t in args.targets.into_iter().chain(args.paths.into_iter()) {
+    for t in args.targets.into_iter().chain(args.paths) {
         if !combined_targets.contains(&t) {
             combined_targets.push(t);
         }
     }
     if combined_targets.is_empty() && args.patch.is_none() {
-        eprintln!("riffty verify error: at least one target path, --target, or --patch is required");
+        eprintln!(
+            "riffty verify error: at least one target path, --target, or --patch is required"
+        );
         return ExitCode::from(2);
     }
 

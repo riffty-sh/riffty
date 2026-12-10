@@ -650,12 +650,12 @@ pub fn validate_rule_specs(specs: &[RefasterRuleSpec]) -> Vec<RuleValidationIssu
 pub fn validate_rule_specs_with_sources(
     specs: &[(Option<PathBuf>, RefasterRuleSpec)],
 ) -> Vec<RuleValidationIssue> {
+    type RuleSigKey = (Language, String, String);
+    type RuleSigEntry = (String, Option<String>, Option<PathBuf>);
+
     let mut issues = Vec::new();
     let mut seen_ids: HashMap<String, (usize, Option<PathBuf>)> = HashMap::new();
-    let mut seen_sigs: HashMap<
-        (Language, String, String),
-        (String, Option<String>, Option<PathBuf>),
-    > = HashMap::new();
+    let mut seen_sigs: HashMap<RuleSigKey, RuleSigEntry> = HashMap::new();
 
     for (idx, (src, spec)) in specs.iter().enumerate() {
         if let Some((first_idx, first_src)) = seen_ids.get(&spec.id) {
@@ -2275,10 +2275,8 @@ rules:
 
     #[test]
     fn validate_yaml_paths_strict_unique_reports_source_paths_and_passes_on_unique_sets() {
-        let unique_dir = std::env::temp_dir().join(format!(
-            "riffty_strict_unique_ok_{}",
-            std::process::id()
-        ));
+        let unique_dir =
+            std::env::temp_dir().join(format!("riffty_strict_unique_ok_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&unique_dir);
         std::fs::create_dir_all(&unique_dir).unwrap();
 
@@ -2309,7 +2307,7 @@ rules:
         )
         .unwrap();
 
-        let (count, issues) = validate_yaml_paths(&[unique_dir.clone()]).unwrap();
+        let (count, issues) = validate_yaml_paths(std::slice::from_ref(&unique_dir)).unwrap();
         assert_eq!(count, 2);
         assert!(issues.is_empty(), "expected 0 issues, got: {issues:#?}");
 
@@ -2338,7 +2336,7 @@ rules:
         )
         .unwrap();
 
-        let (count, issues) = validate_yaml_paths(&[unique_dir.clone()]).unwrap();
+        let (count, issues) = validate_yaml_paths(std::slice::from_ref(&unique_dir)).unwrap();
         assert_eq!(count, 5);
         assert_eq!(issues.len(), 3, "got: {issues:#?}");
 

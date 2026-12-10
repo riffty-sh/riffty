@@ -905,11 +905,7 @@ mod tests {
 
         // `load_specific_files` loads only the requested delta
         let loaded = adapter
-            .load_specific_files(
-                &root,
-                &[PathBuf::from("src/new_untracked.py")],
-                &["py"],
-            )
+            .load_specific_files(&root, &[PathBuf::from("src/new_untracked.py")], &["py"])
             .expect("load_specific_files ok");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].relative_path, "src/new_untracked.py");

@@ -357,7 +357,10 @@ class LogFactory {
         assert_eq!(rep_docker.priority, PriorityTier::P0);
         assert_eq!(rep_docker.gate3_pre_fix_repro.status, GateStatus::Pass);
         assert_eq!(rep_docker.gate4_deterministic_fix.status, GateStatus::Pass);
-        assert_eq!(rep_docker.gate5_upstream_regression.status, GateStatus::Pass);
+        assert_eq!(
+            rep_docker.gate5_upstream_regression.status,
+            GateStatus::Pass
+        );
         assert_eq!(rep_docker.targets, vec!["app.py"]);
         // Verify container file was restored back to original after 4-step verification
         let final_content = fs::read_to_string(container_dir.join("app.py")).unwrap();

@@ -173,9 +173,7 @@ pub fn parse_in_process_driver_output(
         ));
     }
     if payload.collected_count == 0 {
-        return Err(
-            "FAIL-CLOSED: 0 tests collected during python-pytest --in-process".to_string(),
-        );
+        return Err("FAIL-CLOSED: 0 tests collected during python-pytest --in-process".to_string());
     }
     if payload.latency_ms.len() != expected_iterations {
         return Err(format!(
@@ -363,7 +361,10 @@ mod tests {
             })
         );
         let err = parse_in_process_driver_output(&skip_stdout, 1, 3).unwrap_err();
-        assert!(err.contains("FAIL-CLOSED") && err.contains("skipped"), "got: {err}");
+        assert!(
+            err.contains("FAIL-CLOSED") && err.contains("skipped"),
+            "got: {err}"
+        );
 
         // Fail-closed when 0 tests collected
         let empty_stdout = format!(

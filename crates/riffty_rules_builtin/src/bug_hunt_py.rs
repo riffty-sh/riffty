@@ -260,16 +260,16 @@ fn join_header_lines(lines: &[PyLine], start_idx: usize) -> (String, usize) {
 /// Returns `true` if `var` is assigned in `code` (e.g. `var = ...`, `var += ...`, `for var in ...`).
 fn line_assigns_var(code: &str, var: &str) -> bool {
     let trimmed = code.trim();
-    if let Some(rest) = trimmed.strip_prefix("for ") {
-        if let Some(in_pos) = rest.find(" in ") {
-            let target = rest[..in_pos].trim();
-            if target == var
-                || target
-                    .split(',')
-                    .any(|p| p.trim().trim_matches(|c| c == '(' || c == ')') == var)
-            {
-                return true;
-            }
+    if let Some(rest) = trimmed.strip_prefix("for ")
+        && let Some(in_pos) = rest.find(" in ")
+    {
+        let target = rest[..in_pos].trim();
+        if target == var
+            || target
+                .split(',')
+                .any(|p| p.trim().trim_matches(|c| c == '(' || c == ')') == var)
+        {
+            return true;
         }
     }
     // Check `var = ...` or `var += ...` (not `==`, `!=`, `<=`, `>=`)
@@ -314,7 +314,8 @@ fn contains_ident(haystack: &str, word: &str) -> bool {
     for i in 0..=bytes.len() - wbytes.len() {
         if &bytes[i..i + wbytes.len()] == wbytes {
             let before_ok = i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'.');
-            let after_ok = i + wbytes.len() == bytes.len() || !is_ident_byte(bytes[i + wbytes.len()]);
+            let after_ok =
+                i + wbytes.len() == bytes.len() || !is_ident_byte(bytes[i + wbytes.len()]);
             if before_ok && after_ok {
                 return true;
             }
@@ -518,7 +519,13 @@ impl RulePlugin for PyOffByOneIndexRule {
 
 fn parse_simple_len_assign(code: &str) -> Option<(String, String)> {
     let eq = code.find('=')?;
-    if code[eq..].starts_with("==") || (eq > 0 && matches!(code.as_bytes()[eq - 1], b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/')) {
+    if code[eq..].starts_with("==")
+        || (eq > 0
+            && matches!(
+                code.as_bytes()[eq - 1],
+                b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/'
+            ))
+    {
         return None;
     }
     let lhs = code[..eq].trim();
@@ -545,7 +552,9 @@ fn extract_lt_len_guards(
         if bytes[i] != b'<' {
             continue;
         }
-        if (i > 0 && bytes[i - 1] == b'<') || (i + 1 < bytes.len() && matches!(bytes[i + 1], b'=' | b'<')) {
+        if (i > 0 && bytes[i - 1] == b'<')
+            || (i + 1 < bytes.len() && matches!(bytes[i + 1], b'=' | b'<'))
+        {
             continue;
         }
         // Parse LHS token immediately before `<`
@@ -728,10 +737,13 @@ impl RulePlugin for PyUnreachableElifRule {
                 }
 
                 // Case B: Duplicate or subsumed sibling `elif` in the same `if/elif` chain.
-                if !flagged {
-                    if let Some(prev_conds) = sibling_chains.get(&indent) {
-                        if prev_conds.iter().any(|p| p == &norm || is_subsumed_by(&norm, p)) {
-                            diags.push(Diagnostic {
+                if !flagged
+                    && let Some(prev_conds) = sibling_chains.get(&indent)
+                    && prev_conds
+                        .iter()
+                        .any(|p| p == &norm || is_subsumed_by(&norm, p))
+                {
+                    diags.push(Diagnostic {
                                 rule_id: "PY-UNREACHABLE-ELIF-001".to_string(),
                                 rule_name: "unreachable-elif-branch".to_string(),
                                 severity: Severity::Error,
@@ -743,8 +755,6 @@ impl RulePlugin for PyUnreachableElifRule {
                                 type_proof: None,
                                 fix: None,
                             });
-                        }
-                    }
                 }
 
                 sibling_chains.entry(indent).or_default().push(norm);
@@ -780,7 +790,11 @@ fn normalize_cond(cond: &str) -> String {
 }
 
 fn parse_simple_var_eq_literal(cond: &str) -> Option<(String, String)> {
-    let trimmed = cond.trim().trim_start_matches('(').trim_end_matches(')').trim();
+    let trimmed = cond
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim();
     // Reject compound conditions (`and` / `or`)
     if trimmed.contains(" and ") || trimmed.contains(" or ") {
         return None;
@@ -818,26 +832,24 @@ fn is_simple_literal(s: &str) -> bool {
 /// Returns `true` if `later` is strictly subsumed by `earlier` (e.g. `x == 1 and y` after `x == 1`,
 /// or `x == 5` after `x >= 0`).
 fn is_subsumed_by(later: &str, earlier: &str) -> bool {
-    if let Some(rest) = later.strip_prefix(earlier) {
-        if rest.trim_start().starts_with("and ") {
-            return true;
-        }
+    if let Some(rest) = later.strip_prefix(earlier)
+        && rest.trim_start().starts_with("and ")
+    {
+        return true;
     }
     // Numeric inequality subsumption: `x > A` or `x >= A` subsumes `x == B` when B > A / B >= A.
-    if let Some((var_b, lit_b)) = parse_simple_var_eq_literal(later) {
-        if let Ok(b_val) = lit_b.parse::<i64>() {
-            if let Some((var_a, op, a_val)) = parse_simple_var_cmp_int(earlier) {
-                if var_a == var_b {
-                    return match op {
-                        ">" => b_val > a_val,
-                        ">=" => b_val >= a_val,
-                        "<" => b_val < a_val,
-                        "<=" => b_val <= a_val,
-                        _ => false,
-                    };
-                }
-            }
-        }
+    if let Some((var_b, lit_b)) = parse_simple_var_eq_literal(later)
+        && let Ok(b_val) = lit_b.parse::<i64>()
+        && let Some((var_a, op, a_val)) = parse_simple_var_cmp_int(earlier)
+        && var_a == var_b
+    {
+        return match op {
+            ">" => b_val > a_val,
+            ">=" => b_val >= a_val,
+            "<" => b_val < a_val,
+            "<=" => b_val <= a_val,
+            _ => false,
+        };
     }
     false
 }
@@ -851,10 +863,10 @@ fn parse_simple_var_cmp_int(cond: &str) -> Option<(String, &'static str, i64)> {
         if let Some(pos) = trimmed.find(op) {
             let lhs = trimmed[..pos].trim();
             let rhs = trimmed[pos + op.len()..].trim();
-            if is_dotted_ident(lhs) {
-                if let Ok(val) = rhs.parse::<i64>() {
-                    return Some((lhs.to_string(), op, val));
-                }
+            if is_dotted_ident(lhs)
+                && let Ok(val) = rhs.parse::<i64>()
+            {
+                return Some((lhs.to_string(), op, val));
             }
             return None;
         }
@@ -899,20 +911,23 @@ impl RulePlugin for PyPrefixSliceRule {
             }
 
             // Part A: `if s.startswith("P"):` followed by `s[:-N]` (or `endswith` + `s[N:]`)
-            if l.code.starts_with("if ") || l.code.starts_with("elif ") {
-                if let Some((var, is_starts, lit_len)) = parse_starts_or_ends_guard(&l.code) {
-                    let end = block_end_idx(&lines, i, l.indent);
-                    for j in (i + 1)..end {
-                        let bl = &lines[j];
-                        if bl.code.is_empty() || bl.in_multiline_str {
-                            continue;
-                        }
-                        if is_starts {
-                            let bad1 = format!("{var}[:-{lit_len}]");
-                            let bad2 = format!("{var}[:- {lit_len}]");
-                            if let Some(bad) = [&bad1, &bad2].into_iter().find(|p| bl.code.contains(p.as_str())) {
-                                let range = find_in_line_range(source, bl, bad);
-                                diags.push(Diagnostic {
+            if (l.code.starts_with("if ") || l.code.starts_with("elif "))
+                && let Some((var, is_starts, lit_len)) = parse_starts_or_ends_guard(&l.code)
+            {
+                let end = block_end_idx(&lines, i, l.indent);
+                for bl in lines.iter().take(end).skip(i + 1) {
+                    if bl.code.is_empty() || bl.in_multiline_str {
+                        continue;
+                    }
+                    if is_starts {
+                        let bad1 = format!("{var}[:-{lit_len}]");
+                        let bad2 = format!("{var}[:- {lit_len}]");
+                        if let Some(bad) = [&bad1, &bad2]
+                            .into_iter()
+                            .find(|p| bl.code.contains(p.as_str()))
+                        {
+                            let range = find_in_line_range(source, bl, bad);
+                            diags.push(Diagnostic {
                                     rule_id: "PY-PREFIX-SLICE-001".to_string(),
                                     rule_name: "prefix-slice-or-strip-misuse".to_string(),
                                     severity: Severity::Error,
@@ -924,12 +939,12 @@ impl RulePlugin for PyPrefixSliceRule {
                                     type_proof: None,
                                     fix: None,
                                 });
-                            }
-                        } else {
-                            let bad = format!("{var}[{lit_len}:]");
-                            if bl.code.contains(&bad) {
-                                let range = find_in_line_range(source, bl, &bad);
-                                diags.push(Diagnostic {
+                        }
+                    } else {
+                        let bad = format!("{var}[{lit_len}:]");
+                        if bl.code.contains(&bad) {
+                            let range = find_in_line_range(source, bl, &bad);
+                            diags.push(Diagnostic {
                                     rule_id: "PY-PREFIX-SLICE-001".to_string(),
                                     rule_name: "prefix-slice-or-strip-misuse".to_string(),
                                     severity: Severity::Error,
@@ -941,7 +956,6 @@ impl RulePlugin for PyPrefixSliceRule {
                                     type_proof: None,
                                     fix: None,
                                 });
-                            }
                         }
                     }
                 }
@@ -1020,10 +1034,16 @@ fn is_suspicious_strip_arg(content: &str) -> bool {
     if content.chars().all(|c| c.is_whitespace()) {
         return false;
     }
-    if content.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.')) {
+    if content
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+    {
         return false;
     }
-    if content.chars().all(|c| matches!(c, '"' | '\'' | ' ' | '\t' | '\r' | '\n')) {
+    if content
+        .chars()
+        .all(|c| matches!(c, '"' | '\'' | ' ' | '\t' | '\r' | '\n'))
+    {
         return false;
     }
     // Path prefixes like "./" or "../" or protocol prefixes like "://" or words/extensions like ".py", "http://", "prefix_".
@@ -1080,7 +1100,13 @@ impl RulePlugin for PyPostAssignAssertRule {
             if !l.code.starts_with("assert ") {
                 continue;
             }
-            let assert_expr = l.code.trim_start_matches("assert ").split(',').next().unwrap_or("").trim();
+            let assert_expr = l
+                .code
+                .trim_start_matches("assert ")
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim();
 
             // Find the immediately preceding non-empty code line at the same indentation level.
             let Some(prev_idx) = (fn_start..i)
@@ -1105,7 +1131,8 @@ impl RulePlugin for PyPostAssignAssertRule {
                 || assert_expr == format!("-1 == {lhs}");
             if assert_is_neg1 {
                 let rhs_compact: String = rhs.chars().filter(|c| !c.is_whitespace()).collect();
-                let provably_non_neg = rhs_compact.starts_with("len(") && rhs_compact.ends_with(')')
+                let provably_non_neg = rhs_compact.starts_with("len(")
+                    && rhs_compact.ends_with(')')
                     || rhs_compact.starts_with("abs(")
                     || rhs.trim().parse::<i64>().is_ok_and(|v| v >= 0);
 
@@ -1145,9 +1172,11 @@ impl RulePlugin for PyPostAssignAssertRule {
 
             // Check 2: `x = <lit1>` followed by `assert x == <lit2>` (lit1 != lit2) or `assert x is None` when lit1 != None.
             if is_simple_literal(&rhs) {
-                if let Some((a_var, a_lit)) = parse_simple_var_eq_literal(assert_expr) {
-                    if a_var == lhs && a_lit != rhs.trim() {
-                        diags.push(Diagnostic {
+                if let Some((a_var, a_lit)) = parse_simple_var_eq_literal(assert_expr)
+                    && a_var == lhs
+                    && a_lit != rhs.trim()
+                {
+                    diags.push(Diagnostic {
                             rule_id: "PY-POST-ASSIGN-ASSERT-001".to_string(),
                             rule_name: "post-assign-assert".to_string(),
                             severity: Severity::Error,
@@ -1159,8 +1188,7 @@ impl RulePlugin for PyPostAssignAssertRule {
                             type_proof: None,
                             fix: None,
                         });
-                        continue;
-                    }
+                    continue;
                 }
                 if (assert_expr == format!("{lhs} is None") && rhs.trim() != "None")
                     || (assert_expr == format!("{lhs} is not None") && rhs.trim() == "None")
@@ -1188,7 +1216,11 @@ impl RulePlugin for PyPostAssignAssertRule {
 fn parse_simple_assign(code: &str) -> Option<(String, String)> {
     let eq = code.find('=')?;
     if code[eq..].starts_with("==")
-        || (eq > 0 && matches!(code.as_bytes()[eq - 1], b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/'))
+        || (eq > 0
+            && matches!(
+                code.as_bytes()[eq - 1],
+                b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/'
+            ))
     {
         return None;
     }
@@ -1226,10 +1258,10 @@ impl RulePlugin for PyLockLeakRule {
             return Vec::new();
         }
         // Skip `__enter__` / `__aenter__` methods implementing context managers.
-        if let Some(NodeMeta::Function(fmeta)) = view.node_meta(node.id) {
-            if matches!(fmeta.name.as_str(), "__enter__" | "__aenter__" | "acquire") {
-                return Vec::new();
-            }
+        if let Some(NodeMeta::Function(fmeta)) = view.node_meta(node.id)
+            && matches!(fmeta.name.as_str(), "__enter__" | "__aenter__" | "acquire")
+        {
+            return Vec::new();
         }
 
         let source = view.source();
@@ -1259,7 +1291,10 @@ impl RulePlugin for PyLockLeakRule {
             if l.code.is_empty() || l.in_multiline_str {
                 continue;
             }
-            if l.code.starts_with("def ") || l.code.starts_with("async def ") || l.code.starts_with("with ") {
+            if l.code.starts_with("def ")
+                || l.code.starts_with("async def ")
+                || l.code.starts_with("with ")
+            {
                 continue;
             }
 
@@ -1273,22 +1308,24 @@ impl RulePlugin for PyLockLeakRule {
 
             // Look ahead in the enclosing block (starting from `i + 1`).
             // If the next statement is `try:` whose matching `finally:` calls release, it's safe!
-            let next_non_empty = (i + 1..fn_end)
-                .find(|&k| !lines[k].code.is_empty() && !lines[k].in_multiline_str);
+            let next_non_empty =
+                (i + 1..fn_end).find(|&k| !lines[k].code.is_empty() && !lines[k].in_multiline_str);
 
             let check_indent = if l.code.starts_with("if ") && l.code.ends_with(':') {
                 // `if lock.acquire(...):` -> check the body of this `if`
-                next_non_empty.map(|k| lines[k].indent).unwrap_or(l.indent + 4)
+                next_non_empty
+                    .map(|k| lines[k].indent)
+                    .unwrap_or(l.indent + 4)
             } else {
                 l.indent
             };
 
-            if let Some(nk) = next_non_empty {
-                if lines[nk].indent == check_indent && lines[nk].code == "try:" {
-                    if try_has_finally_release(&lines, nk, fn_end, &release_aliases) {
-                        continue;
-                    }
-                }
+            if let Some(nk) = next_non_empty
+                && lines[nk].indent == check_indent
+                && lines[nk].code == "try:"
+                && try_has_finally_release(&lines, nk, fn_end, &release_aliases)
+            {
+                continue;
             }
 
             // Check if there is an early exit (`break`, `return`, `yield`, `raise`, `continue`)
@@ -1305,7 +1342,9 @@ impl RulePlugin for PyLockLeakRule {
                 }
                 if kl.indent == check_indent && kl.code == "finally:" {
                     let fin_end = block_end_idx(&lines, k, kl.indent).min(fn_end);
-                    if (k + 1..fin_end).any(|m| line_calls_release(&lines[m].code, &release_aliases)) {
+                    if (k + 1..fin_end)
+                        .any(|m| line_calls_release(&lines[m].code, &release_aliases))
+                    {
                         found_finally_release = true;
                         break;
                     }
@@ -1365,7 +1404,8 @@ fn try_has_finally_release(
         if l.indent == try_indent {
             if l.code == "finally:" {
                 let fin_end = block_end_idx(lines, k, try_indent).min(fn_end);
-                return (k + 1..fin_end).any(|m| line_calls_release(&lines[m].code, release_aliases));
+                return (k + 1..fin_end)
+                    .any(|m| line_calls_release(&lines[m].code, release_aliases));
             }
             if !l.code.starts_with("except") && !l.code.starts_with("else:") {
                 break;
@@ -1429,7 +1469,10 @@ impl RulePlugin for PyNeNotImplRule {
 
         if fmeta.name == "__ne__" {
             for l in &lines[fn_start + 1..fn_end] {
-                if l.code.starts_with("return ") && l.code.contains("not ") && l.code.contains(".__eq__(") {
+                if l.code.starts_with("return ")
+                    && l.code.contains("not ")
+                    && l.code.contains(".__eq__(")
+                {
                     diags.push(Diagnostic {
                         rule_id: "PY-NE-NOTIMPL-001".to_string(),
                         rule_name: "eq-ne-notimplemented".to_string(),
@@ -1522,7 +1565,10 @@ impl RulePlugin for PyTySubscriptRule {
             }
             let for_indent = l.indent;
             let body_end = block_end_idx(&lines, i, for_indent).min(fn_end);
-            if body_end >= fn_end || lines[body_end].indent != for_indent || lines[body_end].code != "else:" {
+            if body_end >= fn_end
+                || lines[body_end].indent != for_indent
+                || lines[body_end].code != "else:"
+            {
                 continue;
             }
             let else_end = block_end_idx(&lines, body_end, for_indent).min(fn_end);
@@ -1534,8 +1580,7 @@ impl RulePlugin for PyTySubscriptRule {
             let subscripted_in_body = (i + 1..body_end).any(|k| lines[k].code.contains(&sub_pat));
 
             if used_as_obj && !subscripted_in_body {
-                for k in (body_end + 1)..else_end {
-                    let el = &lines[k];
+                for el in lines.iter().take(else_end).skip(body_end + 1) {
                     if el.code.is_empty() || el.in_multiline_str {
                         continue;
                     }
@@ -1564,8 +1609,7 @@ impl RulePlugin for PyTySubscriptRule {
         // Part B: Direct subscript of `re.match(...)[...]` / `re.search(...)[...]`
         // or `m = re.match(...)` / `v = d.get(k)` followed by `m[...]` without None guard.
         let mut nullable_vars: HashMap<String, (usize, String)> = HashMap::new();
-        for i in fn_start..fn_end {
-            let l = &lines[i];
+        for l in lines.iter().take(fn_end).skip(fn_start) {
             if l.code.is_empty() || l.in_multiline_str {
                 continue;
             }
@@ -1574,25 +1618,25 @@ impl RulePlugin for PyTySubscriptRule {
 
             // Direct inline subscript: `re.match(...)[` or `re.search(...)[`
             for pat in ["re.match(", "re.search("] {
-                if let Some(pos) = l.code.find(pat) {
-                    if let Some(close_rel) = find_matching_paren(&l.code[pos + pat.len() - 1..]) {
-                        let after = &l.code[pos + pat.len() - 1 + close_rel + 1..];
-                        if after.starts_with('[') {
-                            let snip = &l.code[pos..pos + pat.len() - 1 + close_rel + 2];
-                            let range = find_in_line_range(source, l, snip);
-                            diags.push(Diagnostic {
-                                rule_id: "PY-TY-SUBSCRIPT-001".to_string(),
-                                rule_name: "nullable-or-loop-var-subscript".to_string(),
-                                severity: Severity::Error,
-                                file_id: view.file_id,
-                                range,
-                                message: format!(
-                                    "Subscripting `{pat}...)` directly without checking for `None`."
-                                ),
-                                type_proof: None,
-                                fix: None,
-                            });
-                        }
+                if let Some(pos) = l.code.find(pat)
+                    && let Some(close_rel) = find_matching_paren(&l.code[pos + pat.len() - 1..])
+                {
+                    let after = &l.code[pos + pat.len() - 1 + close_rel + 1..];
+                    if after.starts_with('[') {
+                        let snip = &l.code[pos..pos + pat.len() - 1 + close_rel + 2];
+                        let range = find_in_line_range(source, l, snip);
+                        diags.push(Diagnostic {
+                            rule_id: "PY-TY-SUBSCRIPT-001".to_string(),
+                            rule_name: "nullable-or-loop-var-subscript".to_string(),
+                            severity: Severity::Error,
+                            file_id: view.file_id,
+                            range,
+                            message: format!(
+                                "Subscripting `{pat}...)` directly without checking for `None`."
+                            ),
+                            type_proof: None,
+                            fix: None,
+                        });
                     }
                 }
             }
@@ -1612,7 +1656,9 @@ impl RulePlugin for PyTySubscriptRule {
             for (var, (_, origin)) in &nullable_vars {
                 let sub_pat = format!("{var}[");
                 if let Some(pos) = l.code.find(&sub_pat) {
-                    let before_ok = pos == 0 || (!is_ident_byte(l.code.as_bytes()[pos - 1]) && l.code.as_bytes()[pos - 1] != b'.');
+                    let before_ok = pos == 0
+                        || (!is_ident_byte(l.code.as_bytes()[pos - 1])
+                            && l.code.as_bytes()[pos - 1] != b'.');
                     if before_ok && !is_none_guard_for(&l.code, var) {
                         let range = find_in_line_range(source, l, &sub_pat);
                         diags.push(Diagnostic {
@@ -1636,15 +1682,18 @@ impl RulePlugin for PyTySubscriptRule {
             }
 
             // Track new nullable assignments `m = re.match(...)`, `m = re.search(...)`, `v = d.get(k)` (1-arg `.get`).
-            if let Some((lhs, rhs)) = parse_simple_assign(&l.code) {
-                if is_valid_ident(&lhs) {
-                    if rhs.starts_with("re.match(") || rhs.starts_with("re.search(") {
-                        nullable_vars.insert(lhs, (l.indent, rhs.split('(').next().unwrap_or("re").to_string()));
-                    } else if is_single_arg_dict_get(&rhs) {
-                        nullable_vars.insert(lhs, (l.indent, "dict.get".to_string()));
-                    } else {
-                        nullable_vars.remove(&lhs);
-                    }
+            if let Some((lhs, rhs)) = parse_simple_assign(&l.code)
+                && is_valid_ident(&lhs)
+            {
+                if rhs.starts_with("re.match(") || rhs.starts_with("re.search(") {
+                    nullable_vars.insert(
+                        lhs,
+                        (l.indent, rhs.split('(').next().unwrap_or("re").to_string()),
+                    );
+                } else if is_single_arg_dict_get(&rhs) {
+                    nullable_vars.insert(lhs, (l.indent, "dict.get".to_string()));
+                } else {
+                    nullable_vars.remove(&lhs);
                 }
             }
         }
@@ -1752,7 +1801,10 @@ impl RulePlugin for PyFalsyZeroOrRule {
             if l.code.is_empty() || l.in_multiline_str {
                 continue;
             }
-            if l.code.starts_with("if ") || l.code.starts_with("elif ") || l.code.starts_with("while ") {
+            if l.code.starts_with("if ")
+                || l.code.starts_with("elif ")
+                || l.code.starts_with("while ")
+            {
                 continue;
             }
             // Scan all occurrences of ` or ` in this line.
@@ -1765,7 +1817,10 @@ impl RulePlugin for PyFalsyZeroOrRule {
                 let rhs_full = l.code[pos + 4..].trim_start();
 
                 // Skip divisors like `x / (self.length or 1)` where `0` would cause ZeroDivisionError.
-                if lhs_full.contains("/ (") || lhs_full.contains("/(") || lhs_full.contains("/ float(") {
+                if lhs_full.contains("/ (")
+                    || lhs_full.contains("/(")
+                    || lhs_full.contains("/ float(")
+                {
                     continue;
                 }
 
@@ -1896,8 +1951,7 @@ impl RulePlugin for PyClosurePopRule {
                 if !inner_hdr_defines_param(&inner_hdr, &kwargs_name) {
                     let pop_pat = format!("{kwargs_name}.pop(");
                     let del_pat = format!("del {kwargs_name}[");
-                    for k in (inner_hdr_end + 1)..inner_end {
-                        let il = &lines[k];
+                    for il in lines.iter().take(inner_end).skip(inner_hdr_end + 1) {
                         if il.code.is_empty() || il.in_multiline_str {
                             continue;
                         }
@@ -1905,13 +1959,14 @@ impl RulePlugin for PyClosurePopRule {
                         if line_assigns_var(&il.code, &kwargs_name) {
                             break;
                         }
-                        let matched_pat = if contains_ident_followed_by(&il.code, &kwargs_name, ".pop(") {
-                            Some(pop_pat.as_str())
-                        } else if il.code.contains(&del_pat) {
-                            Some(del_pat.as_str())
-                        } else {
-                            None
-                        };
+                        let matched_pat =
+                            if contains_ident_followed_by(&il.code, &kwargs_name, ".pop(") {
+                                Some(pop_pat.as_str())
+                            } else if il.code.contains(&del_pat) {
+                                Some(del_pat.as_str())
+                            } else {
+                                None
+                            };
                         if let Some(pat) = matched_pat {
                             let range = find_in_line_range(source, il, pat);
                             diags.push(Diagnostic {
@@ -2013,14 +2068,18 @@ impl RulePlugin for PyStdstreamNoneRule {
         let mut cur_parent = node.parent;
         while let Some(pid) = cur_parent {
             if let Some(pnode) = view.node(pid) {
-                if matches!(pnode.kind, NodeKind::FunctionDef | NodeKind::AsyncFunctionDef) {
+                if matches!(
+                    pnode.kind,
+                    NodeKind::FunctionDef | NodeKind::AsyncFunctionDef
+                ) {
                     let (ps, pe) = find_func_line_range(&lines, &pnode);
                     for pl in &lines[ps..pe.min(fn_start)] {
                         for stream in ["sys.stdout", "sys.stderr"] {
-                            if let Some((lhs, rhs)) = parse_simple_assign(&pl.code) {
-                                if lhs == stream && rhs.trim() != "None" {
-                                    enclosing_rebound.insert(stream);
-                                }
+                            if let Some((lhs, rhs)) = parse_simple_assign(&pl.code)
+                                && lhs == stream
+                                && rhs.trim() != "None"
+                            {
+                                enclosing_rebound.insert(stream);
                             }
                         }
                     }
@@ -2041,8 +2100,7 @@ impl RulePlugin for PyStdstreamNoneRule {
             let mut in_try_indent: Option<usize> = None;
             let mut skip_nested_def_indent: Option<usize> = None;
 
-            for i in (fn_start + 1)..fn_end {
-                let l = &lines[i];
+            for l in lines.iter().take(fn_end).skip(fn_start + 1) {
                 if l.code.is_empty() || l.in_multiline_str {
                     continue;
                 }
@@ -2060,20 +2118,21 @@ impl RulePlugin for PyStdstreamNoneRule {
                     continue;
                 }
 
-                if let Some(ti) = in_try_indent {
-                    if l.indent <= ti {
-                        in_try_indent = None;
-                    }
+                if let Some(ti) = in_try_indent
+                    && l.indent <= ti
+                {
+                    in_try_indent = None;
                 }
                 if l.code == "try:" {
                     in_try_indent = Some(l.indent);
                 }
 
                 // Rebinding `sys.stdout = <non-None>` guarantees it is not None afterwards.
-                if let Some((lhs, rhs)) = parse_simple_assign(&l.code) {
-                    if lhs == stream && rhs.trim() != "None" {
-                        guarded = true;
-                    }
+                if let Some((lhs, rhs)) = parse_simple_assign(&l.code)
+                    && lhs == stream
+                    && rhs.trim() != "None"
+                {
+                    guarded = true;
                 }
 
                 // Check if this line guards `stream` (e.g. `if sys.stdout is not None:`, `if sys.stdout:`, `if not isatty(sys.stdout):`).
@@ -2182,7 +2241,9 @@ mod tests {
         );
         let diags_clean = run_py_bug_hunt(clean, "pkg/parser.py");
         assert!(
-            !diags_clean.iter().any(|d| d.rule_id == "PY-OFFBYONE-INDEX-001"),
+            !diags_clean
+                .iter()
+                .any(|d| d.rule_id == "PY-OFFBYONE-INDEX-001"),
             "expected 0 PY-OFFBYONE-INDEX-001 on clean code, got {diags_clean:?}"
         );
     }
@@ -2215,7 +2276,9 @@ mod tests {
         );
         let diags_clean = run_py_bug_hunt(clean, "pkg/parser.py");
         assert!(
-            !diags_clean.iter().any(|d| d.rule_id == "PY-UNREACHABLE-ELIF-001"),
+            !diags_clean
+                .iter()
+                .any(|d| d.rule_id == "PY-UNREACHABLE-ELIF-001"),
             "expected 0 PY-UNREACHABLE-ELIF-001 on clean code, got {diags_clean:?}"
         );
     }
@@ -2229,7 +2292,10 @@ mod tests {
             "    return path.lstrip('prefix_')\n",
         );
         let diags = run_py_bug_hunt(buggy, "pkg/tz.py");
-        let count = diags.iter().filter(|d| d.rule_id == "PY-PREFIX-SLICE-001").count();
+        let count = diags
+            .iter()
+            .filter(|d| d.rule_id == "PY-PREFIX-SLICE-001")
+            .count();
         assert_eq!(count, 2, "expected 2 PY-PREFIX-SLICE-001, got {diags:?}");
 
         let clean = concat!(
@@ -2240,7 +2306,9 @@ mod tests {
         );
         let diags_clean = run_py_bug_hunt(clean, "pkg/tz.py");
         assert!(
-            !diags_clean.iter().any(|d| d.rule_id == "PY-PREFIX-SLICE-001"),
+            !diags_clean
+                .iter()
+                .any(|d| d.rule_id == "PY-PREFIX-SLICE-001"),
             "expected 0 PY-PREFIX-SLICE-001 on clean code, got {diags_clean:?}"
         );
     }
@@ -2256,7 +2324,9 @@ mod tests {
         );
         let diags = run_py_bug_hunt(buggy, "pkg/parser.py");
         assert!(
-            diags.iter().any(|d| d.rule_id == "PY-POST-ASSIGN-ASSERT-001"),
+            diags
+                .iter()
+                .any(|d| d.rule_id == "PY-POST-ASSIGN-ASSERT-001"),
             "expected PY-POST-ASSIGN-ASSERT-001, got {diags:?}"
         );
 
@@ -2269,7 +2339,9 @@ mod tests {
         );
         let diags_clean = run_py_bug_hunt(clean, "pkg/parser.py");
         assert!(
-            !diags_clean.iter().any(|d| d.rule_id == "PY-POST-ASSIGN-ASSERT-001"),
+            !diags_clean
+                .iter()
+                .any(|d| d.rule_id == "PY-POST-ASSIGN-ASSERT-001"),
             "expected 0 PY-POST-ASSIGN-ASSERT-001 on clean code, got {diags_clean:?}"
         );
     }
@@ -2374,7 +2446,9 @@ mod tests {
         );
         let diags_clean = run_py_bug_hunt(clean_re, "pkg/parse.py");
         assert!(
-            !diags_clean.iter().any(|d| d.rule_id == "PY-TY-SUBSCRIPT-001"),
+            !diags_clean
+                .iter()
+                .any(|d| d.rule_id == "PY-TY-SUBSCRIPT-001"),
             "expected 0 PY-TY-SUBSCRIPT-001 on guarded re.match, got {diags_clean:?}"
         );
     }
@@ -2401,7 +2475,9 @@ mod tests {
         );
         let diags_clean = run_py_bug_hunt(clean, "pkg/rrule.py");
         assert!(
-            !diags_clean.iter().any(|d| d.rule_id == "PY-FALSY-ZERO-OR-001"),
+            !diags_clean
+                .iter()
+                .any(|d| d.rule_id == "PY-FALSY-ZERO-OR-001"),
             "expected 0 PY-FALSY-ZERO-OR-001 on clean code, got {diags_clean:?}"
         );
     }
@@ -2431,7 +2507,9 @@ mod tests {
         );
         let diags_clean = run_py_bug_hunt(clean, "pkg/decorators.py");
         assert!(
-            !diags_clean.iter().any(|d| d.rule_id == "PY-CLOSURE-POP-001"),
+            !diags_clean
+                .iter()
+                .any(|d| d.rule_id == "PY-CLOSURE-POP-001"),
             "expected 0 PY-CLOSURE-POP-001 on clean code, got {diags_clean:?}"
         );
     }
@@ -2446,7 +2524,10 @@ mod tests {
             "    os._exit(code)\n",
         );
         let diags = run_py_bug_hunt(buggy, "pkg/core.py");
-        let count = diags.iter().filter(|d| d.rule_id == "PY-STDSTREAM-NONE-001").count();
+        let count = diags
+            .iter()
+            .filter(|d| d.rule_id == "PY-STDSTREAM-NONE-001")
+            .count();
         assert_eq!(count, 2, "expected 2 PY-STDSTREAM-NONE-001, got {diags:?}");
 
         let clean = concat!(
@@ -2460,7 +2541,9 @@ mod tests {
         );
         let diags_clean = run_py_bug_hunt(clean, "pkg/core.py");
         assert!(
-            !diags_clean.iter().any(|d| d.rule_id == "PY-STDSTREAM-NONE-001"),
+            !diags_clean
+                .iter()
+                .any(|d| d.rule_id == "PY-STDSTREAM-NONE-001"),
             "expected 0 PY-STDSTREAM-NONE-001 on guarded code, got {diags_clean:?}"
         );
     }

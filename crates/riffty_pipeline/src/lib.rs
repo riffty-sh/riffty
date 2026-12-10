@@ -530,8 +530,10 @@ impl<'a> RifftyEngine<'a> {
                     let tree = match self.parser.parse(wf.file_id, &wf.source) {
                         Ok(tree) => tree,
                         Err(err) => {
-                            latest_diagnostics
-                                .insert(wf.file_id, vec![make_parse_error_diagnostic(wf.file_id, &err)]);
+                            latest_diagnostics.insert(
+                                wf.file_id,
+                                vec![make_parse_error_diagnostic(wf.file_id, &err)],
+                            );
                             continue;
                         }
                     };
@@ -1565,7 +1567,10 @@ mod tests {
         let orch_bad = out.files.iter().find(|r| r.file_id == FileId(1)).unwrap();
         assert_eq!(orch_bad.remaining_diagnostics.len(), 1);
         assert_eq!(orch_bad.remaining_diagnostics[0].rule_id, "PARSE_ERROR");
-        assert_eq!(orch_bad.remaining_diagnostics[0].severity, Severity::Warning);
+        assert_eq!(
+            orch_bad.remaining_diagnostics[0].severity,
+            Severity::Warning
+        );
 
         let orch_good = out.files.iter().find(|r| r.file_id == FileId(2)).unwrap();
         assert_eq!(orch_good.remaining_diagnostics.len(), 1);

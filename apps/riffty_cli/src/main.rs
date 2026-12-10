@@ -341,8 +341,7 @@ impl CheckProfile {
                 !matches!(id_upper.as_str(), "RFT-118" | "RFT-119")
                     && !matches!(
                         name_upper.as_str(),
-                        "WARNINGS-WARN-MISSING-STACKLEVEL"
-                            | "WARNINGS-NARROW-SKIP-FILE-PREFIXES"
+                        "WARNINGS-WARN-MISSING-STACKLEVEL" | "WARNINGS-NARROW-SKIP-FILE-PREFIXES"
                     )
             }
             Self::Security => {
@@ -1156,11 +1155,7 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
         let files = if delta_rel_paths.is_empty() {
             Vec::new()
         } else {
-            fs_adapter.load_specific_files(
-                workspace_root_dir,
-                &delta_rel_paths,
-                &all_extensions,
-            )?
+            fs_adapter.load_specific_files(workspace_root_dir, &delta_rel_paths, &all_extensions)?
         };
         (files, Some(filtered_entries))
     } else if effective_paths.len() == 1 {

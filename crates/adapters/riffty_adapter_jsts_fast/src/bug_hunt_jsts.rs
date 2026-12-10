@@ -19,7 +19,10 @@ use oxc_semantic::ScopeFlags;
 use oxc_span::GetSpan;
 use riffty_core::{Diagnostic, FileId, Language, LineIndex, Severity, TextRange};
 
-use crate::{JsTsRuleDoc, extract_string_literal, is_ident_expr, is_jsts_line_suppressed, is_static_member_call};
+use crate::{
+    JsTsRuleDoc, extract_string_literal, is_ident_expr, is_jsts_line_suppressed,
+    is_static_member_call,
+};
 
 /// Documentation metadata for all 9 RSI-P0-02 JS/TS bug-discovery rules.
 pub const BUG_HUNT_JSTS_RULE_DOCS: &[JsTsRuleDoc] = &[
@@ -33,7 +36,9 @@ pub const BUG_HUNT_JSTS_RULE_DOCS: &[JsTsRuleDoc] = &[
         rationale: "In JavaScript, `typeof null === \"object\"`. Checking `typeof x === \"object\"` without a non-null guard allows `null` through and causes `TypeError` on property access or `Object.keys(x)`.",
         bad_example: "if (typeof input === \"object\") { Object.keys(input); }",
         good_example: "if (input !== null && typeof input === \"object\") { Object.keys(input); }",
-        reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/typeof#typeof_null"),
+        reference_url: Some(
+            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/typeof#typeof_null",
+        ),
     },
     JsTsRuleDoc {
         id: "JSTS-STATIC-TZOFFSET-001",
@@ -45,7 +50,9 @@ pub const BUG_HUNT_JSTS_RULE_DOCS: &[JsTsRuleDoc] = &[
         rationale: "A system timezone offset captured once at load time freezes the current DST state and produces wrong UTC conversions for dates on the opposite side of a DST transition.",
         bad_example: "const localOffset = new Date().getTimezoneOffset();",
         good_example: "const getOffsetFor = (d) => d.getTimezoneOffset();",
-        reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Date/getTimezoneOffset"),
+        reference_url: Some(
+            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Date/getTimezoneOffset",
+        ),
     },
     JsTsRuleDoc {
         id: "JSTS-MUTATE-ARG-001",
@@ -57,7 +64,9 @@ pub const BUG_HUNT_JSTS_RULE_DOCS: &[JsTsRuleDoc] = &[
         rationale: "Array methods `.sort()`, `.reverse()`, and `.splice()` mutate their receiver in place, corrupting caller-owned arrays. Similarly, calling `.add()`/`.subtract()` repeatedly on an uncloned date/time parameter corrupts mutable instances.",
         bad_example: "static merge(intervals) { return intervals.sort((a, b) => a.s - b.s); }",
         good_example: "static merge(intervals) { return intervals.slice().sort((a, b) => a.s - b.s); }",
-        reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/toSorted"),
+        reference_url: Some(
+            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/toSorted",
+        ),
     },
     JsTsRuleDoc {
         id: "JSTS-MATHFLOOR-SIGNED-001",
@@ -69,7 +78,9 @@ pub const BUG_HUNT_JSTS_RULE_DOCS: &[JsTsRuleDoc] = &[
         rationale: "When decomposing signed milliseconds, durations, or timezone offsets into units (e.g., `Math.floor(ms / MS_PER_HOUR)`), negative values round away from zero (e.g., `-1500 / 1000` becomes `-2` instead of `-1`). Use `Math.trunc()`.",
         bad_example: "const hours = Math.floor(ms / MILLISECONDS_A_HOUR);",
         good_example: "const hours = Math.trunc(ms / MILLISECONDS_A_HOUR);",
-        reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/trunc"),
+        reference_url: Some(
+            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/trunc",
+        ),
     },
     JsTsRuleDoc {
         id: "JSTS-FALSY-ZERO-MAP-001",
@@ -81,7 +92,9 @@ pub const BUG_HUNT_JSTS_RULE_DOCS: &[JsTsRuleDoc] = &[
         rationale: "JavaScript's `||` operator treats `0` as falsy and silently substitutes `fallback`. Use nullish coalescing (`??`) or an explicit `!== undefined` check for numeric lookup tables.",
         bad_example: "const value = { year: diff / 12, month: diff }[unit] || rawMs;",
         good_example: "const value = { year: diff / 12, month: diff }[unit] ?? rawMs;",
-        reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Nullish_coalescing"),
+        reference_url: Some(
+            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Nullish_coalescing",
+        ),
     },
     JsTsRuleDoc {
         id: "JSTS-DATE-UTC-CENTURY-TRAP-001",
@@ -93,7 +106,9 @@ pub const BUG_HUNT_JSTS_RULE_DOCS: &[JsTsRuleDoc] = &[
         rationale: "ECMAScript legacy date constructors add `1900` to two-digit years `0..99`. Always follow `Date.UTC(year, ...)` / `new Date(year, ...)` with `setUTCFullYear(year)` / `setFullYear(year)` when `year` can be `< 100`.",
         bad_example: "function dayOfWeek(year, month, day) { return new Date(Date.UTC(year, month - 1, day)).getUTCDay(); }",
         good_example: "function dayOfWeek(year, month, day) { const d = new Date(Date.UTC(year, month - 1, day)); if (year >= 0 && year < 100) d.setUTCFullYear(year); return d.getUTCDay(); }",
-        reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Date/UTC"),
+        reference_url: Some(
+            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Date/UTC",
+        ),
     },
     JsTsRuleDoc {
         id: "JSTS-MUTABLE-CONST-ARRAY-LEAK-001",
@@ -105,7 +120,9 @@ pub const BUG_HUNT_JSTS_RULE_DOCS: &[JsTsRuleDoc] = &[
         rationale: "Callers that invoke `.reverse()`, `.sort()`, or `.push()` on the returned array silently mutate shared module-level state for the entire process. Return a shallow copy (`arr.slice()` / `[...arr]`) or `Object.freeze()` the array.",
         bad_example: "const MONTHS = [\"Jan\", \"Feb\"];\nexport function months() { return MONTHS; }",
         good_example: "const MONTHS = [\"Jan\", \"Feb\"];\nexport function months() { return MONTHS.slice(); }",
-        reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/freeze"),
+        reference_url: Some(
+            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/freeze",
+        ),
     },
     JsTsRuleDoc {
         id: "JSTS-DOMAIN-CTOR-FINITE-001",
@@ -117,7 +134,9 @@ pub const BUG_HUNT_JSTS_RULE_DOCS: &[JsTsRuleDoc] = &[
         rationale: "`typeof x === \"number\"` is `true` for `NaN`, `Infinity`, and `-Infinity`, and range comparisons (`x < -MAX || x > MAX`) evaluate to `false` for `NaN`. Guard numeric domain constructors with `Number.isFinite(x)`.",
         bad_example: "static fromSeconds(seconds) { if (typeof seconds !== \"number\") throw new Error(); return new DateTime(seconds * 1000); }",
         good_example: "static fromSeconds(seconds) { if (!Number.isFinite(seconds)) throw new Error(); return new DateTime(seconds * 1000); }",
-        reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Number/isFinite"),
+        reference_url: Some(
+            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Number/isFinite",
+        ),
     },
     JsTsRuleDoc {
         id: "JSTS-UNROUNDED-MOD-FORMAT-001",
@@ -129,7 +148,9 @@ pub const BUG_HUNT_JSTS_RULE_DOCS: &[JsTsRuleDoc] = &[
         rationale: "When formatting offsets, seconds, or milliseconds with `% 60` or `% 1000`, fractional or negative inputs produce unrounded floating-point strings when interpolated or zero-padded. Round or truncate (`Math.round`/`Math.trunc`/`Math.floor`) before formatting.",
         bad_example: "const minutes = Math.abs(offset % 60); return `${padStart(minutes, 2)}`;",
         good_example: "const minutes = Math.floor(Math.abs(offset % 60)); return `${padStart(minutes, 2)}`;",
-        reference_url: Some("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Remainder"),
+        reference_url: Some(
+            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Remainder",
+        ),
     },
 ];
 
@@ -238,7 +259,9 @@ fn collect_var_decl_bindings(
         };
         let init = init.without_parentheses();
         let name = id.name.as_str().to_string();
-        if decl.kind == VariableDeclarationKind::Const && matches!(init, Expression::ArrayExpression(_)) {
+        if decl.kind == VariableDeclarationKind::Const
+            && matches!(init, Expression::ArrayExpression(_))
+        {
             const_arrays.insert(name.clone());
         }
         if expr_is_numeric_zero_map(init) {
@@ -258,10 +281,10 @@ fn expr_is_numeric_zero_map(expr: &Expression<'_>) -> bool {
                     ObjectPropertyKind::SpreadProperty(_) => false,
                 })
         }
-        Expression::ArrayExpression(arr) => arr.elements.iter().any(|el| {
-            el.as_expression()
-                .is_some_and(is_numeric_zero_literal)
-        }),
+        Expression::ArrayExpression(arr) => arr
+            .elements
+            .iter()
+            .any(|el| el.as_expression().is_some_and(is_numeric_zero_literal)),
         _ => false,
     }
 }
@@ -426,12 +449,16 @@ impl<'a> BugHuntVisitor<'a> {
         }
 
         let prev_exp = self.in_exported_api;
-        self.in_exported_api = self.in_exported_class
-            && name.as_deref().is_none_or(|n| !n.starts_with('_'));
+        self.in_exported_api =
+            self.in_exported_class && name.as_deref().is_none_or(|n| !n.starts_with('_'));
         self.analyze_function_like(
             name.as_deref(),
             &method.value.params,
-            method.value.body.as_deref().map(|b| b.statements.as_slice()),
+            method
+                .value
+                .body
+                .as_deref()
+                .map(|b| b.statements.as_slice()),
             false,
             false,
         );
@@ -491,7 +518,11 @@ impl<'a> BugHuntVisitor<'a> {
         self.func_depth -= 1;
     }
 
-    fn analyze_arrow(&mut self, arrow: &ArrowFunctionExpression<'a>, is_plugin_factory_candidate: bool) {
+    fn analyze_arrow(
+        &mut self,
+        arrow: &ArrowFunctionExpression<'a>,
+        is_plugin_factory_candidate: bool,
+    ) {
         match &arrow.body {
             ArrowFunctionBody::FunctionBody(body) => {
                 self.analyze_function_like(
@@ -686,7 +717,11 @@ impl<'a> BugHuntVisitor<'a> {
     // -------------------------------------------------------------------------
     // Rule 2: JSTS-STATIC-TZOFFSET-001
     // -------------------------------------------------------------------------
-    fn check_static_tzoffset_var_decl(&mut self, decl: &VariableDeclaration<'a>, is_module_top: bool) {
+    fn check_static_tzoffset_var_decl(
+        &mut self,
+        decl: &VariableDeclaration<'a>,
+        is_module_top: bool,
+    ) {
         for d in &decl.declarations {
             let Some(init) = &d.init else {
                 continue;
@@ -750,12 +785,23 @@ impl<'a> BugHuntVisitor<'a> {
                 {
                     let obj_name = obj_id.name.as_str();
                     let method = mem.property.name.as_str();
-                    if self.params.contains(obj_name) && !self.reassigned_to_fresh.contains(obj_name) {
+                    if self.params.contains(obj_name)
+                        && !self.reassigned_to_fresh.contains(obj_name)
+                    {
                         let range = TextRange::new(it.span.start, it.span.end);
                         match method {
-                            "sort" => self.array_mutations.push((obj_name.to_string(), "sort", range)),
-                            "reverse" => self.array_mutations.push((obj_name.to_string(), "reverse", range)),
-                            "splice" => self.array_mutations.push((obj_name.to_string(), "splice", range)),
+                            "sort" => {
+                                self.array_mutations
+                                    .push((obj_name.to_string(), "sort", range))
+                            }
+                            "reverse" => {
+                                self.array_mutations
+                                    .push((obj_name.to_string(), "reverse", range))
+                            }
+                            "splice" => {
+                                self.array_mutations
+                                    .push((obj_name.to_string(), "splice", range))
+                            }
                             "add" | "subtract" => {
                                 self.add_sub_calls
                                     .entry(obj_name.to_string())
@@ -947,9 +993,7 @@ impl<'a> BugHuntVisitor<'a> {
                                     ObjectPropertyKind::SpreadProperty(_) => false,
                                 })
                         }
-                        Expression::Identifier(id) => {
-                            self.numeric_maps.contains(id.name.as_str())
-                        }
+                        Expression::Identifier(id) => self.numeric_maps.contains(id.name.as_str()),
                         _ => false,
                     };
                     if is_inline_numeric_map {
@@ -1119,7 +1163,14 @@ impl<'a> BugHuntVisitor<'a> {
         let param_name = id.name.as_str();
         let is_domain_numeric_param = matches!(
             param_name,
-            "milliseconds" | "millis" | "seconds" | "secs" | "offset" | "timestamp" | "unix" | "epoch"
+            "milliseconds"
+                | "millis"
+                | "seconds"
+                | "secs"
+                | "offset"
+                | "timestamp"
+                | "unix"
+                | "epoch"
         );
         if !is_domain_numeric_param {
             return;
@@ -1185,7 +1236,10 @@ impl<'a> BugHuntVisitor<'a> {
                         "padStart" | "pad" | "zeroPad" | "String" | "format"
                     ),
                     Expression::StaticMemberExpression(mem) => {
-                        matches!(mem.property.name.as_str(), "padStart" | "toString" | "toFixed")
+                        matches!(
+                            mem.property.name.as_str(),
+                            "padStart" | "toString" | "toFixed"
+                        )
                     }
                     _ => false,
                 };
@@ -1197,7 +1251,8 @@ impl<'a> BugHuntVisitor<'a> {
                             {
                                 self.reported.insert(id.name.as_str().to_string());
                             } else if is_unrounded_modulo_expr(expr) {
-                                self.direct_hits.push(TextRange::new(expr.span().start, expr.span().end));
+                                self.direct_hits
+                                    .push(TextRange::new(expr.span().start, expr.span().end));
                             }
                         }
                     }
@@ -1212,7 +1267,8 @@ impl<'a> BugHuntVisitor<'a> {
                     {
                         self.reported.insert(id.name.as_str().to_string());
                     } else if is_unrounded_modulo_expr(expr) {
-                        self.direct_hits.push(TextRange::new(expr.span().start, expr.span().end));
+                        self.direct_hits
+                            .push(TextRange::new(expr.span().start, expr.span().end));
                     }
                 }
                 walk::walk_template_literal(self, it);
@@ -1420,8 +1476,9 @@ fn collect_truthy_or_non_null_vars(expr: &Expression<'_>, out: &mut HashSet<Stri
         Expression::CallExpression(call)
             if is_ident_expr(&call.callee, "Boolean") && call.arguments.len() == 1 =>
         {
-            if let Some(Expression::Identifier(id)) =
-                call.arguments[0].as_expression().map(Expression::without_parentheses)
+            if let Some(Expression::Identifier(id)) = call.arguments[0]
+                .as_expression()
+                .map(Expression::without_parentheses)
             {
                 out.insert(id.name.as_str().to_string());
             }
@@ -1519,13 +1576,7 @@ fn expr_mentions_duration_or_offset(expr: &Expression<'_>) -> bool {
             let low = it.name.as_str().to_ascii_lowercase();
             if matches!(
                 low.as_str(),
-                "ms" | "$ms"
-                    | "millis"
-                    | "milliseconds"
-                    | "duration"
-                    | "offset"
-                    | "diff"
-                    | "delta"
+                "ms" | "$ms" | "millis" | "milliseconds" | "duration" | "offset" | "diff" | "delta"
             ) {
                 *self.0 = true;
             }
@@ -1622,7 +1673,10 @@ fn stmts_guard_finite_or_nan(stmts: &[Statement<'_>]) -> bool {
         fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
             match it.callee.without_parentheses() {
                 Expression::Identifier(id)
-                    if matches!(id.name.as_str(), "isFinite" | "isNaN" | "isInteger" | "asNumber") =>
+                    if matches!(
+                        id.name.as_str(),
+                        "isFinite" | "isNaN" | "isInteger" | "asNumber"
+                    ) =>
                 {
                     self.0 = true;
                     return;
@@ -1699,14 +1753,16 @@ mod tests {
     #[test]
     fn rule_1_typeof_null_positive_and_negative() {
         // Positive: unguarded typeof === "object"
-        let bad1 = "export function f(c) { const cfg = typeof c === 'object' ? c : {}; return cfg; }\n";
+        let bad1 =
+            "export function f(c) { const cfg = typeof c === 'object' ? c : {}; return cfg; }\n";
         assert!(rules_in("src/index.js", bad1).contains(&"JSTS-TYPEOF-NULL-001".to_string()));
 
         let bad2 = "export function f(input) { if (typeof input === 'object') { return Object.keys(input); } }\n";
         assert!(rules_in("src/duration.js", bad2).contains(&"JSTS-TYPEOF-NULL-001".to_string()));
 
         // Negative: guarded with &&, !== null, or prior else-if null check
-        let good1 = "export function f(x) { if (x && typeof x === 'object') { return Object.keys(x); } }\n";
+        let good1 =
+            "export function f(x) { if (x && typeof x === 'object') { return Object.keys(x); } }\n";
         assert!(!rules_in("src/index.js", good1).contains(&"JSTS-TYPEOF-NULL-001".to_string()));
 
         let good2 = "export function f(x) { if (x === null) return {}; else if (typeof x === 'object') return x; }\n";
@@ -1722,7 +1778,10 @@ mod tests {
         assert!(rules_in("src/utc.js", bad_top).contains(&"JSTS-STATIC-TZOFFSET-001".to_string()));
 
         let bad_plugin = "export default (o, c, d) => {\n  const localOffset = (new Date()).getTimezoneOffset();\n  d.utc = () => localOffset;\n};\n";
-        assert!(rules_in("src/plugin/utc/index.js", bad_plugin).contains(&"JSTS-STATIC-TZOFFSET-001".to_string()));
+        assert!(
+            rules_in("src/plugin/utc/index.js", bad_plugin)
+                .contains(&"JSTS-STATIC-TZOFFSET-001".to_string())
+        );
 
         // Negative: per-timestamp Date(ts).getTimezoneOffset()
         let good = "export function offset(ts) { return -new Date(ts).getTimezoneOffset(); }\n";
@@ -1749,17 +1808,27 @@ mod tests {
     #[test]
     fn rule_4_math_floor_signed_positive_and_negative() {
         let bad = "export function parse($ms) { return Math.floor($ms / MILLISECONDS_A_HOUR); }\n";
-        assert!(rules_in("src/duration.js", bad).contains(&"JSTS-MATHFLOOR-SIGNED-001".to_string()));
+        assert!(
+            rules_in("src/duration.js", bad).contains(&"JSTS-MATHFLOOR-SIGNED-001".to_string())
+        );
 
         // Negative: Math.abs or Math.trunc or Unix epoch timestamp
-        let good1 = "export function parse($ms) { return Math.trunc($ms / MILLISECONDS_A_HOUR); }\n";
-        assert!(!rules_in("src/duration.js", good1).contains(&"JSTS-MATHFLOOR-SIGNED-001".to_string()));
+        let good1 =
+            "export function parse($ms) { return Math.trunc($ms / MILLISECONDS_A_HOUR); }\n";
+        assert!(
+            !rules_in("src/duration.js", good1).contains(&"JSTS-MATHFLOOR-SIGNED-001".to_string())
+        );
 
         let good2 = "export function unix() { return Math.floor(this.valueOf() / 1000); }\n";
-        assert!(!rules_in("src/index.js", good2).contains(&"JSTS-MATHFLOOR-SIGNED-001".to_string()));
+        assert!(
+            !rules_in("src/index.js", good2).contains(&"JSTS-MATHFLOOR-SIGNED-001".to_string())
+        );
 
-        let good3 = "export function pad(neg) { const ms = Math.abs(neg); return Math.floor(ms / 60); }\n";
-        assert!(!rules_in("src/utils.js", good3).contains(&"JSTS-MATHFLOOR-SIGNED-001".to_string()));
+        let good3 =
+            "export function pad(neg) { const ms = Math.abs(neg); return Math.floor(ms / 60); }\n";
+        assert!(
+            !rules_in("src/utils.js", good3).contains(&"JSTS-MATHFLOOR-SIGNED-001".to_string())
+        );
 
         assert!(rules_in("test/duration.test.js", bad).is_empty());
     }
@@ -1785,14 +1854,21 @@ mod tests {
     #[test]
     fn rule_6_date_utc_century_positive_and_negative() {
         let bad = "export function dayOfWeek(year, month, day) { return new Date(Date.UTC(year, month - 1, day)).getUTCDay(); }\n";
-        assert!(rules_in("src/conversions.js", bad).contains(&"JSTS-DATE-UTC-CENTURY-TRAP-001".to_string()));
+        assert!(
+            rules_in("src/conversions.js", bad)
+                .contains(&"JSTS-DATE-UTC-CENTURY-TRAP-001".to_string())
+        );
 
         // Negative: guarded with setUTCFullYear, or literal 4-digit year
         let good1 = "export function objToLocalTS(y, m, d) { let dt = new Date(Date.UTC(y, m - 1, d)); if (y >= 0 && y < 100) dt.setUTCFullYear(y); return +dt; }\n";
-        assert!(!rules_in("src/util.js", good1).contains(&"JSTS-DATE-UTC-CENTURY-TRAP-001".to_string()));
+        assert!(
+            !rules_in("src/util.js", good1).contains(&"JSTS-DATE-UTC-CENTURY-TRAP-001".to_string())
+        );
 
         let good2 = "export function y2k() { return Date.UTC(2000, 0, 1); }\n";
-        assert!(!rules_in("src/util.js", good2).contains(&"JSTS-DATE-UTC-CENTURY-TRAP-001".to_string()));
+        assert!(
+            !rules_in("src/util.js", good2).contains(&"JSTS-DATE-UTC-CENTURY-TRAP-001".to_string())
+        );
 
         assert!(rules_in("test/conversions.test.js", bad).is_empty());
     }
@@ -1800,14 +1876,23 @@ mod tests {
     #[test]
     fn rule_7_mutable_const_array_leak_positive_and_negative() {
         let bad = "export const monthsShort = ['Jan', 'Feb'];\nexport function months() { return monthsShort; }\n";
-        assert!(rules_in("src/english.js", bad).contains(&"JSTS-MUTABLE-CONST-ARRAY-LEAK-001".to_string()));
+        assert!(
+            rules_in("src/english.js", bad)
+                .contains(&"JSTS-MUTABLE-CONST-ARRAY-LEAK-001".to_string())
+        );
 
         // Negative: sliced or frozen
         let good1 = "export const monthsShort = ['Jan', 'Feb'];\nexport function months() { return monthsShort.slice(); }\n";
-        assert!(!rules_in("src/english.js", good1).contains(&"JSTS-MUTABLE-CONST-ARRAY-LEAK-001".to_string()));
+        assert!(
+            !rules_in("src/english.js", good1)
+                .contains(&"JSTS-MUTABLE-CONST-ARRAY-LEAK-001".to_string())
+        );
 
         let good2 = "export const monthsShort = Object.freeze(['Jan', 'Feb']);\nexport function months() { return monthsShort; }\n";
-        assert!(!rules_in("src/english.js", good2).contains(&"JSTS-MUTABLE-CONST-ARRAY-LEAK-001".to_string()));
+        assert!(
+            !rules_in("src/english.js", good2)
+                .contains(&"JSTS-MUTABLE-CONST-ARRAY-LEAK-001".to_string())
+        );
 
         assert!(rules_in("test/english.test.js", bad).is_empty());
     }
@@ -1815,11 +1900,15 @@ mod tests {
     #[test]
     fn rule_8_domain_ctor_finite_positive_and_negative() {
         let bad = "export class DateTime { static fromSeconds(seconds) { if (typeof seconds !== 'number') throw new Error(); return new DateTime(seconds * 1000); } }\n";
-        assert!(rules_in("src/datetime.js", bad).contains(&"JSTS-DOMAIN-CTOR-FINITE-001".to_string()));
+        assert!(
+            rules_in("src/datetime.js", bad).contains(&"JSTS-DOMAIN-CTOR-FINITE-001".to_string())
+        );
 
         // Negative: guarded with Number.isFinite
         let good = "export class DateTime { static fromSeconds(seconds) { if (!Number.isFinite(seconds)) throw new Error(); return new DateTime(seconds * 1000); } }\n";
-        assert!(!rules_in("src/datetime.js", good).contains(&"JSTS-DOMAIN-CTOR-FINITE-001".to_string()));
+        assert!(
+            !rules_in("src/datetime.js", good).contains(&"JSTS-DOMAIN-CTOR-FINITE-001".to_string())
+        );
 
         assert!(rules_in("test/datetime.test.js", bad).is_empty());
     }
@@ -1827,11 +1916,15 @@ mod tests {
     #[test]
     fn rule_9_unrounded_mod_format_positive_and_negative() {
         let bad = "export function formatOffset(offset) { const minutes = Math.abs(offset % 60); return `${padStart(minutes, 2)}`; }\n";
-        assert!(rules_in("src/util.js", bad).contains(&"JSTS-UNROUNDED-MOD-FORMAT-001".to_string()));
+        assert!(
+            rules_in("src/util.js", bad).contains(&"JSTS-UNROUNDED-MOD-FORMAT-001".to_string())
+        );
 
         // Negative: rounded before modulo
         let good = "export function formatOffset(offset) { const minutes = Math.abs(Math.trunc(offset) % 60); return `${padStart(minutes, 2)}`; }\n";
-        assert!(!rules_in("src/util.js", good).contains(&"JSTS-UNROUNDED-MOD-FORMAT-001".to_string()));
+        assert!(
+            !rules_in("src/util.js", good).contains(&"JSTS-UNROUNDED-MOD-FORMAT-001".to_string())
+        );
 
         assert!(rules_in("test/util.test.js", bad).is_empty());
     }

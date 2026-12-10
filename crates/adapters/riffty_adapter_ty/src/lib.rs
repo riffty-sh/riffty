@@ -959,7 +959,8 @@ impl TypeOraclePort for TyOracleAdapter {
                 register_top_level_defs(suite, &mut env, &mut snapshot);
                 walk_suite_with_ty(suite, &db, &prog_env, &model, &mut env, &mut snapshot);
 
-                let f821_diags = collect_ty_f821_diagnostics(&db, db_file, wf.file_id, &wf.source, suite);
+                let f821_diags =
+                    collect_ty_f821_diagnostics(&db, db_file, wf.file_id, &wf.source, suite);
                 if !f821_diags.is_empty() {
                     new_sem_diags.insert(wf.file_id, f821_diags);
                 }
@@ -1282,17 +1283,16 @@ fn suite_has_wildcard_import(suite: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::Try(try_stmt) => {
-                if suite_has_wildcard_import(&try_stmt.body)
+            Stmt::Try(try_stmt)
+                if (suite_has_wildcard_import(&try_stmt.body)
                     || suite_has_wildcard_import(&try_stmt.orelse)
                     || suite_has_wildcard_import(&try_stmt.finalbody)
                     || try_stmt.handlers.iter().any(|h| {
                         let ruff_python_ast::ExceptHandler::ExceptHandler(eh) = h;
                         suite_has_wildcard_import(&eh.body)
-                    })
-                {
-                    return true;
-                }
+                    })) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -1344,7 +1344,11 @@ fn collect_ty_f821_diagnostics(
         if !diag.id().is_lint_named("unresolved-reference") {
             continue;
         }
-        let Some(range) = diag.primary_span().and_then(|s| s.range()).map(to_core_range) else {
+        let Some(range) = diag
+            .primary_span()
+            .and_then(|s| s.range())
+            .map(to_core_range)
+        else {
             continue;
         };
         let line_num = line_index.line_of(range.start);
@@ -3545,10 +3549,7 @@ mod tests {
 
     #[test]
     fn rsi_p0_03_f821_detects_undefined_name_like_missing_pow_import() {
-        let src = concat!(
-            "def compute(x: int) -> int:\n",
-            "    return Pow(x, 2)\n",
-        );
+        let src = concat!("def compute(x: int) -> int:\n", "    return Pow(x, 2)\n",);
         let oracle = TyOracleAdapter::new();
         oracle.index_single_file(FileId(1), "math_bug.py", src);
 

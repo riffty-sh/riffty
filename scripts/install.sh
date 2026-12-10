@@ -11,7 +11,13 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 case "$OS" in
-  Linux)  OS_TRIPLE="unknown-linux-gnu" ;;
+  Linux)
+    if [ -f /etc/alpine-release ] || (command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl); then
+      OS_TRIPLE="unknown-linux-musl"
+    else
+      OS_TRIPLE="unknown-linux-gnu"
+    fi
+    ;;
   Darwin) OS_TRIPLE="apple-darwin" ;;
   *)
     echo "Unsupported OS: $OS" >&2
