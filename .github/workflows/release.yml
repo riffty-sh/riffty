@@ -32,13 +32,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "25"
       - name: Build & test shaded riffty-java-runner.jar and SHA-256 manifest
         run: bash plugins/riffty-java/build.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: java-sidecar-jar
           path: |
@@ -81,12 +81,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         if: matrix.musl != true
         with:
           distribution: temurin
           java-version: "25"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: java-sidecar-jar
           path: plugins/riffty-java/dist
@@ -189,7 +189,7 @@ jobs:
           Compress-Archive -Path java-staging/* -DestinationPath "dist/riffty-java-${{ matrix.target }}.zip"
           $javaHash = (Get-FileHash "dist/riffty-java-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower()
           "$javaHash  riffty-java-${{ matrix.target }}.zip" | Out-File -Encoding ascii "dist/riffty-java-${{ matrix.target }}.zip.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.target }}
           path: dist/*
@@ -200,7 +200,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist-x86_64-unknown-linux-gnu
           path: /tmp/dist
@@ -266,7 +266,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist-x86_64-unknown-linux-musl
           path: /tmp/dist
@@ -330,7 +330,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist-aarch64-apple-darwin
           path: /tmp/dist
@@ -381,7 +381,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist-x86_64-pc-windows-msvc
           path: ${{ runner.temp }}\dist
@@ -470,7 +470,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -528,9 +528,17 @@ jobs:
       - name: Build and push ghcr.io/riffty-sh/riffty
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
-          docker build -t "ghcr.io/riffty-sh/riffty:${TAG}" -t "ghcr.io/riffty-sh/riffty:latest" .
+          docker build -t "ghcr.io/riffty-sh/riffty:${TAG}" .
           docker push "ghcr.io/riffty-sh/riffty:${TAG}"
-          docker push "ghcr.io/riffty-sh/riffty:latest"
+          case "$TAG" in
+            *-rc*|*-alpha*|*-beta*)
+              echo "Prerelease tag ${TAG}: skipping :latest Docker tag push"
+              ;;
+            *)
+              docker tag "ghcr.io/riffty-sh/riffty:${TAG}" "ghcr.io/riffty-sh/riffty:latest"
+              docker push "ghcr.io/riffty-sh/riffty:latest"
+              ;;
+          esac
 
   update-homebrew-tap:
     name: Update Homebrew Tap Formula with Verified Release SHA-256 Digests
@@ -553,7 +561,7 @@ jobs:
           else
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: steps.tap_gate.outputs.enabled == 'true'
         with:
           path: artifacts
