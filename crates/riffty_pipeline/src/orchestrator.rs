@@ -119,6 +119,9 @@ impl<'a> LanguageAnalyzerPort for PythonLanguageAnalyzer<'a> {
         files: &[WorkspaceFile],
         touched: &HashMap<FileId, Vec<TextRange>>,
     ) -> Vec<(FileId, TextRange)> {
+        if files.len() <= 1 || touched.is_empty() {
+            return Vec::new();
+        }
         self.engine.oracle.index_workspace(files);
         let mut expanded = Vec::new();
         for (&fid, spans) in touched {

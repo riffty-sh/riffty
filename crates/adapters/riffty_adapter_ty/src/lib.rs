@@ -405,7 +405,44 @@ pub struct TyOracleAdapter {
     reexports: RwLock<HashMap<String, String>>,
     unique_short_classes: RwLock<HashMap<String, String>>,
     semantic_diagnostics: Arc<RwLock<HashMap<FileId, Vec<Diagnostic>>>>,
+    last_workspace_fingerprint: RwLock<Option<(usize, u64, u64)>>,
     venv_path: Option<PathBuf>,
+}
+
+/// Computes a fast deterministic 128-bit content fingerprint over `files` so repeated
+/// `index_workspace` calls on identical file sets (e.g., `reverse_dependents` followed
+/// immediately by `analyze_pass` in `--diff` mode) are O(1) memoized while auto-invalidating
+/// whenever any file is added, removed, renamed, or edited (e.g., during `--fix`).
+fn workspace_files_fingerprint(files: &[WorkspaceFile]) -> (usize, u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for wf in files {
+        for b in wf.file_id.0.to_le_bytes() {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            h2 = h2
+                .rotate_left(7)
+                .wrapping_add(u64::from(b))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        for &b in wf.relative_path.as_bytes() {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            h2 = h2.rotate_left(5).wrapping_add(u64::from(b));
+        }
+        h1 = (h1 ^ (wf.source.len() as u64)).wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (wf.source.len() as u64);
+        for chunk in wf.source.as_bytes().chunks(8) {
+            let mut word = 0u64;
+            for (i, &b) in chunk.iter().enumerate() {
+                word |= u64::from(b) << (i * 8);
+            }
+            h1 = (h1 ^ word).wrapping_mul(0x0100_0000_01b3);
+            h2 = h2
+                .rotate_left(13)
+                .wrapping_add(word)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    (files.len(), h1, h2)
 }
 
 /// `RulePlugin` backed by `TyOracleAdapter`'s `TySemanticDb::check_file` pass, emitting
@@ -674,6 +711,15 @@ struct ScopeEnv {
 
 impl TypeOraclePort for TyOracleAdapter {
     fn index_workspace(&self, files: &[WorkspaceFile]) {
+        let fingerprint = workspace_files_fingerprint(files);
+        if self
+            .last_workspace_fingerprint
+            .read()
+            .expect("TyOracleAdapter fingerprint lock")
+            .is_some_and(|prev| prev == fingerprint)
+        {
+            return;
+        }
         let (canonical_mods, extra_roots) = compute_canonical_module_map(files);
         let db =
             RifftySalsaDb::from_workspace_files(files, &extra_roots, self.venv_path.as_deref());
@@ -994,6 +1040,10 @@ impl TypeOraclePort for TyOracleAdapter {
             .unique_short_classes
             .write()
             .expect("TyOracleAdapter shorts lock") = unique_shorts;
+        *self
+            .last_workspace_fingerprint
+            .write()
+            .expect("TyOracleAdapter fingerprint lock") = Some(fingerprint);
     }
 
     fn type_of(&self, file_id: FileId, range: TextRange) -> CanonicalType {
@@ -2483,12 +2533,25 @@ fn walk_expr_impl<'db>(
     snapshot: &mut FileSemanticSnapshot,
 ) -> CanonicalType {
     let range = to_core_range(expr.range());
-    let salsa_hint = ty_ctx
-        .and_then(|ctx| ExprRef::from(expr).inferred_type(ctx.model))
-        .map(|t| {
-            let ctx = ty_ctx.expect("checked Some");
-            convert_salsa_ty_type(t, ctx.db, ctx.prog_env)
-        });
+    // Trivial literals have exact syntactic types; skip redundant Salsa `inferred_type` queries.
+    let is_trivial_literal = matches!(
+        expr,
+        Expr::NoneLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+    );
+    let salsa_hint = if is_trivial_literal {
+        None
+    } else {
+        ty_ctx
+            .and_then(|ctx| ExprRef::from(expr).inferred_type(ctx.model))
+            .map(|t| {
+                let ctx = ty_ctx.expect("checked Some");
+                convert_salsa_ty_type(t, ctx.db, ctx.prog_env)
+            })
+    };
 
     let (mut ty, purity, mut nullability) = match expr {
         Expr::NoneLiteral(_) => (CanonicalType::NoneType, Purity::Pure, TriState::Yes),

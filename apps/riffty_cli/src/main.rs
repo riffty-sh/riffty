@@ -417,6 +417,36 @@ impl CheckProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ConfidenceLevel {
+    /// Emit all diagnostics including heuristic defensive smells (default)
+    All,
+    /// Emit only high-confidence deterministic bugs (suppresses heuristic Warning/Info smells)
+    High,
+}
+
+impl ConfidenceLevel {
+    fn diagnostic_tier(diag: &riffty_core::Diagnostic) -> &'static str {
+        let id_upper = diag.rule_id.to_ascii_uppercase();
+        if matches!(
+            id_upper.as_str(),
+            "PARSE_ERROR" | "F821" | "RFT-004" | "RFT-015" | "RFT-301"
+        ) || diag.severity == Severity::Error
+        {
+            "high"
+        } else {
+            "medium"
+        }
+    }
+
+    fn allows_diagnostic(self, diag: &riffty_core::Diagnostic) -> bool {
+        match self {
+            Self::All => true,
+            Self::High => Self::diagnostic_tier(diag) == "high",
+        }
+    }
+}
+
 #[derive(Debug, clap::Args)]
 struct CheckArgs {
     /// Target file(s) or workspace director(y/ies) (Python, JS/TS, Java; defaults to `.`)
@@ -480,6 +510,15 @@ struct CheckArgs {
         help_heading = "Rules & Profiles"
     )]
     profile: CheckProfile,
+
+    /// Diagnostic confidence tier (`all`, `high`) — `high` suppresses heuristic defensive smells
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = ConfidenceLevel::All,
+        help_heading = "Rules & Profiles"
+    )]
+    confidence: ConfidenceLevel,
 
     /// Refaster declarative YAML ruleset file(s), directories, or SQLite DB (repeatable)
     #[arg(
@@ -599,6 +638,8 @@ pub(crate) struct JsonDiagnosticEntry {
     rule_id: String,
     rule_name: String,
     severity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence: Option<String>,
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     applicability: Option<String>,
@@ -1394,11 +1435,13 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
         }
     }
 
-    // Apply `--profile` filter across all languages' diagnostics.
-    if args.profile != CheckProfile::All {
+    // Apply `--profile` and `--confidence` filters across all languages' diagnostics.
+    if args.profile != CheckProfile::All || args.confidence != ConfidenceLevel::All {
         for res in &mut run_output.files {
-            res.remaining_diagnostics
-                .retain(|d| args.profile.allows_rule(&d.rule_id, &d.rule_name));
+            res.remaining_diagnostics.retain(|d| {
+                args.profile.allows_rule(&d.rule_id, &d.rule_name)
+                    && args.confidence.allows_diagnostic(d)
+            });
         }
     }
 
@@ -1525,6 +1568,7 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
                 rule_id: diag.rule_id.clone(),
                 rule_name: diag.rule_name.clone(),
                 severity: diag.severity.as_upper_str().to_string(),
+                confidence: Some(ConfidenceLevel::diagnostic_tier(diag).to_string()),
                 message: diag.message.clone(),
                 applicability,
                 suggested_action,

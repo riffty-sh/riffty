@@ -397,6 +397,33 @@ fn find_func_line_range(lines: &[PyLine], node: &CanonicalNode<'_>) -> (usize, u
     (first, last.min(lines.len()))
 }
 
+/// Scans `view.source()` into `PyLine`s ONCE per file and invokes `f` for every
+/// `FunctionDef` / `AsyncFunctionDef` node, preventing O(F * L) re-scanning on
+/// large class-heavy modules (e.g. `xarray/core/dataarray.py`).
+fn eval_over_functions<F>(view: &AnalysisView<'_>, mut f: F) -> Vec<Diagnostic>
+where
+    F: FnMut(&CanonicalNode<'_>, &[PyLine], usize, usize, &mut Vec<Diagnostic>),
+{
+    if is_test_file(view.file_path) {
+        return Vec::new();
+    }
+    let lines = scan_python_lines(view.source());
+    let mut diags = Vec::new();
+    for node in view.tree.iter_nodes() {
+        if !matches!(
+            node.kind,
+            NodeKind::FunctionDef | NodeKind::AsyncFunctionDef
+        ) {
+            continue;
+        }
+        let (fn_start, fn_end) = find_func_line_range(&lines, &node);
+        if fn_start < fn_end {
+            f(&node, &lines, fn_start, fn_end, &mut diags);
+        }
+    }
+    diags
+}
+
 // ============================================================================
 // 1. PY-OFFBYONE-INDEX-001
 // ============================================================================
@@ -412,89 +439,82 @@ impl RulePlugin for PyOffByOneIndexRule {
     }
 
     fn target_node_kinds(&self) -> &[NodeKind] {
-        const TARGETS: &[NodeKind] = &[NodeKind::FunctionDef, NodeKind::AsyncFunctionDef];
+        const TARGETS: &[NodeKind] = &[NodeKind::Module];
         TARGETS
     }
 
-    fn evaluate(&self, node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
-        if is_test_file(view.file_path) {
-            return Vec::new();
-        }
+    fn evaluate(&self, _node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
         let source = view.source();
-        let lines = scan_python_lines(source);
-        let (fn_start, fn_end) = find_func_line_range(&lines, node);
-        if fn_start >= fn_end {
-            return Vec::new();
-        }
-
-        // Collect `len_var = len(seq)` aliases inside this function.
-        let mut len_aliases: HashMap<String, String> = HashMap::new();
-        for l in &lines[fn_start..fn_end] {
-            if let Some((lhs, rhs)) = parse_simple_len_assign(&l.code) {
-                len_aliases.insert(lhs, rhs);
-            }
-        }
-
-        let mut diags = Vec::new();
-        let mut idx = fn_start;
-        while idx < fn_end {
-            let line = &lines[idx];
-            if !(line.code.starts_with("if ") || line.code.starts_with("elif ")) {
-                idx += 1;
-                continue;
-            }
-            let header_indent = line.indent;
-            let (header, header_end_idx) = join_header_lines(&lines, idx);
-            let cond = header
-                .trim_start_matches("elif ")
-                .trim_start_matches("if ")
-                .trim_end_matches(':')
-                .trim();
-
-            let guards = extract_lt_len_guards(cond, &len_aliases);
-            if guards.is_empty() {
-                idx = header_end_idx + 1;
-                continue;
+        eval_over_functions(view, |_node, lines, fn_start, fn_end, diags| {
+            // Collect `len_var = len(seq)` aliases inside this function.
+            let mut len_aliases: HashMap<String, String> = HashMap::new();
+            for l in &lines[fn_start..fn_end] {
+                if let Some((lhs, rhs)) = parse_simple_len_assign(&l.code) {
+                    len_aliases.insert(lhs, rhs);
+                }
             }
 
-            let body_end = block_end_idx(&lines, header_end_idx, header_indent).min(fn_end);
-            for (idx_var, seq_var, limit_expr) in &guards {
-                // If condition itself already guards `idx + 1 < limit` or `idx + 2 < limit`, skip.
-                if cond_has_plus_guard(cond, idx_var, limit_expr) {
+            let mut idx = fn_start;
+            while idx < fn_end {
+                let line = &lines[idx];
+                if !(line.code.starts_with("if ") || line.code.starts_with("elif ")) {
+                    idx += 1;
+                    continue;
+                }
+                let header_indent = line.indent;
+                let (header, header_end_idx) = join_header_lines(lines, idx);
+                let cond = header
+                    .trim_start_matches("elif ")
+                    .trim_start_matches("if ")
+                    .trim_end_matches(':')
+                    .trim();
+
+                let guards = extract_lt_len_guards(cond, &len_aliases);
+                if guards.is_empty() {
+                    idx = header_end_idx + 1;
                     continue;
                 }
 
-                // Scan the direct body of this `if`/`elif`.
-                let mut guarded_until_indent: Option<usize> = None;
-                for j in (header_end_idx + 1)..body_end {
-                    let bl = &lines[j];
-                    if bl.code.is_empty() || bl.in_multiline_str {
+                let body_end = block_end_idx(lines, header_end_idx, header_indent).min(fn_end);
+                for (idx_var, seq_var, limit_expr) in &guards {
+                    // If condition itself already guards `idx + 1 < limit` or `idx + 2 < limit`, skip.
+                    if cond_has_plus_guard(cond, idx_var, limit_expr) {
                         continue;
                     }
-                    if let Some(g_indent) = guarded_until_indent {
-                        if bl.indent <= g_indent {
-                            guarded_until_indent = None;
-                        } else {
+
+                    // Scan the direct body of this `if`/`elif`.
+                    let mut guarded_until_indent: Option<usize> = None;
+                    for j in (header_end_idx + 1)..body_end {
+                        let bl = &lines[j];
+                        if bl.code.is_empty() || bl.in_multiline_str {
                             continue;
                         }
-                    }
-                    // If an inner `if`/`elif` guards `idx + 1 < limit`, skip its body.
-                    if bl.code.starts_with("if ") || bl.code.starts_with("elif ") {
-                        let (inner_hdr, _) = join_header_lines(&lines, j);
-                        if cond_has_plus_guard(&inner_hdr, idx_var, limit_expr) {
-                            guarded_until_indent = Some(bl.indent);
-                            continue;
+                        if let Some(g_indent) = guarded_until_indent {
+                            if bl.indent <= g_indent {
+                                guarded_until_indent = None;
+                            } else {
+                                continue;
+                            }
                         }
-                    }
-                    // If `idx_var` is decremented (`i -= 1`), `i + 1` may be safe.
-                    if bl.code.starts_with(&format!("{idx_var} -="))
-                        || bl.code.starts_with(&format!("{idx_var}-="))
-                    {
-                        break;
-                    }
-                    if let Some(matched_sub) = find_plus_one_subscript(&bl.code, seq_var, idx_var) {
-                        let range = find_in_line_range(source, bl, &matched_sub);
-                        diags.push(Diagnostic {
+                        // If an inner `if`/`elif` guards `idx + 1 < limit`, skip its body.
+                        if bl.code.starts_with("if ") || bl.code.starts_with("elif ") {
+                            let (inner_hdr, _) = join_header_lines(lines, j);
+                            if cond_has_plus_guard(&inner_hdr, idx_var, limit_expr) {
+                                guarded_until_indent = Some(bl.indent);
+                                continue;
+                            }
+                        }
+                        // If `idx_var` is decremented (`i -= 1`), `i + 1` may be safe.
+                        if bl.code.starts_with(&format!("{idx_var} -="))
+                            || bl.code.starts_with(&format!("{idx_var}-="))
+                        {
+                            break;
+                        }
+                        if let Some(matched_sub) =
+                            find_plus_one_subscript(&bl.code, seq_var, idx_var)
+                        {
+                            let range = find_in_line_range(source, bl, &matched_sub);
+                            diags.push(Diagnostic {
                             rule_id: "PY-OFFBYONE-INDEX-001".to_string(),
                             rule_name: "off-by-one-index".to_string(),
                             severity: Severity::Error,
@@ -506,14 +526,13 @@ impl RulePlugin for PyOffByOneIndexRule {
                             type_proof: None,
                             fix: None,
                         });
-                        break;
+                            break;
+                        }
                     }
                 }
+                idx = header_end_idx + 1;
             }
-            idx = header_end_idx + 1;
-        }
-
-        diags
+        })
     }
 }
 
@@ -650,75 +669,64 @@ impl RulePlugin for PyUnreachableElifRule {
     }
 
     fn target_node_kinds(&self) -> &[NodeKind] {
-        const TARGETS: &[NodeKind] = &[NodeKind::FunctionDef, NodeKind::AsyncFunctionDef];
+        const TARGETS: &[NodeKind] = &[NodeKind::Module];
         TARGETS
     }
 
-    fn evaluate(&self, node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
-        if is_test_file(view.file_path) {
-            return Vec::new();
-        }
-        let source = view.source();
-        let lines = scan_python_lines(source);
-        let (fn_start, fn_end) = find_func_line_range(&lines, node);
-        if fn_start >= fn_end {
-            return Vec::new();
-        }
+    fn evaluate(&self, _node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
+        eval_over_functions(view, |_node, lines, fn_start, fn_end, diags| {
+            // Track active enclosing `if var == literal:` facts by indentation level:
+            // `(indent, var, literal, mutated)`
+            let mut enclosing_eqs: Vec<(usize, String, String, bool)> = Vec::new();
+            // Track sibling `if`/`elif` conditions at each indent level for duplicate/subsumed detection.
+            let mut sibling_chains: HashMap<usize, Vec<String>> = HashMap::new();
 
-        let mut diags = Vec::new();
-
-        // Track active enclosing `if var == literal:` facts by indentation level:
-        // `(indent, var, literal, mutated)`
-        let mut enclosing_eqs: Vec<(usize, String, String, bool)> = Vec::new();
-        // Track sibling `if`/`elif` conditions at each indent level for duplicate/subsumed detection.
-        let mut sibling_chains: HashMap<usize, Vec<String>> = HashMap::new();
-
-        let mut i = fn_start;
-        while i < fn_end {
-            let l = &lines[i];
-            if l.code.is_empty() || l.in_multiline_str {
-                i += 1;
-                continue;
-            }
-            let indent = l.indent;
-
-            // Pop enclosing facts that are no longer active at this indentation.
-            enclosing_eqs.retain(|(enc_ind, _, _, _)| *enc_ind < indent);
-            // Pop sibling chains deeper than current indent.
-            sibling_chains.retain(|&ind, _| ind <= indent);
-
-            if l.code.starts_with("if ") {
-                let (header, header_end) = join_header_lines(&lines, i);
-                let cond = header
-                    .trim_start_matches("if ")
-                    .trim_end_matches(':')
-                    .trim()
-                    .to_string();
-                let norm = normalize_cond(&cond);
-                sibling_chains.insert(indent, vec![norm]);
-
-                if let Some((var, lit)) = parse_simple_var_eq_literal(&cond) {
-                    enclosing_eqs.push((indent, var, lit, false));
+            let mut i = fn_start;
+            while i < fn_end {
+                let l = &lines[i];
+                if l.code.is_empty() || l.in_multiline_str {
+                    i += 1;
+                    continue;
                 }
-                i = header_end + 1;
-                continue;
-            }
+                let indent = l.indent;
 
-            if l.code.starts_with("elif ") {
-                let (header, header_end) = join_header_lines(&lines, i);
-                let cond = header
-                    .trim_start_matches("elif ")
-                    .trim_end_matches(':')
-                    .trim()
-                    .to_string();
-                let norm = normalize_cond(&cond);
+                // Pop enclosing facts that are no longer active at this indentation.
+                enclosing_eqs.retain(|(enc_ind, _, _, _)| *enc_ind < indent);
+                // Pop sibling chains deeper than current indent.
+                sibling_chains.retain(|&ind, _| ind <= indent);
 
-                // Case A: Contradicts an active enclosing `if var == lit1:` (where `var` was not mutated).
-                let mut flagged = false;
-                if let Some((var, lit2)) = parse_simple_var_eq_literal(&cond) {
-                    for (_, enc_var, enc_lit, mutated) in &enclosing_eqs {
-                        if !*mutated && enc_var == &var && enc_lit != &lit2 {
-                            diags.push(Diagnostic {
+                if l.code.starts_with("if ") {
+                    let (header, header_end) = join_header_lines(lines, i);
+                    let cond = header
+                        .trim_start_matches("if ")
+                        .trim_end_matches(':')
+                        .trim()
+                        .to_string();
+                    let norm = normalize_cond(&cond);
+                    sibling_chains.insert(indent, vec![norm]);
+
+                    if let Some((var, lit)) = parse_simple_var_eq_literal(&cond) {
+                        enclosing_eqs.push((indent, var, lit, false));
+                    }
+                    i = header_end + 1;
+                    continue;
+                }
+
+                if l.code.starts_with("elif ") {
+                    let (header, header_end) = join_header_lines(lines, i);
+                    let cond = header
+                        .trim_start_matches("elif ")
+                        .trim_end_matches(':')
+                        .trim()
+                        .to_string();
+                    let norm = normalize_cond(&cond);
+
+                    // Case A: Contradicts an active enclosing `if var == lit1:` (where `var` was not mutated).
+                    let mut flagged = false;
+                    if let Some((var, lit2)) = parse_simple_var_eq_literal(&cond) {
+                        for (_, enc_var, enc_lit, mutated) in &enclosing_eqs {
+                            if !*mutated && enc_var == &var && enc_lit != &lit2 {
+                                diags.push(Diagnostic {
                                 rule_id: "PY-UNREACHABLE-ELIF-001".to_string(),
                                 rule_name: "unreachable-elif-branch".to_string(),
                                 severity: Severity::Error,
@@ -730,20 +738,20 @@ impl RulePlugin for PyUnreachableElifRule {
                                 type_proof: None,
                                 fix: None,
                             });
-                            flagged = true;
-                            break;
+                                flagged = true;
+                                break;
+                            }
                         }
                     }
-                }
 
-                // Case B: Duplicate or subsumed sibling `elif` in the same `if/elif` chain.
-                if !flagged
-                    && let Some(prev_conds) = sibling_chains.get(&indent)
-                    && prev_conds
-                        .iter()
-                        .any(|p| p == &norm || is_subsumed_by(&norm, p))
-                {
-                    diags.push(Diagnostic {
+                    // Case B: Duplicate or subsumed sibling `elif` in the same `if/elif` chain.
+                    if !flagged
+                        && let Some(prev_conds) = sibling_chains.get(&indent)
+                        && prev_conds
+                            .iter()
+                            .any(|p| p == &norm || is_subsumed_by(&norm, p))
+                    {
+                        diags.push(Diagnostic {
                                 rule_id: "PY-UNREACHABLE-ELIF-001".to_string(),
                                 rule_name: "unreachable-elif-branch".to_string(),
                                 severity: Severity::Error,
@@ -755,33 +763,32 @@ impl RulePlugin for PyUnreachableElifRule {
                                 type_proof: None,
                                 fix: None,
                             });
+                    }
+
+                    sibling_chains.entry(indent).or_default().push(norm);
+                    if let Some((var, lit)) = parse_simple_var_eq_literal(&cond) {
+                        enclosing_eqs.push((indent, var, lit, false));
+                    }
+                    i = header_end + 1;
+                    continue;
                 }
 
-                sibling_chains.entry(indent).or_default().push(norm);
-                if let Some((var, lit)) = parse_simple_var_eq_literal(&cond) {
-                    enclosing_eqs.push((indent, var, lit, false));
+                if l.code.starts_with("else:") || l.code.starts_with("else ") {
+                    sibling_chains.remove(&indent);
+                    i += 1;
+                    continue;
                 }
-                i = header_end + 1;
-                continue;
-            }
 
-            if l.code.starts_with("else:") || l.code.starts_with("else ") {
+                // Regular statement: clear sibling chain at this indent and mark mutated variables.
                 sibling_chains.remove(&indent);
-                i += 1;
-                continue;
-            }
-
-            // Regular statement: clear sibling chain at this indent and mark mutated variables.
-            sibling_chains.remove(&indent);
-            for (_, enc_var, _, mutated) in &mut enclosing_eqs {
-                if !*mutated && line_assigns_var(&l.code, enc_var) {
-                    *mutated = true;
+                for (_, enc_var, _, mutated) in &mut enclosing_eqs {
+                    if !*mutated && line_assigns_var(&l.code, enc_var) {
+                        *mutated = true;
+                    }
                 }
+                i += 1;
             }
-            i += 1;
-        }
-
-        diags
+        })
     }
 }
 
@@ -1078,83 +1085,72 @@ impl RulePlugin for PyPostAssignAssertRule {
     }
 
     fn target_node_kinds(&self) -> &[NodeKind] {
-        const TARGETS: &[NodeKind] = &[NodeKind::FunctionDef, NodeKind::AsyncFunctionDef];
+        const TARGETS: &[NodeKind] = &[NodeKind::Module];
         TARGETS
     }
 
-    fn evaluate(&self, node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
-        if is_test_file(view.file_path) {
-            return Vec::new();
-        }
-        let source = view.source();
-        let lines = scan_python_lines(source);
-        let (fn_start, fn_end) = find_func_line_range(&lines, node);
-        if fn_start >= fn_end {
-            return Vec::new();
-        }
+    fn evaluate(&self, _node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
+        eval_over_functions(view, |_node, lines, fn_start, fn_end, diags| {
+            for i in fn_start..fn_end {
+                let l = &lines[i];
+                if !l.code.starts_with("assert ") {
+                    continue;
+                }
+                let assert_expr = l
+                    .code
+                    .trim_start_matches("assert ")
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
 
-        let mut diags = Vec::new();
+                // Find the immediately preceding non-empty code line at the same indentation level.
+                let Some(prev_idx) = (fn_start..i)
+                    .rev()
+                    .find(|&k| !lines[k].code.is_empty() && !lines[k].in_multiline_str)
+                else {
+                    continue;
+                };
+                let prev = &lines[prev_idx];
+                if prev.indent != l.indent {
+                    continue;
+                }
 
-        for i in fn_start..fn_end {
-            let l = &lines[i];
-            if !l.code.starts_with("assert ") {
-                continue;
-            }
-            let assert_expr = l
-                .code
-                .trim_start_matches("assert ")
-                .split(',')
-                .next()
-                .unwrap_or("")
-                .trim();
-
-            // Find the immediately preceding non-empty code line at the same indentation level.
-            let Some(prev_idx) = (fn_start..i)
-                .rev()
-                .find(|&k| !lines[k].code.is_empty() && !lines[k].in_multiline_str)
-            else {
-                continue;
-            };
-            let prev = &lines[prev_idx];
-            if prev.indent != l.indent {
-                continue;
-            }
-
-            let Some((lhs, rhs)) = parse_simple_assign(&prev.code) else {
-                continue;
-            };
-
-            // Check 1: `x = len(s) - 1` (with `s.append(...)` right before) or `x = len(s)` or `x = abs(...)`,
-            // followed by `assert x == -1` or `assert x < 0`.
-            let assert_is_neg1 = assert_expr == format!("{lhs} == -1")
-                || assert_expr == format!("{lhs} < 0")
-                || assert_expr == format!("-1 == {lhs}");
-            if assert_is_neg1 {
-                let rhs_compact: String = rhs.chars().filter(|c| !c.is_whitespace()).collect();
-                let provably_non_neg = rhs_compact.starts_with("len(")
-                    && rhs_compact.ends_with(')')
-                    || rhs_compact.starts_with("abs(")
-                    || rhs.trim().parse::<i64>().is_ok_and(|v| v >= 0);
-
-                let len_minus_one_after_append = if let Some(inner) = rhs_compact
-                    .strip_prefix("len(")
-                    .and_then(|r| r.strip_suffix(")-1"))
-                {
-                    // Check if the line before `prev` appended to `inner` (so `len(inner) >= 1` -> `len(inner) - 1 >= 0`).
-                    (fn_start..prev_idx)
-                        .rev()
-                        .find(|&k| !lines[k].code.is_empty() && !lines[k].in_multiline_str)
-                        .is_some_and(|k| {
-                            lines[k].indent == prev.indent
-                                && (lines[k].code.starts_with(&format!("{inner}.append("))
-                                    || lines[k].code.starts_with(&format!("{inner}.insert(")))
-                        })
-                } else {
-                    false
+                let Some((lhs, rhs)) = parse_simple_assign(&prev.code) else {
+                    continue;
                 };
 
-                if provably_non_neg || len_minus_one_after_append {
-                    diags.push(Diagnostic {
+                // Check 1: `x = len(s) - 1` (with `s.append(...)` right before) or `x = len(s)` or `x = abs(...)`,
+                // followed by `assert x == -1` or `assert x < 0`.
+                let assert_is_neg1 = assert_expr == format!("{lhs} == -1")
+                    || assert_expr == format!("{lhs} < 0")
+                    || assert_expr == format!("-1 == {lhs}");
+                if assert_is_neg1 {
+                    let rhs_compact: String = rhs.chars().filter(|c| !c.is_whitespace()).collect();
+                    let provably_non_neg = rhs_compact.starts_with("len(")
+                        && rhs_compact.ends_with(')')
+                        || rhs_compact.starts_with("abs(")
+                        || rhs.trim().parse::<i64>().is_ok_and(|v| v >= 0);
+
+                    let len_minus_one_after_append = if let Some(inner) = rhs_compact
+                        .strip_prefix("len(")
+                        .and_then(|r| r.strip_suffix(")-1"))
+                    {
+                        // Check if the line before `prev` appended to `inner` (so `len(inner) >= 1` -> `len(inner) - 1 >= 0`).
+                        (fn_start..prev_idx)
+                            .rev()
+                            .find(|&k| !lines[k].code.is_empty() && !lines[k].in_multiline_str)
+                            .is_some_and(|k| {
+                                lines[k].indent == prev.indent
+                                    && (lines[k].code.starts_with(&format!("{inner}.append("))
+                                        || lines[k].code.starts_with(&format!("{inner}.insert(")))
+                            })
+                    } else {
+                        false
+                    };
+
+                    if provably_non_neg || len_minus_one_after_append {
+                        diags.push(Diagnostic {
                         rule_id: "PY-POST-ASSIGN-ASSERT-001".to_string(),
                         rule_name: "post-assign-assert".to_string(),
                         severity: Severity::Error,
@@ -1166,17 +1162,17 @@ impl RulePlugin for PyPostAssignAssertRule {
                         type_proof: None,
                         fix: None,
                     });
-                    continue;
+                        continue;
+                    }
                 }
-            }
 
-            // Check 2: `x = <lit1>` followed by `assert x == <lit2>` (lit1 != lit2) or `assert x is None` when lit1 != None.
-            if is_simple_literal(&rhs) {
-                if let Some((a_var, a_lit)) = parse_simple_var_eq_literal(assert_expr)
-                    && a_var == lhs
-                    && a_lit != rhs.trim()
-                {
-                    diags.push(Diagnostic {
+                // Check 2: `x = <lit1>` followed by `assert x == <lit2>` (lit1 != lit2) or `assert x is None` when lit1 != None.
+                if is_simple_literal(&rhs) {
+                    if let Some((a_var, a_lit)) = parse_simple_var_eq_literal(assert_expr)
+                        && a_var == lhs
+                        && a_lit != rhs.trim()
+                    {
+                        diags.push(Diagnostic {
                             rule_id: "PY-POST-ASSIGN-ASSERT-001".to_string(),
                             rule_name: "post-assign-assert".to_string(),
                             severity: Severity::Error,
@@ -1188,12 +1184,12 @@ impl RulePlugin for PyPostAssignAssertRule {
                             type_proof: None,
                             fix: None,
                         });
-                    continue;
-                }
-                if (assert_expr == format!("{lhs} is None") && rhs.trim() != "None")
-                    || (assert_expr == format!("{lhs} is not None") && rhs.trim() == "None")
-                {
-                    diags.push(Diagnostic {
+                        continue;
+                    }
+                    if (assert_expr == format!("{lhs} is None") && rhs.trim() != "None")
+                        || (assert_expr == format!("{lhs} is not None") && rhs.trim() == "None")
+                    {
+                        diags.push(Diagnostic {
                         rule_id: "PY-POST-ASSIGN-ASSERT-001".to_string(),
                         rule_name: "post-assign-assert".to_string(),
                         severity: Severity::Error,
@@ -1205,11 +1201,10 @@ impl RulePlugin for PyPostAssignAssertRule {
                         type_proof: None,
                         fix: None,
                     });
+                    }
                 }
             }
-        }
-
-        diags
+        })
     }
 }
 
@@ -1249,116 +1244,106 @@ impl RulePlugin for PyLockLeakRule {
     }
 
     fn target_node_kinds(&self) -> &[NodeKind] {
-        const TARGETS: &[NodeKind] = &[NodeKind::FunctionDef, NodeKind::AsyncFunctionDef];
+        const TARGETS: &[NodeKind] = &[NodeKind::Module];
         TARGETS
     }
 
-    fn evaluate(&self, node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
-        if is_test_file(view.file_path) {
-            return Vec::new();
-        }
-        // Skip `__enter__` / `__aenter__` methods implementing context managers.
-        if let Some(NodeMeta::Function(fmeta)) = view.node_meta(node.id)
-            && matches!(fmeta.name.as_str(), "__enter__" | "__aenter__" | "acquire")
-        {
-            return Vec::new();
-        }
-
-        let source = view.source();
-        let lines = scan_python_lines(source);
-        let (fn_start, fn_end) = find_func_line_range(&lines, node);
-        if fn_start >= fn_end {
-            return Vec::new();
-        }
-
-        // Collect local aliases: `acquire = self._lock.acquire`, `release = self._lock.release`
-        let mut acquire_aliases: HashSet<String> = HashSet::new();
-        let mut release_aliases: HashSet<String> = HashSet::new();
-        for l in &lines[fn_start..fn_end] {
-            if let Some((lhs, rhs)) = parse_simple_assign(&l.code) {
-                if rhs.ends_with(".acquire") {
-                    acquire_aliases.insert(lhs);
-                } else if rhs.ends_with(".release") {
-                    release_aliases.insert(lhs);
-                }
-            }
-        }
-
-        let mut diags = Vec::new();
-
-        for i in fn_start..fn_end {
-            let l = &lines[i];
-            if l.code.is_empty() || l.in_multiline_str {
-                continue;
-            }
-            if l.code.starts_with("def ")
-                || l.code.starts_with("async def ")
-                || l.code.starts_with("with ")
+    fn evaluate(&self, _node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
+        eval_over_functions(view, |node, lines, fn_start, fn_end, diags| {
+            // Skip `__enter__` / `__aenter__` methods implementing context managers.
+            if let Some(NodeMeta::Function(fmeta)) = view.node_meta(node.id)
+                && matches!(fmeta.name.as_str(), "__enter__" | "__aenter__" | "acquire")
             {
-                continue;
+                return;
             }
 
-            let is_direct_acquire = l.code.contains(".acquire(") && !l.code.starts_with("return ");
-            let is_alias_acquire = acquire_aliases
-                .iter()
-                .any(|a| l.code.starts_with(&format!("{a}(")));
-            if !is_direct_acquire && !is_alias_acquire {
-                continue;
-            }
-
-            // Look ahead in the enclosing block (starting from `i + 1`).
-            // If the next statement is `try:` whose matching `finally:` calls release, it's safe!
-            let next_non_empty =
-                (i + 1..fn_end).find(|&k| !lines[k].code.is_empty() && !lines[k].in_multiline_str);
-
-            let check_indent = if l.code.starts_with("if ") && l.code.ends_with(':') {
-                // `if lock.acquire(...):` -> check the body of this `if`
-                next_non_empty
-                    .map(|k| lines[k].indent)
-                    .unwrap_or(l.indent + 4)
-            } else {
-                l.indent
-            };
-
-            if let Some(nk) = next_non_empty
-                && lines[nk].indent == check_indent
-                && lines[nk].code == "try:"
-                && try_has_finally_release(&lines, nk, fn_end, &release_aliases)
-            {
-                continue;
-            }
-
-            // Check if there is an early exit (`break`, `return`, `yield`, `raise`, `continue`)
-            // or exception-prone code before a `release()` without `try...finally`.
-            let mut has_early_exit = false;
-            let mut found_finally_release = false;
-            for k in (i + 1)..fn_end {
-                let kl = &lines[k];
-                if kl.code.is_empty() || kl.in_multiline_str {
-                    continue;
-                }
-                if kl.indent < check_indent {
-                    break;
-                }
-                if kl.indent == check_indent && kl.code == "finally:" {
-                    let fin_end = block_end_idx(&lines, k, kl.indent).min(fn_end);
-                    if (k + 1..fin_end)
-                        .any(|m| line_calls_release(&lines[m].code, &release_aliases))
-                    {
-                        found_finally_release = true;
-                        break;
+            // Collect local aliases: `acquire = self._lock.acquire`, `release = self._lock.release`
+            let mut acquire_aliases: HashSet<String> = HashSet::new();
+            let mut release_aliases: HashSet<String> = HashSet::new();
+            for l in &lines[fn_start..fn_end] {
+                if let Some((lhs, rhs)) = parse_simple_assign(&l.code) {
+                    if rhs.ends_with(".acquire") {
+                        acquire_aliases.insert(lhs);
+                    } else if rhs.ends_with(".release") {
+                        release_aliases.insert(lhs);
                     }
                 }
-                if line_calls_release(&kl.code, &release_aliases) && kl.indent == check_indent {
-                    break;
-                }
-                if is_early_exit_stmt(&kl.code) {
-                    has_early_exit = true;
-                }
             }
 
-            if !found_finally_release && has_early_exit {
-                diags.push(Diagnostic {
+            for i in fn_start..fn_end {
+                let l = &lines[i];
+                if l.code.is_empty() || l.in_multiline_str {
+                    continue;
+                }
+                if l.code.starts_with("def ")
+                    || l.code.starts_with("async def ")
+                    || l.code.starts_with("with ")
+                {
+                    continue;
+                }
+
+                let is_direct_acquire =
+                    l.code.contains(".acquire(") && !l.code.starts_with("return ");
+                let is_alias_acquire = acquire_aliases
+                    .iter()
+                    .any(|a| l.code.starts_with(&format!("{a}(")));
+                if !is_direct_acquire && !is_alias_acquire {
+                    continue;
+                }
+
+                // Look ahead in the enclosing block (starting from `i + 1`).
+                // If the next statement is `try:` whose matching `finally:` calls release, it's safe!
+                let next_non_empty = (i + 1..fn_end)
+                    .find(|&k| !lines[k].code.is_empty() && !lines[k].in_multiline_str);
+
+                let check_indent = if l.code.starts_with("if ") && l.code.ends_with(':') {
+                    // `if lock.acquire(...):` -> check the body of this `if`
+                    next_non_empty
+                        .map(|k| lines[k].indent)
+                        .unwrap_or(l.indent + 4)
+                } else {
+                    l.indent
+                };
+
+                if let Some(nk) = next_non_empty
+                    && lines[nk].indent == check_indent
+                    && lines[nk].code == "try:"
+                    && try_has_finally_release(lines, nk, fn_end, &release_aliases)
+                {
+                    continue;
+                }
+
+                // Check if there is an early exit (`break`, `return`, `yield`, `raise`, `continue`)
+                // or exception-prone code before a `release()` without `try...finally`.
+                let mut has_early_exit = false;
+                let mut found_finally_release = false;
+                for k in (i + 1)..fn_end {
+                    let kl = &lines[k];
+                    if kl.code.is_empty() || kl.in_multiline_str {
+                        continue;
+                    }
+                    if kl.indent < check_indent {
+                        break;
+                    }
+                    if kl.indent == check_indent && kl.code == "finally:" {
+                        let fin_end = block_end_idx(lines, k, kl.indent).min(fn_end);
+                        if (k + 1..fin_end)
+                            .any(|m| line_calls_release(&lines[m].code, &release_aliases))
+                        {
+                            found_finally_release = true;
+                            break;
+                        }
+                    }
+                    if line_calls_release(&kl.code, &release_aliases) && kl.indent == check_indent {
+                        break;
+                    }
+                    if is_early_exit_stmt(&kl.code) {
+                        has_early_exit = true;
+                    }
+                }
+
+                if !found_finally_release && has_early_exit {
+                    diags.push(Diagnostic {
                     rule_id: "PY-LOCK-LEAK-001".to_string(),
                     rule_name: "lock-acquire-without-finally".to_string(),
                     severity: Severity::Error,
@@ -1368,10 +1353,9 @@ impl RulePlugin for PyLockLeakRule {
                     type_proof: None,
                     fix: None,
                 });
+                }
             }
-        }
-
-        diags
+        })
     }
 }
 
@@ -1533,62 +1517,53 @@ impl RulePlugin for PyTySubscriptRule {
     }
 
     fn target_node_kinds(&self) -> &[NodeKind] {
-        const TARGETS: &[NodeKind] = &[NodeKind::FunctionDef, NodeKind::AsyncFunctionDef];
+        const TARGETS: &[NodeKind] = &[NodeKind::Module];
         TARGETS
     }
 
-    fn evaluate(&self, node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
-        if is_test_file(view.file_path) {
-            return Vec::new();
-        }
+    fn evaluate(&self, _node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
         let source = view.source();
-        let lines = scan_python_lines(source);
-        let (fn_start, fn_end) = find_func_line_range(&lines, node);
-        if fn_start >= fn_end {
-            return Vec::new();
-        }
+        eval_over_functions(view, |_node, lines, fn_start, fn_end, diags| {
+            // Part A: `for var in iterable: ... else: ... var[...]`
+            for i in fn_start..fn_end {
+                let l = &lines[i];
+                if !l.code.starts_with("for ") || !l.code.ends_with(':') {
+                    continue;
+                }
+                let Some(in_pos) = l.code.find(" in ") else {
+                    continue;
+                };
+                let loop_var = l.code[4..in_pos].trim();
+                if !is_valid_ident(loop_var) {
+                    continue;
+                }
+                let for_indent = l.indent;
+                let body_end = block_end_idx(lines, i, for_indent).min(fn_end);
+                if body_end >= fn_end
+                    || lines[body_end].indent != for_indent
+                    || lines[body_end].code != "else:"
+                {
+                    continue;
+                }
+                let else_end = block_end_idx(lines, body_end, for_indent).min(fn_end);
 
-        let mut diags = Vec::new();
+                // Check if loop body accesses `loop_var.<attr>` and never subscripts `loop_var[`.
+                let attr_pat = format!("{loop_var}.");
+                let sub_pat = format!("{loop_var}[");
+                let used_as_obj = (i + 1..body_end).any(|k| lines[k].code.contains(&attr_pat));
+                let subscripted_in_body =
+                    (i + 1..body_end).any(|k| lines[k].code.contains(&sub_pat));
 
-        // Part A: `for var in iterable: ... else: ... var[...]`
-        for i in fn_start..fn_end {
-            let l = &lines[i];
-            if !l.code.starts_with("for ") || !l.code.ends_with(':') {
-                continue;
-            }
-            let Some(in_pos) = l.code.find(" in ") else {
-                continue;
-            };
-            let loop_var = l.code[4..in_pos].trim();
-            if !is_valid_ident(loop_var) {
-                continue;
-            }
-            let for_indent = l.indent;
-            let body_end = block_end_idx(&lines, i, for_indent).min(fn_end);
-            if body_end >= fn_end
-                || lines[body_end].indent != for_indent
-                || lines[body_end].code != "else:"
-            {
-                continue;
-            }
-            let else_end = block_end_idx(&lines, body_end, for_indent).min(fn_end);
-
-            // Check if loop body accesses `loop_var.<attr>` and never subscripts `loop_var[`.
-            let attr_pat = format!("{loop_var}.");
-            let sub_pat = format!("{loop_var}[");
-            let used_as_obj = (i + 1..body_end).any(|k| lines[k].code.contains(&attr_pat));
-            let subscripted_in_body = (i + 1..body_end).any(|k| lines[k].code.contains(&sub_pat));
-
-            if used_as_obj && !subscripted_in_body {
-                for el in lines.iter().take(else_end).skip(body_end + 1) {
-                    if el.code.is_empty() || el.in_multiline_str {
-                        continue;
-                    }
-                    if let Some(pos) = el.code.find(&sub_pat) {
-                        let before_ok = pos == 0 || !is_ident_byte(el.code.as_bytes()[pos - 1]);
-                        if before_ok {
-                            let range = find_in_line_range(source, el, &sub_pat);
-                            diags.push(Diagnostic {
+                if used_as_obj && !subscripted_in_body {
+                    for el in lines.iter().take(else_end).skip(body_end + 1) {
+                        if el.code.is_empty() || el.in_multiline_str {
+                            continue;
+                        }
+                        if let Some(pos) = el.code.find(&sub_pat) {
+                            let before_ok = pos == 0 || !is_ident_byte(el.code.as_bytes()[pos - 1]);
+                            if before_ok {
+                                let range = find_in_line_range(source, el, &sub_pat);
+                                diags.push(Diagnostic {
                                 rule_id: "PY-TY-SUBSCRIPT-001".to_string(),
                                 rule_name: "nullable-or-loop-var-subscript".to_string(),
                                 severity: Severity::Error,
@@ -1600,68 +1575,68 @@ impl RulePlugin for PyTySubscriptRule {
                                 type_proof: None,
                                 fix: None,
                             });
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // Part B: Direct subscript of `re.match(...)[...]` / `re.search(...)[...]`
-        // or `m = re.match(...)` / `v = d.get(k)` followed by `m[...]` without None guard.
-        let mut nullable_vars: HashMap<String, (usize, String)> = HashMap::new();
-        for l in lines.iter().take(fn_end).skip(fn_start) {
-            if l.code.is_empty() || l.in_multiline_str {
-                continue;
-            }
-            // Remove nullable vars from deeper scopes that have ended.
-            nullable_vars.retain(|_, (ind, _)| *ind <= l.indent);
+            // Part B: Direct subscript of `re.match(...)[...]` / `re.search(...)[...]`
+            // or `m = re.match(...)` / `v = d.get(k)` followed by `m[...]` without None guard.
+            let mut nullable_vars: HashMap<String, (usize, String)> = HashMap::new();
+            for l in lines.iter().take(fn_end).skip(fn_start) {
+                if l.code.is_empty() || l.in_multiline_str {
+                    continue;
+                }
+                // Remove nullable vars from deeper scopes that have ended.
+                nullable_vars.retain(|_, (ind, _)| *ind <= l.indent);
 
-            // Direct inline subscript: `re.match(...)[` or `re.search(...)[`
-            for pat in ["re.match(", "re.search("] {
-                if let Some(pos) = l.code.find(pat)
-                    && let Some(close_rel) = find_matching_paren(&l.code[pos + pat.len() - 1..])
-                {
-                    let after = &l.code[pos + pat.len() - 1 + close_rel + 1..];
-                    if after.starts_with('[') {
-                        let snip = &l.code[pos..pos + pat.len() - 1 + close_rel + 2];
-                        let range = find_in_line_range(source, l, snip);
-                        diags.push(Diagnostic {
-                            rule_id: "PY-TY-SUBSCRIPT-001".to_string(),
-                            rule_name: "nullable-or-loop-var-subscript".to_string(),
-                            severity: Severity::Error,
-                            file_id: view.file_id,
-                            range,
-                            message: format!(
-                                "Subscripting `{pat}...)` directly without checking for `None`."
-                            ),
-                            type_proof: None,
-                            fix: None,
-                        });
+                // Direct inline subscript: `re.match(...)[` or `re.search(...)[`
+                for pat in ["re.match(", "re.search("] {
+                    if let Some(pos) = l.code.find(pat)
+                        && let Some(close_rel) = find_matching_paren(&l.code[pos + pat.len() - 1..])
+                    {
+                        let after = &l.code[pos + pat.len() - 1 + close_rel + 1..];
+                        if after.starts_with('[') {
+                            let snip = &l.code[pos..pos + pat.len() - 1 + close_rel + 2];
+                            let range = find_in_line_range(source, l, snip);
+                            diags.push(Diagnostic {
+                                rule_id: "PY-TY-SUBSCRIPT-001".to_string(),
+                                rule_name: "nullable-or-loop-var-subscript".to_string(),
+                                severity: Severity::Error,
+                                file_id: view.file_id,
+                                range,
+                                message: format!(
+                                    "Subscripting `{pat}...)` directly without checking for `None`."
+                                ),
+                                type_proof: None,
+                                fix: None,
+                            });
+                        }
                     }
                 }
-            }
 
-            // If this line guards a tracked nullable var (`if m:`, `if m is None:`, `if m is not None:`, `assert m`), clear it.
-            let guarded_vars: Vec<String> = nullable_vars
-                .keys()
-                .filter(|v| is_none_guard_for(&l.code, v))
-                .cloned()
-                .collect();
-            for gv in guarded_vars {
-                nullable_vars.remove(&gv);
-            }
+                // If this line guards a tracked nullable var (`if m:`, `if m is None:`, `if m is not None:`, `assert m`), clear it.
+                let guarded_vars: Vec<String> = nullable_vars
+                    .keys()
+                    .filter(|v| is_none_guard_for(&l.code, v))
+                    .cloned()
+                    .collect();
+                for gv in guarded_vars {
+                    nullable_vars.remove(&gv);
+                }
 
-            // Check if any tracked nullable var is subscripted unguarded on this line.
-            let mut flagged_vars = Vec::new();
-            for (var, (_, origin)) in &nullable_vars {
-                let sub_pat = format!("{var}[");
-                if let Some(pos) = l.code.find(&sub_pat) {
-                    let before_ok = pos == 0
-                        || (!is_ident_byte(l.code.as_bytes()[pos - 1])
-                            && l.code.as_bytes()[pos - 1] != b'.');
-                    if before_ok && !is_none_guard_for(&l.code, var) {
-                        let range = find_in_line_range(source, l, &sub_pat);
-                        diags.push(Diagnostic {
+                // Check if any tracked nullable var is subscripted unguarded on this line.
+                let mut flagged_vars = Vec::new();
+                for (var, (_, origin)) in &nullable_vars {
+                    let sub_pat = format!("{var}[");
+                    if let Some(pos) = l.code.find(&sub_pat) {
+                        let before_ok = pos == 0
+                            || (!is_ident_byte(l.code.as_bytes()[pos - 1])
+                                && l.code.as_bytes()[pos - 1] != b'.');
+                        if before_ok && !is_none_guard_for(&l.code, var) {
+                            let range = find_in_line_range(source, l, &sub_pat);
+                            diags.push(Diagnostic {
                             rule_id: "PY-TY-SUBSCRIPT-001".to_string(),
                             rule_name: "nullable-or-loop-var-subscript".to_string(),
                             severity: Severity::Error,
@@ -1673,32 +1648,31 @@ impl RulePlugin for PyTySubscriptRule {
                             type_proof: None,
                             fix: None,
                         });
-                        flagged_vars.push(var.clone());
+                            flagged_vars.push(var.clone());
+                        }
+                    }
+                }
+                for fv in flagged_vars {
+                    nullable_vars.remove(&fv);
+                }
+
+                // Track new nullable assignments `m = re.match(...)`, `m = re.search(...)`, `v = d.get(k)` (1-arg `.get`).
+                if let Some((lhs, rhs)) = parse_simple_assign(&l.code)
+                    && is_valid_ident(&lhs)
+                {
+                    if rhs.starts_with("re.match(") || rhs.starts_with("re.search(") {
+                        nullable_vars.insert(
+                            lhs,
+                            (l.indent, rhs.split('(').next().unwrap_or("re").to_string()),
+                        );
+                    } else if is_single_arg_dict_get(&rhs) {
+                        nullable_vars.insert(lhs, (l.indent, "dict.get".to_string()));
+                    } else {
+                        nullable_vars.remove(&lhs);
                     }
                 }
             }
-            for fv in flagged_vars {
-                nullable_vars.remove(&fv);
-            }
-
-            // Track new nullable assignments `m = re.match(...)`, `m = re.search(...)`, `v = d.get(k)` (1-arg `.get`).
-            if let Some((lhs, rhs)) = parse_simple_assign(&l.code)
-                && is_valid_ident(&lhs)
-            {
-                if rhs.starts_with("re.match(") || rhs.starts_with("re.search(") {
-                    nullable_vars.insert(
-                        lhs,
-                        (l.indent, rhs.split('(').next().unwrap_or("re").to_string()),
-                    );
-                } else if is_single_arg_dict_get(&rhs) {
-                    nullable_vars.insert(lhs, (l.indent, "dict.get".to_string()));
-                } else {
-                    nullable_vars.remove(&lhs);
-                }
-            }
-        }
-
-        diags
+        })
     }
 }
 
@@ -1915,61 +1889,51 @@ impl RulePlugin for PyClosurePopRule {
     }
 
     fn target_node_kinds(&self) -> &[NodeKind] {
-        const TARGETS: &[NodeKind] = &[NodeKind::FunctionDef, NodeKind::AsyncFunctionDef];
+        const TARGETS: &[NodeKind] = &[NodeKind::Module];
         TARGETS
     }
 
-    fn evaluate(&self, node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
-        if is_test_file(view.file_path) {
-            return Vec::new();
-        }
+    fn evaluate(&self, _node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
         let source = view.source();
-        let lines = scan_python_lines(source);
-        let (fn_start, fn_end) = find_func_line_range(&lines, node);
-        if fn_start >= fn_end {
-            return Vec::new();
-        }
+        eval_over_functions(view, |_node, lines, fn_start, fn_end, diags| {
+            // Parse outer function's `**kwargs` parameter name(s).
+            let (outer_hdr, outer_hdr_end) = join_header_lines(lines, fn_start);
+            let Some(kwargs_name) = extract_varkwargs_name(&outer_hdr) else {
+                return;
+            };
 
-        // Parse outer function's `**kwargs` parameter name(s).
-        let (outer_hdr, outer_hdr_end) = join_header_lines(&lines, fn_start);
-        let Some(kwargs_name) = extract_varkwargs_name(&outer_hdr) else {
-            return Vec::new();
-        };
+            // Find nested `def ...:` inside this function and check if they mutate `kwargs_name.pop(...)`.
+            let mut i = outer_hdr_end + 1;
+            while i < fn_end {
+                let l = &lines[i];
+                if l.code.starts_with("def ") || l.code.starts_with("async def ") {
+                    let inner_indent = l.indent;
+                    let (inner_hdr, inner_hdr_end) = join_header_lines(lines, i);
+                    let inner_end = block_end_idx(lines, inner_hdr_end, inner_indent).min(fn_end);
 
-        let mut diags = Vec::new();
-
-        // Find nested `def ...:` inside this function and check if they mutate `kwargs_name.pop(...)`.
-        let mut i = outer_hdr_end + 1;
-        while i < fn_end {
-            let l = &lines[i];
-            if l.code.starts_with("def ") || l.code.starts_with("async def ") {
-                let inner_indent = l.indent;
-                let (inner_hdr, inner_hdr_end) = join_header_lines(&lines, i);
-                let inner_end = block_end_idx(&lines, inner_hdr_end, inner_indent).min(fn_end);
-
-                // Only if inner function does NOT shadow `kwargs_name` as its own parameter.
-                if !inner_hdr_defines_param(&inner_hdr, &kwargs_name) {
-                    let pop_pat = format!("{kwargs_name}.pop(");
-                    let del_pat = format!("del {kwargs_name}[");
-                    for il in lines.iter().take(inner_end).skip(inner_hdr_end + 1) {
-                        if il.code.is_empty() || il.in_multiline_str {
-                            continue;
-                        }
-                        // If inner function rebinds `kwargs_name = ...`, stop flagging.
-                        if line_assigns_var(&il.code, &kwargs_name) {
-                            break;
-                        }
-                        let matched_pat =
-                            if contains_ident_followed_by(&il.code, &kwargs_name, ".pop(") {
-                                Some(pop_pat.as_str())
-                            } else if il.code.contains(&del_pat) {
-                                Some(del_pat.as_str())
-                            } else {
-                                None
-                            };
-                        if let Some(pat) = matched_pat {
-                            let range = find_in_line_range(source, il, pat);
-                            diags.push(Diagnostic {
+                    // Only if inner function does NOT shadow `kwargs_name` as its own parameter.
+                    if !inner_hdr_defines_param(&inner_hdr, &kwargs_name) {
+                        let pop_pat = format!("{kwargs_name}.pop(");
+                        let del_pat = format!("del {kwargs_name}[");
+                        for il in lines.iter().take(inner_end).skip(inner_hdr_end + 1) {
+                            if il.code.is_empty() || il.in_multiline_str {
+                                continue;
+                            }
+                            // If inner function rebinds `kwargs_name = ...`, stop flagging.
+                            if line_assigns_var(&il.code, &kwargs_name) {
+                                break;
+                            }
+                            let matched_pat =
+                                if contains_ident_followed_by(&il.code, &kwargs_name, ".pop(") {
+                                    Some(pop_pat.as_str())
+                                } else if il.code.contains(&del_pat) {
+                                    Some(del_pat.as_str())
+                                } else {
+                                    None
+                                };
+                            if let Some(pat) = matched_pat {
+                                let range = find_in_line_range(source, il, pat);
+                                diags.push(Diagnostic {
                                 rule_id: "PY-CLOSURE-POP-001".to_string(),
                                 rule_name: "closure-mutates-captured-dict".to_string(),
                                 severity: Severity::Error,
@@ -1981,16 +1945,15 @@ impl RulePlugin for PyClosurePopRule {
                                 type_proof: None,
                                 fix: None,
                             });
+                            }
                         }
                     }
+                    i = inner_end;
+                    continue;
                 }
-                i = inner_end;
-                continue;
+                i += 1;
             }
-            i += 1;
-        }
-
-        diags
+        })
     }
 }
 
@@ -2045,127 +2008,118 @@ impl RulePlugin for PyStdstreamNoneRule {
     }
 
     fn target_node_kinds(&self) -> &[NodeKind] {
-        const TARGETS: &[NodeKind] = &[NodeKind::FunctionDef, NodeKind::AsyncFunctionDef];
+        const TARGETS: &[NodeKind] = &[NodeKind::Module];
         TARGETS
     }
 
-    fn evaluate(&self, node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
-        if is_test_file(view.file_path) {
-            return Vec::new();
-        }
+    fn evaluate(&self, _node: &CanonicalNode<'_>, view: &AnalysisView<'_>) -> Vec<Diagnostic> {
         let source = view.source();
-        let lines = scan_python_lines(source);
-        let (fn_start, fn_end) = find_func_line_range(&lines, node);
-        if fn_start >= fn_end {
-            return Vec::new();
-        }
-        let fn_indent = lines[fn_start].indent;
+        eval_over_functions(view, |node, lines, fn_start, fn_end, diags| {
+            let fn_indent = lines[fn_start].indent;
 
-        // Check if an enclosing function assigns `sys.stdout = <non-None>` / `sys.stderr = <non-None>`
-        // (e.g. Click's `CliRunner.isolation` sets `sys.stdout = _NamedTextIOWrapper(...)` before
-        // defining inner helper closures).
-        let mut enclosing_rebound: HashSet<&'static str> = HashSet::new();
-        let mut cur_parent = node.parent;
-        while let Some(pid) = cur_parent {
-            if let Some(pnode) = view.node(pid) {
-                if matches!(
-                    pnode.kind,
-                    NodeKind::FunctionDef | NodeKind::AsyncFunctionDef
-                ) {
-                    let (ps, pe) = find_func_line_range(&lines, &pnode);
-                    for pl in &lines[ps..pe.min(fn_start)] {
-                        for stream in ["sys.stdout", "sys.stderr"] {
-                            if let Some((lhs, rhs)) = parse_simple_assign(&pl.code)
-                                && lhs == stream
-                                && rhs.trim() != "None"
-                            {
-                                enclosing_rebound.insert(stream);
+            // Check if an enclosing function assigns `sys.stdout = <non-None>` / `sys.stderr = <non-None>`
+            // (e.g. Click's `CliRunner.isolation` sets `sys.stdout = _NamedTextIOWrapper(...)` before
+            // defining inner helper closures).
+            let mut enclosing_rebound: HashSet<&'static str> = HashSet::new();
+            let mut cur_parent = node.parent;
+            while let Some(pid) = cur_parent {
+                if let Some(pnode) = view.node(pid) {
+                    if matches!(
+                        pnode.kind,
+                        NodeKind::FunctionDef | NodeKind::AsyncFunctionDef
+                    ) {
+                        let (ps, pe) = find_func_line_range(lines, &pnode);
+                        for pl in &lines[ps..pe.min(fn_start)] {
+                            for stream in ["sys.stdout", "sys.stderr"] {
+                                if let Some((lhs, rhs)) = parse_simple_assign(&pl.code)
+                                    && lhs == stream
+                                    && rhs.trim() != "None"
+                                {
+                                    enclosing_rebound.insert(stream);
+                                }
                             }
                         }
                     }
+                    cur_parent = pnode.parent;
+                } else {
+                    break;
                 }
-                cur_parent = pnode.parent;
-            } else {
-                break;
             }
-        }
 
-        let mut diags = Vec::new();
-
-        for stream in ["sys.stdout", "sys.stderr"] {
-            if enclosing_rebound.contains(stream) {
-                continue;
-            }
-            let mut guarded = false;
-            let mut in_try_indent: Option<usize> = None;
-            let mut in_redirect_with_indent: Option<usize> = None;
-            let mut skip_nested_def_indent: Option<usize> = None;
-
-            for l in lines.iter().take(fn_end).skip(fn_start + 1) {
-                if l.code.is_empty() || l.in_multiline_str {
+            for stream in ["sys.stdout", "sys.stderr"] {
+                if enclosing_rebound.contains(stream) {
                     continue;
                 }
-                if let Some(nd_indent) = skip_nested_def_indent {
-                    if l.indent > nd_indent {
+                let mut guarded = false;
+                let mut in_try_indent: Option<usize> = None;
+                let mut in_redirect_with_indent: Option<usize> = None;
+                let mut skip_nested_def_indent: Option<usize> = None;
+
+                for l in lines.iter().take(fn_end).skip(fn_start + 1) {
+                    if l.code.is_empty() || l.in_multiline_str {
                         continue;
-                    } else {
-                        skip_nested_def_indent = None;
                     }
-                }
-                if (l.code.starts_with("def ") || l.code.starts_with("async def "))
-                    && l.indent > fn_indent
-                {
-                    skip_nested_def_indent = Some(l.indent);
-                    continue;
-                }
+                    if let Some(nd_indent) = skip_nested_def_indent {
+                        if l.indent > nd_indent {
+                            continue;
+                        } else {
+                            skip_nested_def_indent = None;
+                        }
+                    }
+                    if (l.code.starts_with("def ") || l.code.starts_with("async def "))
+                        && l.indent > fn_indent
+                    {
+                        skip_nested_def_indent = Some(l.indent);
+                        continue;
+                    }
 
-                if let Some(ti) = in_try_indent
-                    && l.indent <= ti
-                {
-                    in_try_indent = None;
-                }
-                if let Some(wi) = in_redirect_with_indent
-                    && l.indent <= wi
-                {
-                    in_redirect_with_indent = None;
-                }
-                if l.code == "try:" {
-                    in_try_indent = Some(l.indent);
-                }
-                if l.code.starts_with("with ")
-                    && (l.code.contains("isolation(")
-                        || (stream == "sys.stdout" && l.code.contains("redirect_stdout("))
-                        || (stream == "sys.stderr" && l.code.contains("redirect_stderr(")))
-                {
-                    in_redirect_with_indent = Some(l.indent);
-                }
+                    if let Some(ti) = in_try_indent
+                        && l.indent <= ti
+                    {
+                        in_try_indent = None;
+                    }
+                    if let Some(wi) = in_redirect_with_indent
+                        && l.indent <= wi
+                    {
+                        in_redirect_with_indent = None;
+                    }
+                    if l.code == "try:" {
+                        in_try_indent = Some(l.indent);
+                    }
+                    if l.code.starts_with("with ")
+                        && (l.code.contains("isolation(")
+                            || (stream == "sys.stdout" && l.code.contains("redirect_stdout("))
+                            || (stream == "sys.stderr" && l.code.contains("redirect_stderr(")))
+                    {
+                        in_redirect_with_indent = Some(l.indent);
+                    }
 
-                // Rebinding `sys.stdout = <non-None>` guarantees it is not None afterwards.
-                if let Some((lhs, rhs)) = parse_simple_assign(&l.code)
-                    && lhs == stream
-                    && rhs.trim() != "None"
-                {
-                    guarded = true;
-                }
+                    // Rebinding `sys.stdout = <non-None>` guarantees it is not None afterwards.
+                    if let Some((lhs, rhs)) = parse_simple_assign(&l.code)
+                        && lhs == stream
+                        && rhs.trim() != "None"
+                    {
+                        guarded = true;
+                    }
 
-                // Check if this line guards `stream` (e.g. `if sys.stdout is not None:`, `if sys.stdout:`, `if not isatty(sys.stdout):`).
-                if (l.code.starts_with("if ")
-                    || l.code.starts_with("elif ")
-                    || l.code.starts_with("assert "))
-                    && l.code.contains(stream)
-                {
-                    guarded = true;
-                }
+                    // Check if this line guards `stream` (e.g. `if sys.stdout is not None:`, `if sys.stdout:`, `if not isatty(sys.stdout):`).
+                    if (l.code.starts_with("if ")
+                        || l.code.starts_with("elif ")
+                        || l.code.starts_with("assert "))
+                        && l.code.contains(stream)
+                    {
+                        guarded = true;
+                    }
 
-                if guarded || in_try_indent.is_some() || in_redirect_with_indent.is_some() {
-                    continue;
-                }
+                    if guarded || in_try_indent.is_some() || in_redirect_with_indent.is_some() {
+                        continue;
+                    }
 
-                for method in [".flush(", ".write(", ".writelines("] {
-                    let pat = format!("{stream}{method}");
-                    if l.code.contains(&pat) {
-                        let range = find_in_line_range(source, l, &pat);
-                        diags.push(Diagnostic {
+                    for method in [".flush(", ".write(", ".writelines("] {
+                        let pat = format!("{stream}{method}");
+                        if l.code.contains(&pat) {
+                            let range = find_in_line_range(source, l, &pat);
+                            diags.push(Diagnostic {
                             rule_id: "PY-STDSTREAM-NONE-001".to_string(),
                             rule_name: "stdstream-none-guard".to_string(),
                             severity: Severity::Error,
@@ -2177,12 +2131,11 @@ impl RulePlugin for PyStdstreamNoneRule {
                             type_proof: None,
                             fix: None,
                         });
+                        }
                     }
                 }
             }
-        }
-
-        diags
+        })
     }
 }
 
