@@ -1,12 +1,70 @@
 use crate::model::{
     CostAttribution, CostKind, EfficiencyComparison, EfficiencyDeltas, EfficiencyReport,
-    ObservedMetrics, PodResourceSpec, PricingModel,
+    FinOpsAggregateReport, FinOpsCell, FinOpsCellOutcome, ObservedMetrics, PodResourceSpec,
+    PricingModel,
 };
 
 const HOURS_PER_MONTH: f64 = 730.0;
 const HOURS_PER_YEAR: f64 = 8760.0;
 
+/// Minimum relative savings/delta percentage (`2.0%`) required before a FinOps cell without
+/// an explicit verified verdict is treated as above sub-threshold jitter.
+pub const FINOPS_SUB_THRESHOLD_PCT: f64 = 2.0;
+
 pub const CORE_ONLY_CAPACITY_LIMITATION: &str = "Core-only capacity equivalence: saved vCPUs only reduce cloud bills when HPA or right-sizing reduces provisioned pods/nodes.";
+
+/// Returns `true` when a FinOps cell's verdict and classification represent a statistically
+/// verified outcome rather than `INCONCLUSIVE`, `SUB_THRESHOLD_JITTER`, or `INCONCLUSIVE_NOISE`.
+pub fn is_verdict_verified(
+    verdict: &str,
+    classification: Option<&str>,
+    delta_pct: Option<f64>,
+) -> bool {
+    if let Some(cls) = classification {
+        let cls_norm = cls.trim().to_ascii_uppercase();
+        if matches!(
+            cls_norm.as_str(),
+            "SUB_THRESHOLD_JITTER" | "INCONCLUSIVE_NOISE"
+        ) {
+            return false;
+        }
+    }
+
+    let v_norm = verdict.trim().to_ascii_uppercase();
+    if matches!(
+        v_norm.as_str(),
+        "" | "INCONCLUSIVE"
+            | "INCONCLUSIVE_NOISE"
+            | "SUB_THRESHOLD_JITTER"
+            | "NO_OP"
+            | "REJECTED_TAMPERED"
+    ) {
+        return false;
+    }
+
+    if let Some(d) = delta_pct
+        && d.abs() < FINOPS_SUB_THRESHOLD_PCT
+    {
+        return false;
+    }
+
+    matches!(
+        v_norm.as_str(),
+        "VERIFIED_IMPROVED"
+            | "VERIFIED_FINOPS_OR_CLEANUP"
+            | "VERIFIED_BUG_FIX"
+            | "VERIFIED_PROBE"
+            | "PASS"
+            | "IMPROVED"
+            | "PARTIALLY_IMPROVEMENT"
+            | "PARTIALLY_IMPROVED"
+            | "ACTIONABLE_IMPROVEMENT"
+            | "REGRESSED"
+            | "FAIL"
+            | "ACTIONABLE_REGRESSION"
+            | "MIXED"
+    )
+}
 
 /// Pure domain analyzer comparing baseline vs. optimized workload efficiency and estimating cost impact.
 pub struct EfficiencyAnalyzer;
@@ -126,6 +184,10 @@ impl EfficiencyAnalyzer {
             None
         };
 
+        let verified_by_delta = savings_pct
+            .map(|d| d.abs() >= FINOPS_SUB_THRESHOLD_PCT)
+            .unwrap_or(false);
+
         EfficiencyReport {
             modality: input.modality,
             active_providers: input.active_providers.clone(),
@@ -138,11 +200,145 @@ impl EfficiencyAnalyzer {
             optimized_cost,
             estimated_monthly_savings,
             estimated_annual_savings,
+            verified_only: false,
+            statistical_verdict: None,
+            raw_monthly_savings: estimated_monthly_savings,
+            raw_annual_savings: estimated_annual_savings,
+            verified_monthly_savings: if verified_by_delta {
+                estimated_monthly_savings
+            } else {
+                0.0
+            },
+            verified_annual_savings: if verified_by_delta {
+                estimated_annual_savings
+            } else {
+                0.0
+            },
             savings_pct,
             idle_hourly_cost: None,
             shared_hourly_cost: None,
             assumptions,
             limitations,
+        }
+    }
+
+    /// Applies `--verified-only` policy to a single-workload `EfficiencyReport`, recording both
+    /// raw and verified-only totals and zeroing out `estimated_*_savings` to `$0.00` when
+    /// `verified_only` is enabled and the verdict/classification is `INCONCLUSIVE` or sub-threshold jitter.
+    pub fn apply_verified_only_policy(
+        report: &mut EfficiencyReport,
+        verified_only: bool,
+        verdict: Option<&str>,
+        classification: Option<&str>,
+    ) {
+        let raw_monthly = report.estimated_monthly_savings;
+        let raw_annual = report.estimated_annual_savings;
+        report.raw_monthly_savings = raw_monthly;
+        report.raw_annual_savings = raw_annual;
+        report.verified_only = verified_only;
+        report.statistical_verdict = verdict.map(str::to_string);
+
+        let is_verified = if let Some(v) = verdict {
+            is_verdict_verified(v, classification, report.savings_pct)
+        } else if let Some(cls) = classification {
+            let norm = cls.trim().to_ascii_uppercase();
+            !matches!(norm.as_str(), "SUB_THRESHOLD_JITTER" | "INCONCLUSIVE_NOISE")
+        } else {
+            report
+                .savings_pct
+                .map(|d| d.abs() >= FINOPS_SUB_THRESHOLD_PCT)
+                .unwrap_or(false)
+        };
+
+        report.verified_monthly_savings = if is_verified { raw_monthly } else { 0.0 };
+        report.verified_annual_savings = if is_verified { raw_annual } else { 0.0 };
+
+        if verified_only {
+            report.estimated_monthly_savings = report.verified_monthly_savings;
+            report.estimated_annual_savings = report.verified_annual_savings;
+            if !is_verified {
+                report.savings_pct = Some(0.0);
+                report.assumptions.push(format!(
+                    "--verified-only active: non-verified/inconclusive cell (verdict={}) zeroed to $0.00 (raw=${:.2}/mo, ${:.2}/yr).",
+                    verdict.unwrap_or("UNVERIFIED_SUB_THRESHOLD"),
+                    raw_monthly,
+                    raw_annual
+                ));
+            }
+        }
+    }
+
+    /// Aggregates multiple FinOps cells, zeroing out `INCONCLUSIVE` or sub-threshold jitter cells
+    /// to `$0.00` in verified-only totals (and in effective totals when `verified_only` is true).
+    pub fn aggregate_cells(cells: &[FinOpsCell], verified_only: bool) -> FinOpsAggregateReport {
+        let mut outcomes = Vec::with_capacity(cells.len());
+        let mut verified_cells = 0usize;
+        let mut zeroed_inconclusive_cells = 0usize;
+        let mut raw_monthly_total = 0.0;
+        let mut raw_annual_total = 0.0;
+        let mut verified_monthly_total = 0.0;
+        let mut verified_annual_total = 0.0;
+
+        for cell in cells {
+            let raw_monthly = cell.monthly_savings;
+            let raw_annual = cell.annual_savings.unwrap_or(raw_monthly * 12.0);
+            let verified = is_verdict_verified(
+                &cell.verdict,
+                cell.classification.as_deref(),
+                cell.delta_pct,
+            );
+
+            let (ver_monthly, ver_annual) = if verified {
+                verified_cells += 1;
+                (raw_monthly, raw_annual)
+            } else {
+                zeroed_inconclusive_cells += 1;
+                (0.0, 0.0)
+            };
+
+            let (eff_monthly, eff_annual) = if verified_only {
+                (ver_monthly, ver_annual)
+            } else {
+                (raw_monthly, raw_annual)
+            };
+
+            raw_monthly_total += raw_monthly;
+            raw_annual_total += raw_annual;
+            verified_monthly_total += ver_monthly;
+            verified_annual_total += ver_annual;
+
+            outcomes.push(FinOpsCellOutcome {
+                cell_id: cell.cell_id.clone(),
+                verdict: cell.verdict.clone(),
+                classification: cell.classification.clone(),
+                verified,
+                raw_monthly_savings: raw_monthly,
+                raw_annual_savings: raw_annual,
+                verified_monthly_savings: ver_monthly,
+                verified_annual_savings: ver_annual,
+                effective_monthly_savings: eff_monthly,
+                effective_annual_savings: eff_annual,
+            });
+        }
+
+        let (eff_monthly_total, eff_annual_total) = if verified_only {
+            (verified_monthly_total, verified_annual_total)
+        } else {
+            (raw_monthly_total, raw_annual_total)
+        };
+
+        FinOpsAggregateReport {
+            verified_only,
+            total_cells: cells.len(),
+            verified_cells,
+            zeroed_inconclusive_cells,
+            raw_monthly_savings_total: raw_monthly_total,
+            raw_annual_savings_total: raw_annual_total,
+            verified_monthly_savings_total: verified_monthly_total,
+            verified_annual_savings_total: verified_annual_total,
+            effective_monthly_savings_total: eff_monthly_total,
+            effective_annual_savings_total: eff_annual_total,
+            cells: outcomes,
         }
     }
 }

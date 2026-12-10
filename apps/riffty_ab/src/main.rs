@@ -10,6 +10,7 @@ use serde::Serialize;
 mod compare_metrics;
 mod executor;
 mod git_ops;
+mod head_to_head;
 mod python_pytest;
 mod riffty_invoker;
 mod runner;
@@ -43,6 +44,8 @@ enum Commands {
     Attest(AttestArgs),
     /// Compare multi-metric A/B samples and emit attested JSON & Markdown reports
     CompareMetrics(compare_metrics::CompareMetricsArgs),
+    /// Direct head-to-head candidate comparison (`cand_riffty` vs. `cand_alone`) under a shared baseline
+    HeadToHead(head_to_head::HeadToHeadArgs),
     /// Run Python pytest benchmarks (supports `--in-process` via `pytest_runtest_protocol`)
     PythonPytest(python_pytest::PythonPytestArgs),
 }
@@ -182,6 +185,13 @@ fn main() -> ExitCode {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("riffty-ab compare-metrics error: {e}");
+                ExitCode::from(2)
+            }
+        },
+        Commands::HeadToHead(args) => match head_to_head::run_head_to_head(args) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("riffty-ab head-to-head error: {e}");
                 ExitCode::from(2)
             }
         },

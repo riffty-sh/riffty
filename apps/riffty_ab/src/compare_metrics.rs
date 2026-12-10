@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use riffty_ab_core::{
-    CURRENT_SCHEMA_VERSION, DEFAULT_GUARD_NOISE_FLOOR_PCT, PerfComparison, compute_perf_comparison,
-    compute_sha256_hex, is_statistically_significant_improvement,
+    CURRENT_SCHEMA_VERSION, DEFAULT_GUARD_NOISE_FLOOR_PCT, EffectClassification, PerfComparison,
+    compute_perf_comparison, compute_sha256_hex, is_statistically_significant_improvement,
     is_statistically_significant_regression,
 };
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,22 @@ pub struct MultiMetricEntry {
     pub unit: String,
     pub comparison: PerfComparison,
     pub verdict: String,
+    /// Lower bound of the 95% Student-t CI for paired differences (`B - A`).
+    #[serde(default)]
+    pub ci95_low: f64,
+    /// Upper bound of the 95% Student-t CI for paired differences (`B - A`).
+    #[serde(default)]
+    pub ci95_high: f64,
+    /// Deterministic two-sided Student-t p-value for paired differences (`B - A`).
+    #[serde(default = "default_p_value")]
+    pub p_value: f64,
+    /// Classification distinguishing `< 2%` sub-threshold jitter from `>= 2%` actionable effect.
+    #[serde(default)]
+    pub classification: EffectClassification,
+}
+
+fn default_p_value() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,10 +136,19 @@ pub fn build_multi_metric_report(
             "INCONCLUSIVE".to_string()
         };
 
+        let ci95_low = comparison.ci95_low;
+        let ci95_high = comparison.ci95_high;
+        let p_value = comparison.p_value;
+        let classification = comparison.classification;
+
         entries.push(MultiMetricEntry {
             unit: m.unit.clone(),
             comparison,
             verdict,
+            ci95_low,
+            ci95_high,
+            p_value,
+            classification,
         });
     }
 
@@ -254,15 +279,15 @@ pub fn render_multi_metric_md(report: &MultiMetricAbReport) -> String {
     ));
 
     md.push_str("## Per-Metric Comparison (Baseline A vs. Fixed B)\n\n");
-    md.push_str("| Metric | Unit | Baseline Median | Fixed Median | Baseline Mean ± 95% CI | Fixed Mean ± 95% CI | Baseline p95 / p99 / max | Fixed p95 / p99 / max | Delta % | Paired Wins | Verdict |\n");
-    md.push_str("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n");
+    md.push_str("| Metric | Unit | Baseline Median | Fixed Median | Baseline Mean ± 95% CI | Fixed Mean ± 95% CI | Baseline p95 / p99 / max | Fixed p95 / p99 / max | Delta % | Delta 95% CI (B-A) | p-value | Classification | Paired Wins | Verdict |\n");
+    md.push_str("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n");
 
     for entry in &report.metrics {
         let c = &entry.comparison;
         let a = &c.stats_a;
         let b = &c.stats_b;
         md.push_str(&format!(
-            "| `{}` | `{}` | {:.3} | {:.3} | {:.3} ± {:.3} | {:.3} ± {:.3} | {:.3} / {:.3} / {:.3} | {:.3} / {:.3} / {:.3} | {:+.2}% | {}/{} | `{}` |\n",
+            "| `{}` | `{}` | {:.3} | {:.3} | {:.3} ± {:.3} | {:.3} ± {:.3} | {:.3} / {:.3} / {:.3} | {:.3} / {:.3} / {:.3} | {:+.2}% | [{:+.3}, {:+.3}] | {:.4} | `{}` | {}/{} | `{}` |\n",
             c.metric_name,
             entry.unit,
             a.median,
@@ -278,6 +303,10 @@ pub fn render_multi_metric_md(report: &MultiMetricAbReport) -> String {
             b.p99,
             b.max,
             c.delta_pct,
+            entry.ci95_low,
+            entry.ci95_high,
+            entry.p_value,
+            entry.classification,
             c.paired_wins,
             c.measured_pairs,
             entry.verdict
@@ -534,5 +563,68 @@ mod tests {
         let mut bad_primary = jitter_input;
         bad_primary.primary_metric = Some("nonexistent_metric".to_string());
         assert!(build_multi_metric_report(&bad_primary, None).is_err());
+    }
+
+    #[test]
+    fn q02_compare_metrics_exports_ci95_p_value_and_jitter_vs_actionable_classification() {
+        let input = MultiMetricInput {
+            case_id: "q02-ci95-classification".to_string(),
+            execution_order: vec![
+                "AB".into(),
+                "BA".into(),
+                "AB".into(),
+                "BA".into(),
+                "AB".into(),
+            ],
+            window_secs: 30,
+            warmup_secs: 5,
+            metrics: vec![
+                // -15% actionable improvement
+                MetricSeriesInput {
+                    name: "latency_ms".to_string(),
+                    unit: "ms".to_string(),
+                    higher_is_better: false,
+                    samples_a: vec![100.0, 100.5, 99.5, 100.2, 99.8],
+                    samples_b: vec![85.0, 85.4, 84.6, 85.1, 84.9],
+                },
+                // -0.8% sub-threshold jitter (< 2%)
+                MetricSeriesInput {
+                    name: "cpu_us".to_string(),
+                    unit: "us".to_string(),
+                    higher_is_better: false,
+                    samples_a: vec![1000.0, 1002.0, 998.0, 1001.0, 999.0],
+                    samples_b: vec![992.0, 994.0, 990.0, 993.0, 991.0],
+                },
+                // +12% actionable regression
+                MetricSeriesInput {
+                    name: "peak_memory_kib".to_string(),
+                    unit: "KiB".to_string(),
+                    higher_is_better: false,
+                    samples_a: vec![500.0, 502.0, 498.0, 501.0, 499.0],
+                    samples_b: vec![560.0, 562.0, 558.0, 561.0, 559.0],
+                },
+            ],
+            evidence_files: Vec::new(),
+            primary_metric: None,
+            guard_metrics: Vec::new(),
+        };
+
+        let report = build_multi_metric_report(&input, None).unwrap();
+        let json_val: serde_json::Value = serde_json::to_value(&report).unwrap();
+
+        let lat = &json_val["metrics"][0];
+        assert!(lat["ci95_low"].as_f64().unwrap() < lat["ci95_high"].as_f64().unwrap());
+        assert!(lat["ci95_high"].as_f64().unwrap() < 0.0);
+        assert!(lat["p_value"].as_f64().unwrap() < 0.001);
+        assert_eq!(lat["classification"], "ACTIONABLE_IMPROVEMENT");
+
+        let cpu = &json_val["metrics"][1];
+        assert!(cpu["ci95_low"].is_f64() && cpu["ci95_high"].is_f64() && cpu["p_value"].is_f64());
+        assert_eq!(cpu["classification"], "SUB_THRESHOLD_JITTER");
+
+        let mem = &json_val["metrics"][2];
+        assert!(mem["ci95_low"].as_f64().unwrap() > 0.0);
+        assert!(mem["p_value"].as_f64().unwrap() < 0.001);
+        assert_eq!(mem["classification"], "ACTIONABLE_REGRESSION");
     }
 }

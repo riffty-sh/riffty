@@ -17,9 +17,10 @@ pub use scanner::{
     detect_test_runner, rank_diagnostics,
 };
 pub use stats::{
-    DEFAULT_GUARD_NOISE_FLOOR_PCT, PerfComparison, SampleStats, compute_perf_comparison,
-    extract_metric_value, is_statistically_significant_improvement,
-    is_statistically_significant_regression,
+    DEFAULT_GUARD_NOISE_FLOOR_PCT, EffectClassification, PerfComparison, SampleStats,
+    classify_effect, compute_perf_comparison, compute_stats, extract_metric_value,
+    is_statistically_significant_improvement, is_statistically_significant_regression,
+    paired_diff_ci95_and_p_value, student_t_two_sided_p_value, welch_diff_ci95_and_p_value,
 };
 pub use vendored::{VendoredMatch, classify_vendored_or_generated};
 pub use verdict::{

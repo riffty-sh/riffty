@@ -3,11 +3,15 @@ pub mod model;
 pub mod plugin;
 pub mod ports;
 
-pub use analyzer::{CORE_ONLY_CAPACITY_LIMITATION, EfficiencyAnalyzer};
+pub use analyzer::{
+    CORE_ONLY_CAPACITY_LIMITATION, EfficiencyAnalyzer, FINOPS_SUB_THRESHOLD_PCT,
+    is_verdict_verified,
+};
 pub use model::{
     AutoscalingSummary, CostAttribution, CostKind, EfficiencyComparison, EfficiencyDeltas,
-    EfficiencyReport, InfraModality, InfraSnapshot, MeasurementWindow, ObservedMetrics,
-    PodResourceSpec, PricingModel, SloEvaluation, SloPolicy, WorkloadReference,
+    EfficiencyReport, FinOpsAggregateReport, FinOpsCell, FinOpsCellOutcome, InfraModality,
+    InfraSnapshot, MeasurementWindow, ObservedMetrics, PodResourceSpec, PricingModel,
+    SloEvaluation, SloPolicy, WorkloadReference,
 };
 pub use plugin::{
     InfraCapability, InfraPluginDescriptor, InfraPluginHealth, InfraPluginRegistry,
@@ -402,5 +406,83 @@ mod tests {
         assert_eq!(report.baseline_cost.kind, CostKind::Estimated);
         assert_eq!(report.optimized_cost.kind, CostKind::Estimated);
         assert_ne!(report.baseline_cost.kind, billed.kind);
+    }
+
+    #[test]
+    fn q02_verified_only_zeroes_inconclusive_and_jitter_cells_while_preserving_raw_totals() {
+        let cells = vec![
+            FinOpsCell {
+                cell_id: "cell-verified-a".into(),
+                verdict: "VERIFIED_IMPROVED".into(),
+                classification: Some("ACTIONABLE_IMPROVEMENT".into()),
+                monthly_savings: 1200.0,
+                annual_savings: None,
+                delta_pct: Some(-18.5),
+            },
+            FinOpsCell {
+                cell_id: "cell-inconclusive-noise".into(),
+                verdict: "INCONCLUSIVE".into(),
+                classification: Some("INCONCLUSIVE_NOISE".into()),
+                monthly_savings: 450.0,
+                annual_savings: None,
+                delta_pct: Some(-4.2),
+            },
+            FinOpsCell {
+                cell_id: "cell-sub-threshold-jitter".into(),
+                verdict: "PASS".into(),
+                classification: Some("SUB_THRESHOLD_JITTER".into()),
+                monthly_savings: 85.0,
+                annual_savings: None,
+                delta_pct: Some(-0.9),
+            },
+        ];
+
+        let agg_verified = EfficiencyAnalyzer::aggregate_cells(&cells, true);
+        assert!(agg_verified.verified_only);
+        assert_eq!(agg_verified.total_cells, 3);
+        assert_eq!(agg_verified.verified_cells, 1);
+        assert_eq!(agg_verified.zeroed_inconclusive_cells, 2);
+        assert!((agg_verified.raw_monthly_savings_total - 1735.0).abs() < 1e-6);
+        assert!((agg_verified.verified_monthly_savings_total - 1200.0).abs() < 1e-6);
+        assert!((agg_verified.effective_monthly_savings_total - 1200.0).abs() < 1e-6);
+        assert!((agg_verified.effective_annual_savings_total - 14400.0).abs() < 1e-6);
+        assert_eq!(agg_verified.cells[1].verified_monthly_savings, 0.0);
+        assert_eq!(agg_verified.cells[1].effective_monthly_savings, 0.0);
+        assert_eq!(agg_verified.cells[2].verified_monthly_savings, 0.0);
+        assert_eq!(agg_verified.cells[2].effective_monthly_savings, 0.0);
+
+        // Single-report policy: INCONCLUSIVE zeroes estimated savings to $0.00 when verified_only=true
+        let mut single = EfficiencyAnalyzer::compare(&EfficiencyComparison {
+            modality: InfraModality::CoreOnly,
+            active_providers: vec!["local-jfr-metrics".into(), "public-pricing".into()],
+            baseline_metrics: ObservedMetrics {
+                rps: Some(1000.0),
+                cpu_us_per_req: Some(400.0),
+                ..Default::default()
+            },
+            optimized_metrics: ObservedMetrics {
+                rps: Some(1000.0),
+                cpu_us_per_req: Some(360.0),
+                ..Default::default()
+            },
+            pricing: sample_aws_pricing(),
+            slo_policy: SloPolicy::default(),
+            target_rps: Some(1000.0),
+            pod_spec: None,
+        });
+        assert!(single.estimated_monthly_savings > 0.0);
+        let raw_before = single.estimated_monthly_savings;
+
+        EfficiencyAnalyzer::apply_verified_only_policy(
+            &mut single,
+            true,
+            Some("INCONCLUSIVE"),
+            None,
+        );
+        assert!(single.verified_only);
+        assert!((single.raw_monthly_savings - raw_before).abs() < 1e-9);
+        assert_eq!(single.verified_monthly_savings, 0.0);
+        assert_eq!(single.estimated_monthly_savings, 0.0);
+        assert_eq!(single.estimated_annual_savings, 0.0);
     }
 }

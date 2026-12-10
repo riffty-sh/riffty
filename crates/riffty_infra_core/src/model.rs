@@ -297,6 +297,18 @@ pub struct EfficiencyReport {
     pub optimized_cost: CostAttribution,
     pub estimated_monthly_savings: f64,
     pub estimated_annual_savings: f64,
+    #[serde(default)]
+    pub verified_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statistical_verdict: Option<String>,
+    #[serde(default)]
+    pub raw_monthly_savings: f64,
+    #[serde(default)]
+    pub raw_annual_savings: f64,
+    #[serde(default)]
+    pub verified_monthly_savings: f64,
+    #[serde(default)]
+    pub verified_annual_savings: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub savings_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,5 +324,59 @@ impl EfficiencyReport {
     pub fn to_json_pretty(&self) -> Result<String, String> {
         serde_json::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize EfficiencyReport: {e}"))
+    }
+}
+
+/// A single workload/benchmark cell for FinOps portfolio aggregation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinOpsCell {
+    pub cell_id: String,
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<String>,
+    pub monthly_savings: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annual_savings: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_pct: Option<f64>,
+}
+
+/// Per-cell attribution outcome produced by `EfficiencyAnalyzer::aggregate_cells`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinOpsCellOutcome {
+    pub cell_id: String,
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<String>,
+    pub verified: bool,
+    pub raw_monthly_savings: f64,
+    pub raw_annual_savings: f64,
+    pub verified_monthly_savings: f64,
+    pub verified_annual_savings: f64,
+    pub effective_monthly_savings: f64,
+    pub effective_annual_savings: f64,
+}
+
+/// Aggregated FinOps portfolio report reporting both raw and `--verified-only` totals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinOpsAggregateReport {
+    pub verified_only: bool,
+    pub total_cells: usize,
+    pub verified_cells: usize,
+    pub zeroed_inconclusive_cells: usize,
+    pub raw_monthly_savings_total: f64,
+    pub raw_annual_savings_total: f64,
+    pub verified_monthly_savings_total: f64,
+    pub verified_annual_savings_total: f64,
+    pub effective_monthly_savings_total: f64,
+    pub effective_annual_savings_total: f64,
+    pub cells: Vec<FinOpsCellOutcome>,
+}
+
+impl FinOpsAggregateReport {
+    /// Serializes the aggregate FinOps report to pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize FinOpsAggregateReport: {e}"))
     }
 }

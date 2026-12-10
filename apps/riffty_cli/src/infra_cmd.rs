@@ -8,8 +8,9 @@ use riffty_adapter_infra::{
 };
 use riffty_infra_core::{
     AutoscalingProviderPort, CORE_ONLY_CAPACITY_LIMITATION, EfficiencyAnalyzer,
-    EfficiencyComparison, EfficiencyReport, InfraModality, MeasurementWindow, MetricsProviderPort,
-    ObservedMetrics, PodResourceSpec, PricingProviderPort, SloPolicy, WorkloadReference,
+    EfficiencyComparison, EfficiencyReport, FinOpsAggregateReport, FinOpsCell, InfraModality,
+    MeasurementWindow, MetricsProviderPort, ObservedMetrics, PodResourceSpec, PricingProviderPort,
+    SloPolicy, WorkloadReference,
 };
 
 #[derive(Debug, Args)]
@@ -21,7 +22,9 @@ pub struct EfficiencyArgs {
 #[derive(Debug, Subcommand)]
 pub enum EfficiencySubcommand {
     /// Compare baseline vs. optimized workload telemetry and project estimated infrastructure savings
-    Analyze(EfficiencyAnalyzeArgs),
+    Analyze(Box<EfficiencyAnalyzeArgs>),
+    /// Aggregate multiple FinOps workload cells, reporting both raw and `--verified-only` totals
+    Aggregate(EfficiencyAggregateArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -104,6 +107,33 @@ pub struct EfficiencyAnalyzeArgs {
     /// Output format (`text`, `json`, or `markdown`)
     #[arg(long, value_enum, default_value_t = EfficiencyFormat::Text)]
     pub format: EfficiencyFormat,
+
+    /// Zero out `INCONCLUSIVE` or sub-threshold jitter (`< 2%`) cells to `$0.00` instead of summing statistical noise
+    #[arg(long)]
+    pub verified_only: bool,
+
+    /// Optional statistical verdict label (e.g. `VERIFIED_IMPROVED`, `INCONCLUSIVE`, `SUB_THRESHOLD_JITTER`)
+    #[arg(long)]
+    pub ab_verdict: Option<String>,
+
+    /// Optional `riffty-ab` JSON report (`compare-metrics` or `head-to-head`) from which verdict & classification are read
+    #[arg(long)]
+    pub ab_report: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct EfficiencyAggregateArgs {
+    /// Path to JSON file containing FinOps cells (array of `FinOpsCell` or `{"cells": [...]}`)
+    #[arg(long)]
+    pub input: PathBuf,
+
+    /// Zero out `INCONCLUSIVE` or sub-threshold jitter (`< 2%`) cells to `$0.00` instead of summing statistical noise
+    #[arg(long)]
+    pub verified_only: bool,
+
+    /// Output format (`text`, `json`, or `markdown`)
+    #[arg(long, value_enum, default_value_t = EfficiencyFormat::Text)]
+    pub format: EfficiencyFormat,
 }
 
 #[derive(Debug, Args)]
@@ -133,7 +163,8 @@ pub struct InfraProvidersArgs {
 
 pub fn run_efficiency(args: EfficiencyArgs) -> Result<(), String> {
     match args.command {
-        EfficiencySubcommand::Analyze(a) => run_efficiency_analyze(a),
+        EfficiencySubcommand::Analyze(a) => run_efficiency_analyze(*a),
+        EfficiencySubcommand::Aggregate(a) => run_efficiency_aggregate(a),
     }
 }
 
@@ -384,6 +415,15 @@ fn run_efficiency_analyze(args: EfficiencyAnalyzeArgs) -> Result<(), String> {
             .retain(|l| l != CORE_ONLY_CAPACITY_LIMITATION && !l.contains("modeled vCPU cost"));
     }
 
+    let (resolved_verdict, resolved_classification) =
+        resolve_ab_verdict_and_classification(args.ab_verdict.as_deref(), args.ab_report.as_ref())?;
+    EfficiencyAnalyzer::apply_verified_only_policy(
+        &mut report,
+        args.verified_only,
+        resolved_verdict.as_deref(),
+        resolved_classification.as_deref(),
+    );
+
     match args.format {
         EfficiencyFormat::Json => {
             let json = serde_json::to_string_pretty(&report)
@@ -538,6 +578,20 @@ fn render_efficiency_text(r: &EfficiencyReport) -> String {
         r.estimated_annual_savings,
         fmt_delta(r.savings_pct)
     ));
+    out.push_str(&format!(
+        "  Raw Savings Total:           ${:.2}/mo | ${:.2}/yr\n",
+        r.raw_monthly_savings, r.raw_annual_savings
+    ));
+    out.push_str(&format!(
+        "  Verified-Only Savings Total: ${:.2}/mo | ${:.2}/yr (verified_only={}{})\n",
+        r.verified_monthly_savings,
+        r.verified_annual_savings,
+        r.verified_only,
+        r.statistical_verdict
+            .as_deref()
+            .map(|v| format!(", verdict={v}"))
+            .unwrap_or_default()
+    ));
     if let Some(idle_hr) = r.idle_hourly_cost {
         out.push_str(&format!(
             "  Cluster Idle (__idle__, excluded): ${:.4}/hr (${:.2}/mo)\n",
@@ -637,6 +691,14 @@ fn render_efficiency_markdown(r: &EfficiencyReport) -> String {
         r.estimated_annual_savings,
         fmt_delta(r.savings_pct)
     ));
+    out.push_str(&format!(
+        "- **Raw Savings Total:** `${:.2}/mo` (`${:.2}/yr`)\n- **Verified-Only Savings Total:** `${:.2}/mo` (`${:.2}/yr`, `verified_only={}`)\n",
+        r.raw_monthly_savings,
+        r.raw_annual_savings,
+        r.verified_monthly_savings,
+        r.verified_annual_savings,
+        r.verified_only
+    ));
     if r.idle_hourly_cost.is_some() || r.shared_hourly_cost.is_some() {
         out.push_str("\n### Cluster Idle & Shared Overhead (Separated from Allocated Savings)\n\n");
         if let Some(idle_hr) = r.idle_hourly_cost {
@@ -661,5 +723,148 @@ fn render_efficiency_markdown(r: &EfficiencyReport) -> String {
             out.push_str(&format!("- {l}\n"));
         }
     }
+    out
+}
+
+fn resolve_ab_verdict_and_classification(
+    explicit_verdict: Option<&str>,
+    ab_report_path: Option<&PathBuf>,
+) -> Result<(Option<String>, Option<String>), String> {
+    if let Some(v) = explicit_verdict {
+        return Ok((Some(v.to_string()), None));
+    }
+    let Some(path) = ab_report_path else {
+        return Ok((None, None));
+    };
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read --ab-report '{}': {e}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid JSON in --ab-report '{}': {e}", path.display()))?;
+    let verdict = val
+        .get("overall_verdict")
+        .or_else(|| val.get("verdict"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let classification = val
+        .get("overall_classification")
+        .or_else(|| val.get("classification"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Ok((verdict, classification))
+}
+
+fn run_efficiency_aggregate(args: EfficiencyAggregateArgs) -> Result<(), String> {
+    let raw = std::fs::read_to_string(&args.input)
+        .map_err(|e| format!("failed to read {}: {e}", args.input.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid JSON in {}: {e}", args.input.display()))?;
+
+    let cells: Vec<FinOpsCell> = if val.is_array() {
+        serde_json::from_value(val)
+            .map_err(|e| format!("invalid FinOpsCell array in {}: {e}", args.input.display()))?
+    } else if let Some(arr) = val.get("cells") {
+        serde_json::from_value(arr.clone())
+            .map_err(|e| format!("invalid 'cells' array in {}: {e}", args.input.display()))?
+    } else {
+        return Err(format!(
+            "expected JSON array or {{\"cells\": [...]}} in {}",
+            args.input.display()
+        ));
+    };
+
+    let report = EfficiencyAnalyzer::aggregate_cells(&cells, args.verified_only);
+
+    match args.format {
+        EfficiencyFormat::Json => {
+            println!("{}", report.to_json_pretty()?);
+        }
+        EfficiencyFormat::Markdown => {
+            println!("{}", render_aggregate_markdown(&report));
+        }
+        EfficiencyFormat::Text => {
+            println!("{}", render_aggregate_text(&report));
+        }
+    }
+
+    Ok(())
+}
+
+fn render_aggregate_text(r: &FinOpsAggregateReport) -> String {
+    let mut out = String::new();
+    out.push_str("=== Riffty FinOps Portfolio Aggregation Report ===\n");
+    out.push_str(&format!(
+        "Mode: {} | Cells: {} total ({} verified, {} inconclusive/zeroed)\n\n",
+        if r.verified_only {
+            "verified-only"
+        } else {
+            "raw"
+        },
+        r.total_cells,
+        r.verified_cells,
+        r.zeroed_inconclusive_cells
+    ));
+    for c in &r.cells {
+        out.push_str(&format!(
+            "  - {:<24} verdict={:<22} verified={:<5} raw=${:.2}/mo  verified=${:.2}/mo  effective=${:.2}/mo\n",
+            c.cell_id,
+            c.verdict,
+            c.verified,
+            c.raw_monthly_savings,
+            c.verified_monthly_savings,
+            c.effective_monthly_savings
+        ));
+    }
+    out.push_str(&format!(
+        "\nRaw Total:           ${:.2}/mo | ${:.2}/yr\n",
+        r.raw_monthly_savings_total, r.raw_annual_savings_total
+    ));
+    out.push_str(&format!(
+        "Verified-Only Total: ${:.2}/mo | ${:.2}/yr\n",
+        r.verified_monthly_savings_total, r.verified_annual_savings_total
+    ));
+    out.push_str(&format!(
+        "Effective Total:     ${:.2}/mo | ${:.2}/yr (verified_only={})\n",
+        r.effective_monthly_savings_total, r.effective_annual_savings_total, r.verified_only
+    ));
+    out
+}
+
+fn render_aggregate_markdown(r: &FinOpsAggregateReport) -> String {
+    let mut out = String::new();
+    out.push_str("# Riffty FinOps Portfolio Aggregation Report\n\n");
+    out.push_str(&format!(
+        "- **Mode:** `{}`\n- **Cells:** `{}` total (`{}` verified, `{}` inconclusive/zeroed)\n\n",
+        if r.verified_only {
+            "verified-only"
+        } else {
+            "raw"
+        },
+        r.total_cells,
+        r.verified_cells,
+        r.zeroed_inconclusive_cells
+    ));
+    out.push_str("| Cell | Verdict | Verified | Raw $/mo | Verified $/mo | Effective $/mo |\n");
+    out.push_str("| :--- | :--- | :---: | ---: | ---: | ---: |\n");
+    for c in &r.cells {
+        out.push_str(&format!(
+            "| `{}` | `{}` | `{}` | ${:.2} | ${:.2} | ${:.2} |\n",
+            c.cell_id,
+            c.verdict,
+            c.verified,
+            c.raw_monthly_savings,
+            c.verified_monthly_savings,
+            c.effective_monthly_savings
+        ));
+    }
+    out.push_str(&format!(
+        "\n- **Raw Total:** `${:.2}/mo` (`${:.2}/yr`)\n- **Verified-Only Total:** `${:.2}/mo` (`${:.2}/yr`)\n- **Effective Total (`verified_only={}`):** `${:.2}/mo` (`${:.2}/yr`)\n",
+        r.raw_monthly_savings_total,
+        r.raw_annual_savings_total,
+        r.verified_monthly_savings_total,
+        r.verified_annual_savings_total,
+        r.verified_only,
+        r.effective_monthly_savings_total,
+        r.effective_annual_savings_total
+    ));
     out
 }
