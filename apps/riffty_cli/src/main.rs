@@ -803,17 +803,30 @@ async fn main() -> ExitCode {
             let mut lock_ok = true;
             match dispatcher::default_lockfile_path() {
                 Ok(lock_path) => {
-                    match dispatcher::verify_all_locked_plugins(&lock_path, &ws_root) {
-                        Ok((verified, failures)) => {
+                    match dispatcher::verify_all_locked_plugins_with_signature(&lock_path, &ws_root)
+                    {
+                        Ok((verified, failures, sig_status)) => {
+                            let sig_label = match sig_status {
+                                dispatcher::LockSignatureStatus::Verified {
+                                    key_source,
+                                    fingerprint,
+                                } => format!(
+                                    "Ed25519 VERIFIED ({fingerprint}, key={})",
+                                    key_source.display()
+                                ),
+                                dispatcher::LockSignatureStatus::Unsigned => {
+                                    "Ed25519 UNSIGNED".to_string()
+                                }
+                            };
                             if failures.is_empty() {
                                 println!(
-                                    "  plugins.lock: {} ({verified} pinned binary/binaries SHA-256 verified out-of-repo)",
+                                    "  plugins.lock: {} ({verified} pinned binary/binaries SHA-256 verified out-of-repo; {sig_label})",
                                     lock_path.display()
                                 );
                             } else {
                                 lock_ok = false;
                                 println!(
-                                    "  plugins.lock: INTEGRITY_FAILURE ({verified} verified, {} failed)",
+                                    "  plugins.lock: INTEGRITY_FAILURE ({verified} verified, {} failed; {sig_label})",
                                     failures.len()
                                 );
                                 for f in failures {

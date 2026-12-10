@@ -1,0 +1,8 @@
+[package]
+name = "colored"
+version = "3.1.1"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+description = "Clean-room Apache-2.0 minimal color-control shim replacing MPL-2.0 colored for Astral ty_site_packages."

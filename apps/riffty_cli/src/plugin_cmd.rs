@@ -19,10 +19,18 @@ pub enum PluginSubcommand {
     /// Remove cached lazily hydrated language runtime sidecars
     Clean,
     /// Pin installed platform binaries in out-of-repo `~/.riffty/plugins.lock` with SHA-256 digests
+    /// and optional detached Ed25519 signature (`<lockfile>.sig`)
     LockInit {
         /// Optional custom out-of-repo lockfile path (defaults to `~/.riffty/plugins.lock`)
         #[arg(long)]
         out: Option<std::path::PathBuf>,
+        /// Sign the generated lockfile with an out-of-repo Ed25519 PKCS#8 private key PEM
+        #[arg(long)]
+        sign_key: Option<std::path::PathBuf>,
+        /// Generate an out-of-repo Ed25519 keypair (`~/.riffty/plugins.key` `0600` + `.pub` SPKI PEM)
+        /// if missing and sign `<lockfile>` -> `<lockfile>.sig` (`0600`)
+        #[arg(long)]
+        generate_key: bool,
     },
 }
 
@@ -108,17 +116,39 @@ pub fn run_plugin(args: PluginArgs) -> Result<(), String> {
             }
             Ok(())
         }
-        PluginSubcommand::LockInit { out } => {
+        PluginSubcommand::LockInit {
+            out,
+            sign_key,
+            generate_key,
+        } => {
             let lock_path = match out {
                 Some(p) => p,
                 None => crate::dispatcher::default_lockfile_path().map_err(|e| e.to_string())?,
             };
-            let count = crate::dispatcher::init_default_plugins_lock(&lock_path)
-                .map_err(|e| e.to_string())?;
+            let summary = crate::dispatcher::init_default_plugins_lock_with_signing(
+                &lock_path,
+                sign_key.as_deref(),
+                generate_key,
+            )
+            .map_err(|e| e.to_string())?;
             println!(
-                "Pinned {count} verified platform binary entry(ies) into {}",
+                "Pinned {} verified platform binary entry(ies) into {}",
+                summary.count,
                 lock_path.display()
             );
+            if let Some(sig_path) = summary.sig_path {
+                println!(
+                    "  ed25519_sig: {} ({})",
+                    sig_path.display(),
+                    summary.fingerprint.as_deref().unwrap_or("VERIFIED")
+                );
+            }
+            if let Some(pub_path) = summary.pub_path {
+                println!("  ed25519_pub: {}", pub_path.display());
+            }
+            if let Some(key_path) = summary.key_path {
+                println!("  ed25519_key: {}", key_path.display());
+            }
             Ok(())
         }
     }

@@ -24,10 +24,8 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 
-# Tier 3 audited waiver: unmodified transitive dep of Astral ty_site_packages (MIT)
-exceptions = [
-    { allow = ["MPL-2.0"], crate = "colored" },
-]
+# Zero Rust copyleft exceptions (all Rust dependencies are strictly Tier-1 permissive).
+exceptions = []
 
 [bans]
 multiple-versions = "allow"

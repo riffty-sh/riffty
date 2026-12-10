@@ -18,8 +18,22 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use base64::Engine as _;
+use ring::rand::SystemRandom;
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// ASN.1 SubjectPublicKeyInfo (X.509 SPKI) DER prefix for Ed25519 (RFC 8410).
+/// Matches JDK `X509EncodedKeySpec` used by `riffty-spec` (`Ed25519CryptoSealAdapter`)
+/// and `riffty-orchestrator` (`Gate0SealVerifier`).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+const PEM_PRIVATE_HEADER: &str = "-----BEGIN RIFFTY ED25519 PRIVATE KEY-----";
+const PEM_PRIVATE_FOOTER: &str = "-----END RIFFTY ED25519 PRIVATE KEY-----";
+const PEM_PUBLIC_HEADER: &str = "-----BEGIN RIFFTY ED25519 PUBLIC KEY-----";
+const PEM_PUBLIC_FOOTER: &str = "-----END RIFFTY ED25519 PUBLIC KEY-----";
 
 /// Exit code emitted when the dispatcher rejects an untrusted/tampered plugin or policy violation.
 pub const EXIT_REJECT: u8 = 3;
@@ -114,6 +128,26 @@ pub struct LockedPluginEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockSignatureStatus {
+    /// Detached `<lockfile>.sig` cryptographically verified against an out-of-repo Ed25519 public key.
+    Verified {
+        key_source: PathBuf,
+        fingerprint: String,
+    },
+    /// No `<lockfile>.sig` present and `RIFFTY_PLUGINS_REQUIRE_SIG` is not enabled.
+    Unsigned,
+}
+
+#[derive(Debug, Clone)]
+pub struct LockInitSummary {
+    pub count: usize,
+    pub sig_path: Option<PathBuf>,
+    pub pub_path: Option<PathBuf>,
+    pub key_path: Option<PathBuf>,
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchError {
     Reject(String),
     Io(String),
@@ -141,6 +175,607 @@ pub fn default_lockfile_path() -> Result<PathBuf, DispatchError> {
             DispatchError::Reject("HOME/USERPROFILE unavailable for ~/.riffty/plugins.lock".into())
         })?;
     Ok(PathBuf::from(home).join(".riffty").join("plugins.lock"))
+}
+
+pub fn default_signing_key_path() -> Result<PathBuf, DispatchError> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map_err(|_| {
+            DispatchError::Reject("HOME/USERPROFILE unavailable for ~/.riffty/plugins.key".into())
+        })?;
+    Ok(PathBuf::from(home).join(".riffty").join("plugins.key"))
+}
+
+pub fn default_trusted_keys_dir() -> Option<PathBuf> {
+    if let Ok(override_dir) = std::env::var("RIFFTY_TRUSTED_KEYS_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(|home| PathBuf::from(home).join(".riffty").join("trusted_keys"))
+}
+
+pub fn detached_sig_path(lockfile_path: &Path) -> PathBuf {
+    let mut os = lockfile_path.as_os_str().to_os_string();
+    os.push(".sig");
+    PathBuf::from(os)
+}
+
+pub fn companion_pub_path(lockfile_path: &Path) -> PathBuf {
+    let mut os = lockfile_path.as_os_str().to_os_string();
+    os.push(".pub");
+    PathBuf::from(os)
+}
+
+fn format_spki_fingerprint(raw_pub: &[u8; 32]) -> String {
+    let mut spki = [0u8; 44];
+    spki[..12].copy_from_slice(&ED25519_SPKI_PREFIX);
+    spki[12..].copy_from_slice(raw_pub);
+    let digest = Sha256::digest(spki);
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("SHA256:{hex}")
+}
+
+fn encode_ed25519_pub_pem(raw_pub: &[u8; 32]) -> String {
+    let mut spki = [0u8; 44];
+    spki[..12].copy_from_slice(&ED25519_SPKI_PREFIX);
+    spki[12..].copy_from_slice(raw_pub);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(spki);
+    format!("{PEM_PUBLIC_HEADER}\n{b64}\n{PEM_PUBLIC_FOOTER}\n")
+}
+
+fn encode_ed25519_priv_pem(pkcs8_der: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(pkcs8_der);
+    format!("{PEM_PRIVATE_HEADER}\n{b64}\n{PEM_PRIVATE_FOOTER}\n")
+}
+
+fn decode_pem_or_base64(raw: &[u8], label: &str) -> Result<Vec<u8>, DispatchError> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|e| DispatchError::Reject(format!("{label} is not valid UTF-8: {e}")))?;
+    let compact: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+        .collect();
+    if compact.is_empty() {
+        return Err(DispatchError::Reject(format!(
+            "{label} is empty or missing base64 payload."
+        )));
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .map_err(|e| DispatchError::Reject(format!("Invalid base64 in {label}: {e}")))
+}
+
+/// Parse an Ed25519 public key from either:
+/// - raw 32-byte binary key
+/// - raw 44-byte X.509 SPKI DER
+/// - PEM or Base64 encoding of 44-byte X.509 SPKI DER (compatible with `riffty-spec` / `Gate0SealVerifier`)
+/// - PEM or Base64 encoding of 32-byte raw Ed25519 public key
+pub fn parse_ed25519_public_key_bytes(raw: &[u8]) -> Result<([u8; 32], String), DispatchError> {
+    let candidate: Vec<u8> =
+        if raw.len() == 32 || (raw.len() == 44 && raw.starts_with(&ED25519_SPKI_PREFIX)) {
+            raw.to_vec()
+        } else {
+            decode_pem_or_base64(raw, "Ed25519 public key")?
+        };
+
+    let raw_slice = if candidate.len() == 32 {
+        &candidate[..]
+    } else if candidate.len() == 44 && candidate.starts_with(&ED25519_SPKI_PREFIX) {
+        &candidate[12..44]
+    } else {
+        return Err(DispatchError::Reject(format!(
+            "Unsupported Ed25519 public key length {} (expected 32-byte raw or 44-byte X.509 SPKI DER).",
+            candidate.len()
+        )));
+    };
+
+    let mut key = [0u8; 32];
+    key.copy_from_slice(raw_slice);
+    let fp = format_spki_fingerprint(&key);
+    Ok((key, fp))
+}
+
+fn load_ed25519_keypair(priv_key_path: &Path) -> Result<Ed25519KeyPair, DispatchError> {
+    let raw = fs::read(priv_key_path).map_err(|e| {
+        DispatchError::Io(format!(
+            "Failed reading Ed25519 private key `{}`: {e}",
+            priv_key_path.display()
+        ))
+    })?;
+    let der = decode_pem_or_base64(&raw, "Ed25519 private key")?;
+    Ed25519KeyPair::from_pkcs8(&der)
+        .or_else(|_| Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der))
+        .map_err(|e| {
+            DispatchError::Reject(format!(
+                "Invalid Ed25519 PKCS#8 private key `{}`: {e}",
+                priv_key_path.display()
+            ))
+        })
+}
+
+fn ensure_path_outside_workspaces_and_safe_for_write(
+    path: &Path,
+    label: &str,
+    protected_roots: &[PathBuf],
+) -> Result<(), DispatchError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(DispatchError::Reject(format!(
+            "Refusing to write {label} through symlink `{}`.",
+            path.display()
+        )));
+    }
+    let resolved = resolve_path_via_nearest_existing_ancestor(path)?;
+    for real_ws in protected_roots {
+        let canon_ws = real_ws
+            .canonicalize()
+            .unwrap_or_else(|_| real_ws.to_path_buf());
+        if resolved.starts_with(&canon_ws) {
+            return Err(DispatchError::Reject(format!(
+                "Refusing to write {label} inside protected workspace `{}` (resolved `{}`).",
+                canon_ws.display(),
+                resolved.display()
+            )));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| DispatchError::Io(format!("cannot create `{}`: {e}", parent.display())))?;
+        let real_parent = parent.canonicalize().map_err(|e| {
+            DispatchError::Reject(format!(
+                "cannot canonicalize {label} parent `{}`: {e}",
+                parent.display()
+            ))
+        })?;
+        for real_ws in protected_roots {
+            let canon_ws = real_ws
+                .canonicalize()
+                .unwrap_or_else(|_| real_ws.to_path_buf());
+            if real_parent.starts_with(&canon_ws) {
+                return Err(DispatchError::Reject(format!(
+                    "Refusing to write {label} inside protected workspace `{}`.",
+                    canon_ws.display()
+                )));
+            }
+        }
+        let mut cur: Option<&Path> = Some(&real_parent);
+        while let Some(ancestor) = cur {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            check_dir_not_unsafe_world_writable(
+                ancestor,
+                &format!("Ancestor directory of {label}"),
+            )?;
+            cur = ancestor.parent();
+        }
+    }
+    Ok(())
+}
+
+fn atomic_write_file(target: &Path, bytes: &[u8], unix_mode: u32) -> Result<(), DispatchError> {
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("lockfile");
+    let tmp_name = format!(
+        ".{base_name}.tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = target
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(unix_mode);
+    }
+
+    {
+        let mut tmp_file = open_opts.open(&tmp_path).map_err(|e| {
+            DispatchError::Io(format!(
+                "failed creating temp `{}`: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(unix_mode)).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                DispatchError::Io(format!(
+                    "failed setting mode {:o} on `{}`: {e}",
+                    unix_mode,
+                    tmp_path.display()
+                ))
+            })?;
+        }
+        tmp_file.write_all(bytes).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            DispatchError::Io(format!("failed writing temp `{}`: {e}", tmp_path.display()))
+        })?;
+        tmp_file.sync_all().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            DispatchError::Io(format!("failed syncing temp `{}`: {e}", tmp_path.display()))
+        })?;
+    }
+
+    fs::rename(&tmp_path, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        DispatchError::Io(format!("failed finalizing `{}`: {e}", target.display()))
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(target, fs::Permissions::from_mode(unix_mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = unix_mode;
+    }
+
+    Ok(())
+}
+
+/// Generate a new out-of-repo Ed25519 keypair:
+/// - private key (PKCS#8 PEM, `0600`) at `priv_path`
+/// - public key (X.509 SPKI PEM, `0644`, compatible with `riffty-spec`/`Gate0SealVerifier`) at `pub_path`
+pub fn generate_ed25519_keypair(
+    priv_path: &Path,
+    pub_path: &Path,
+    protected_roots: &[PathBuf],
+) -> Result<String, DispatchError> {
+    ensure_path_outside_workspaces_and_safe_for_write(
+        priv_path,
+        "Ed25519 private key",
+        protected_roots,
+    )?;
+    ensure_path_outside_workspaces_and_safe_for_write(
+        pub_path,
+        "Ed25519 public key",
+        protected_roots,
+    )?;
+
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|e| DispatchError::Io(format!("Failed generating Ed25519 keypair: {e}")))?;
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|e| DispatchError::Io(format!("Failed parsing generated Ed25519 keypair: {e}")))?;
+    let mut raw_pub = [0u8; 32];
+    raw_pub.copy_from_slice(kp.public_key().as_ref());
+
+    let priv_pem = encode_ed25519_priv_pem(pkcs8.as_ref());
+    let pub_pem = encode_ed25519_pub_pem(&raw_pub);
+    let fp = format_spki_fingerprint(&raw_pub);
+
+    atomic_write_file(priv_path, priv_pem.as_bytes(), 0o600)?;
+    atomic_write_file(pub_path, pub_pem.as_bytes(), 0o644)?;
+    Ok(fp)
+}
+
+/// Sign `lockfile_path` with an out-of-repo Ed25519 PKCS#8 private key, writing:
+/// - detached `<lockfile>.sig` (Base64 of 64-byte raw Ed25519 signature, `0600`)
+/// - companion `<lockfile>.pub` (X.509 SPKI PEM, `0644`) if not already present.
+pub fn sign_lockfile_with_key(
+    lockfile_path: &Path,
+    priv_key_path: &Path,
+    protected_roots: &[PathBuf],
+) -> Result<(PathBuf, PathBuf, String), DispatchError> {
+    if let Ok(meta) = fs::symlink_metadata(priv_key_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(DispatchError::Reject(format!(
+            "Refusing symlink Ed25519 signing key `{}`.",
+            priv_key_path.display()
+        )));
+    }
+    let real_key = priv_key_path.canonicalize().map_err(|e| {
+        DispatchError::Reject(format!(
+            "Cannot resolve Ed25519 signing key `{}`: {e}",
+            priv_key_path.display()
+        ))
+    })?;
+    check_not_world_writable(&real_key, "Ed25519 signing key")?;
+    for ws in protected_roots {
+        if let Ok(real_ws) = ws.canonicalize()
+            && real_key.starts_with(&real_ws)
+        {
+            return Err(DispatchError::Reject(format!(
+                "Refusing Ed25519 signing key `{}` inside protected workspace `{}`.",
+                real_key.display(),
+                real_ws.display()
+            )));
+        }
+    }
+
+    let kp = load_ed25519_keypair(&real_key)?;
+    let mut raw_pub = [0u8; 32];
+    raw_pub.copy_from_slice(kp.public_key().as_ref());
+    let fp = format_spki_fingerprint(&raw_pub);
+
+    let lock_bytes = fs::read(lockfile_path).map_err(|e| {
+        DispatchError::Io(format!(
+            "Failed reading `{}` for Ed25519 signing: {e}",
+            lockfile_path.display()
+        ))
+    })?;
+    let sig = kp.sign(&lock_bytes);
+    let sig_b64 = format!(
+        "{}\n",
+        base64::engine::general_purpose::STANDARD.encode(sig.as_ref())
+    );
+
+    let sig_path = detached_sig_path(lockfile_path);
+    ensure_path_outside_workspaces_and_safe_for_write(
+        &sig_path,
+        "Plugin lockfile signature",
+        protected_roots,
+    )?;
+    atomic_write_file(&sig_path, sig_b64.as_bytes(), 0o600)?;
+
+    let pub_path = companion_pub_path(lockfile_path);
+    if !pub_path.exists() {
+        ensure_path_outside_workspaces_and_safe_for_write(
+            &pub_path,
+            "Plugin lockfile public key",
+            protected_roots,
+        )?;
+        let pub_pem = encode_ed25519_pub_pem(&raw_pub);
+        atomic_write_file(&pub_path, pub_pem.as_bytes(), 0o644)?;
+    }
+
+    Ok((sig_path, pub_path, fp))
+}
+
+fn require_sig_from_env() -> bool {
+    std::env::var("RIFFTY_PLUGINS_REQUIRE_SIG")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
+}
+
+fn pubkey_override_from_env() -> Option<PathBuf> {
+    std::env::var("RIFFTY_PLUGINS_PUBKEY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn validate_out_of_repo_pubkey_path(
+    path: &Path,
+    label: &str,
+    workspace_roots: &[PathBuf],
+) -> Result<PathBuf, DispatchError> {
+    let real_pub = path.canonicalize().map_err(|e| {
+        DispatchError::Reject(format!("Cannot resolve {label} `{}`: {e}", path.display()))
+    })?;
+    check_not_world_writable(&real_pub, label)?;
+    for ws in workspace_roots {
+        if let Ok(real_ws) = ws.canonicalize()
+            && real_pub.starts_with(&real_ws)
+        {
+            return Err(DispatchError::Reject(format!(
+                "Refusing {label} `{}` located inside target workspace `{}`.",
+                real_pub.display(),
+                real_ws.display()
+            )));
+        }
+    }
+    Ok(real_pub)
+}
+
+fn verify_lockfile_signature_with_config(
+    real_lock: &Path,
+    raw_bytes: &[u8],
+    workspace_roots: &[PathBuf],
+    require_sig: bool,
+    pubkey_override: Option<&Path>,
+    trusted_keys_dir: Option<&Path>,
+) -> Result<LockSignatureStatus, DispatchError> {
+    // Fail-closed even if `.sig` is absent when an explicit RIFFTY_PLUGINS_PUBKEY points in-repo.
+    let validated_override = match pubkey_override {
+        Some(p) => Some(validate_out_of_repo_pubkey_path(
+            p,
+            "Ed25519 public key (RIFFTY_PLUGINS_PUBKEY)",
+            workspace_roots,
+        )?),
+        None => None,
+    };
+
+    let sig_path = detached_sig_path(real_lock);
+    let sig_meta = match fs::symlink_metadata(&sig_path) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(DispatchError::Reject(format!(
+                "Cannot inspect detached signature `{}`: {e}",
+                sig_path.display()
+            )));
+        }
+    };
+
+    let Some(sig_meta) = sig_meta else {
+        if require_sig {
+            return Err(DispatchError::Reject(format!(
+                "Detached Ed25519 signature `{}` is missing while RIFFTY_PLUGINS_REQUIRE_SIG is enabled.",
+                sig_path.display()
+            )));
+        }
+        return Ok(LockSignatureStatus::Unsigned);
+    };
+
+    if sig_meta.file_type().is_symlink() {
+        return Err(DispatchError::Reject(format!(
+            "Refusing symlink detached signature `{}`.",
+            sig_path.display()
+        )));
+    }
+    let real_sig = sig_path.canonicalize().map_err(|e| {
+        DispatchError::Reject(format!(
+            "Cannot canonicalize detached signature `{}`: {e}",
+            sig_path.display()
+        ))
+    })?;
+    check_not_world_writable(&real_sig, "Plugin lockfile signature")?;
+    for ws in workspace_roots {
+        if let Ok(real_ws) = ws.canonicalize()
+            && real_sig.starts_with(&real_ws)
+        {
+            return Err(DispatchError::Reject(format!(
+                "Detached signature `{}` resides inside target workspace `{}` — refusing untrusted in-repo signature.",
+                real_sig.display(),
+                real_ws.display()
+            )));
+        }
+    }
+
+    let sig_raw = fs::read(&real_sig).map_err(|e| {
+        DispatchError::Io(format!(
+            "Failed reading detached signature `{}`: {e}",
+            real_sig.display()
+        ))
+    })?;
+    let sig_bytes = decode_pem_or_base64(&sig_raw, "plugins.lock.sig")?;
+    if sig_bytes.len() != 64 {
+        return Err(DispatchError::Reject(format!(
+            "Malformed Ed25519 signature `{}`: expected 64 bytes, got {}.",
+            real_sig.display(),
+            sig_bytes.len()
+        )));
+    }
+
+    let mut candidate_keys: Vec<PathBuf> = Vec::new();
+    if let Some(explicit_pub) = validated_override {
+        candidate_keys.push(explicit_pub);
+    } else {
+        let sibling_pub = companion_pub_path(real_lock);
+        if fs::symlink_metadata(&sibling_pub).is_ok() {
+            candidate_keys.push(validate_out_of_repo_pubkey_path(
+                &sibling_pub,
+                "Companion Ed25519 public key",
+                workspace_roots,
+            )?);
+        }
+        if let Some(dir) = real_lock.parent() {
+            let default_pub = dir.join("plugins.pub");
+            if default_pub != sibling_pub && fs::symlink_metadata(&default_pub).is_ok() {
+                candidate_keys.push(validate_out_of_repo_pubkey_path(
+                    &default_pub,
+                    "Default Ed25519 public key",
+                    workspace_roots,
+                )?);
+            }
+        }
+        if let Some(trust_dir) = trusted_keys_dir
+            && trust_dir.is_dir()
+        {
+            let real_trust = trust_dir.canonicalize().map_err(|e| {
+                DispatchError::Reject(format!(
+                    "Cannot canonicalize trusted keys dir `{}`: {e}",
+                    trust_dir.display()
+                ))
+            })?;
+            for ws in workspace_roots {
+                if let Ok(real_ws) = ws.canonicalize()
+                    && real_trust.starts_with(&real_ws)
+                {
+                    return Err(DispatchError::Reject(format!(
+                        "Refusing Ed25519 trusted keys directory `{}` inside target workspace `{}`.",
+                        real_trust.display(),
+                        real_ws.display()
+                    )));
+                }
+            }
+            check_dir_not_unsafe_world_writable(&real_trust, "Trusted keys directory")?;
+            if let Ok(entries) = fs::read_dir(&real_trust) {
+                let mut pub_files: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|ext| ext.to_str()) == Some("pub"))
+                    .collect();
+                pub_files.sort();
+                for pub_file in pub_files {
+                    let valid = validate_out_of_repo_pubkey_path(
+                        &pub_file,
+                        "Trusted Ed25519 public key",
+                        workspace_roots,
+                    )?;
+                    if !candidate_keys.contains(&valid) {
+                        candidate_keys.push(valid);
+                    }
+                }
+            }
+        }
+    }
+
+    if candidate_keys.is_empty() {
+        return Err(DispatchError::Reject(format!(
+            "Detached Ed25519 signature `{}` is present, but no trusted out-of-repo public key was found (set RIFFTY_PLUGINS_PUBKEY, place `{}` or populate `~/.riffty/trusted_keys/*.pub`).",
+            real_sig.display(),
+            companion_pub_path(real_lock).display()
+        )));
+    }
+
+    for key_path in candidate_keys {
+        let key_raw = fs::read(&key_path).map_err(|e| {
+            DispatchError::Io(format!(
+                "Failed reading Ed25519 public key `{}`: {e}",
+                key_path.display()
+            ))
+        })?;
+        let (raw_pub, fp) = parse_ed25519_public_key_bytes(&key_raw)?;
+        let verifier = UnparsedPublicKey::new(&ED25519, raw_pub);
+        if verifier.verify(raw_bytes, &sig_bytes).is_ok() {
+            return Ok(LockSignatureStatus::Verified {
+                key_source: key_path,
+                fingerprint: fp,
+            });
+        }
+    }
+
+    Err(DispatchError::Reject(format!(
+        "Ed25519 signature verification FAILED for `{}` (`{}`) — lockfile or signature was tampered with.",
+        real_lock.display(),
+        real_sig.display()
+    )))
+}
+
+fn verify_lockfile_signature(
+    real_lock: &Path,
+    raw_bytes: &[u8],
+    workspace_roots: &[PathBuf],
+) -> Result<LockSignatureStatus, DispatchError> {
+    let require_sig = require_sig_from_env();
+    let pubkey_override = pubkey_override_from_env();
+    let trusted_dir = default_trusted_keys_dir();
+    verify_lockfile_signature_with_config(
+        real_lock,
+        raw_bytes,
+        workspace_roots,
+        require_sig,
+        pubkey_override.as_deref(),
+        trusted_dir.as_deref(),
+    )
 }
 
 pub fn compute_file_sha256(path: &Path) -> Result<String, DispatchError> {
@@ -447,10 +1082,10 @@ pub fn load_and_verify_lockfile(
     load_and_verify_lockfile_multi(lockfile_path, &[workspace_root.to_path_buf()])
 }
 
-fn load_and_verify_lockfile_multi(
+fn load_and_verify_lockfile_multi_with_sig(
     lockfile_path: &Path,
     workspace_roots: &[PathBuf],
-) -> Result<PluginsLockfile, DispatchError> {
+) -> Result<(PluginsLockfile, LockSignatureStatus), DispatchError> {
     if !lockfile_path.is_file() {
         return Err(DispatchError::Reject(format!(
             "Out-of-repo plugin lockfile missing at `{}`. Run `riffty runtime lock-init` to pin trusted platform binaries.",
@@ -474,9 +1109,12 @@ fn load_and_verify_lockfile_multi(
         }
     }
 
-    let raw = fs::read_to_string(&real_lock)
+    let raw_bytes = fs::read(&real_lock)
         .map_err(|e| DispatchError::Io(format!("Failed reading `{}`: {e}", real_lock.display())))?;
-    let parsed: PluginsLockfile = toml::from_str(&raw)
+    let sig_status = verify_lockfile_signature(&real_lock, &raw_bytes, workspace_roots)?;
+    let raw = std::str::from_utf8(&raw_bytes)
+        .map_err(|e| DispatchError::Reject(format!("Invalid UTF-8 in plugins.lock: {e}")))?;
+    let parsed: PluginsLockfile = toml::from_str(raw)
         .map_err(|e| DispatchError::Reject(format!("Invalid plugins.lock TOML: {e}")))?;
     if parsed.version != 1 {
         return Err(DispatchError::Reject(format!(
@@ -484,7 +1122,14 @@ fn load_and_verify_lockfile_multi(
             parsed.version
         )));
     }
-    Ok(parsed)
+    Ok((parsed, sig_status))
+}
+
+fn load_and_verify_lockfile_multi(
+    lockfile_path: &Path,
+    workspace_roots: &[PathBuf],
+) -> Result<PluginsLockfile, DispatchError> {
+    load_and_verify_lockfile_multi_with_sig(lockfile_path, workspace_roots).map(|(lock, _)| lock)
 }
 
 #[cfg(test)]
@@ -548,14 +1193,15 @@ fn verify_locked_plugin_multi(
     Ok((real_bin, entry.clone()))
 }
 
-/// Verify SHA-256 integrity of every pinned plugin in `lockfile_path` for `riffty status`,
-/// always enforcing containment against BOTH `workspace_root` and canonicalized CWD.
-pub fn verify_all_locked_plugins(
+/// Verify SHA-256 integrity of every pinned plugin in `lockfile_path` AND detached Ed25519
+/// signature status for `riffty status`, always enforcing containment against BOTH
+/// `workspace_root` and canonicalized CWD.
+pub fn verify_all_locked_plugins_with_signature(
     lockfile_path: &Path,
     workspace_root: &Path,
-) -> Result<(usize, Vec<String>), DispatchError> {
+) -> Result<(usize, Vec<String>, LockSignatureStatus), DispatchError> {
     let roots = collect_protected_workspace_roots(workspace_root, &[]);
-    let lock = load_and_verify_lockfile_multi(lockfile_path, &roots)?;
+    let (lock, sig_status) = load_and_verify_lockfile_multi_with_sig(lockfile_path, &roots)?;
     let mut verified = 0usize;
     let mut failures = Vec::new();
     for name in lock.plugins.keys() {
@@ -564,7 +1210,16 @@ pub fn verify_all_locked_plugins(
             Err(err) => failures.push(format!("{name}: {err}")),
         }
     }
-    Ok((verified, failures))
+    Ok((verified, failures, sig_status))
+}
+
+#[cfg(test)]
+pub fn verify_all_locked_plugins(
+    lockfile_path: &Path,
+    workspace_root: &Path,
+) -> Result<(usize, Vec<String>), DispatchError> {
+    verify_all_locked_plugins_with_signature(lockfile_path, workspace_root)
+        .map(|(verified, failures, _)| (verified, failures))
 }
 
 pub fn dispatch_locked_plugin(
@@ -820,10 +1475,15 @@ fn init_plugins_lock_with_dirs(
 }
 
 /// Initialize or refresh `~/.riffty/plugins.lock` (refusing in-workspace `--out` paths,
-/// including non-existent nested subdirectories inside CWD).
+/// including non-existent nested subdirectories inside CWD), optionally generating an Ed25519
+/// keypair and writing a detached `<lockfile>.sig` (`0600`) + `<lockfile>.pub` (X.509 SPKI PEM).
 /// Prefers standalone out-of-repo `~/.riffty/bin/<bin>`, falling back to `~/.local/bin/<bin>`
 /// and `$PATH`, while enforcing SHA-256, out-of-repo, non-world-writable, and `0600` guarantees.
-pub fn init_default_plugins_lock(lockfile_path: &Path) -> Result<usize, DispatchError> {
+pub fn init_default_plugins_lock_with_signing(
+    lockfile_path: &Path,
+    sign_key: Option<&Path>,
+    generate_key: bool,
+) -> Result<LockInitSummary, DispatchError> {
     let mut protected_roots = Vec::new();
     if let Ok(cwd) = std::env::current_dir()
         && let Ok(real_cwd) = cwd.canonicalize()
@@ -847,7 +1507,57 @@ pub fn init_default_plugins_lock(lockfile_path: &Path) -> Result<usize, Dispatch
         }
     }
 
-    init_plugins_lock_with_dirs(lockfile_path, &search_dirs, &protected_roots)
+    let count = init_plugins_lock_with_dirs(lockfile_path, &search_dirs, &protected_roots)?;
+
+    if !generate_key && sign_key.is_none() {
+        return Ok(LockInitSummary {
+            count,
+            sig_path: None,
+            pub_path: None,
+            key_path: None,
+            fingerprint: None,
+        });
+    }
+
+    let resolved_key_path = match sign_key {
+        Some(p) => p.to_path_buf(),
+        None => default_signing_key_path()?,
+    };
+
+    if generate_key && !resolved_key_path.exists() {
+        let companion_pub = companion_pub_path(lockfile_path);
+        let _ = generate_ed25519_keypair(&resolved_key_path, &companion_pub, &protected_roots)?;
+        if let Some(key_parent) = resolved_key_path.parent() {
+            let default_pub = key_parent.join("plugins.pub");
+            if default_pub != companion_pub
+                && !default_pub.exists()
+                && let Ok(pub_bytes) = fs::read(&companion_pub)
+            {
+                let _ = ensure_path_outside_workspaces_and_safe_for_write(
+                    &default_pub,
+                    "Default Ed25519 public key",
+                    &protected_roots,
+                )
+                .and_then(|()| atomic_write_file(&default_pub, &pub_bytes, 0o644));
+            }
+        }
+    }
+
+    let (sig_path, pub_path, fingerprint) =
+        sign_lockfile_with_key(lockfile_path, &resolved_key_path, &protected_roots)?;
+
+    Ok(LockInitSummary {
+        count,
+        sig_path: Some(sig_path),
+        pub_path: Some(pub_path),
+        key_path: Some(resolved_key_path),
+        fingerprint: Some(fingerprint),
+    })
+}
+
+#[cfg(test)]
+pub fn init_default_plugins_lock(lockfile_path: &Path) -> Result<usize, DispatchError> {
+    init_default_plugins_lock_with_signing(lockfile_path, None, false).map(|s| s.count)
 }
 
 #[cfg(test)]
@@ -1487,6 +2197,206 @@ mod tests {
         assert_eq!(review.sha256, compute_file_sha256(&gov_bin).unwrap());
         assert_eq!(review.default_args, vec!["review".to_string()]);
         assert!(review.allow_env.is_empty());
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn ed25519_sign_verify_and_fail_closed_tamper_and_in_repo_key_rejection() {
+        let ws = make_temp_dir("ed25519_ws");
+        let outside = make_temp_dir("ed25519_outside");
+        let bin_dir = outside.join("bin");
+        let trust_dir = outside.join("trusted_keys");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&trust_dir).unwrap();
+
+        let orch_bin = bin_dir.join("riffty-orchestrator");
+        fs::write(&orch_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&orch_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let lock_path = outside.join("plugins.lock");
+        let priv_key = outside.join("plugins.key");
+        let pub_key = outside.join("plugins.lock.pub");
+        let real_ws = ws.canonicalize().unwrap();
+
+        let count =
+            init_plugins_lock_with_dirs(&lock_path, &[bin_dir], std::slice::from_ref(&real_ws))
+                .expect("init lockfile");
+        assert!(count >= 4);
+
+        let gen_fp = generate_ed25519_keypair(&priv_key, &pub_key, std::slice::from_ref(&real_ws))
+            .expect("generate Ed25519 keypair");
+        assert!(gen_fp.starts_with("SHA256:"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = fs::metadata(&priv_key).unwrap().permissions().mode() & 0o777;
+            assert_eq!(key_mode, 0o600, "Ed25519 private key must be 0600");
+        }
+
+        let (sig_path, signed_pub, sign_fp) =
+            sign_lockfile_with_key(&lock_path, &priv_key, std::slice::from_ref(&real_ws))
+                .expect("sign lockfile");
+        assert_eq!(gen_fp, sign_fp);
+        assert_eq!(signed_pub, pub_key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sig_mode = fs::metadata(&sig_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(sig_mode, 0o600, "plugins.lock.sig must be 0600");
+        }
+
+        // 1. Valid verification via companion X.509 SPKI PEM `.pub`
+        let real_lock = lock_path.canonicalize().unwrap();
+        let lock_bytes = fs::read(&real_lock).unwrap();
+        let status = verify_lockfile_signature_with_config(
+            &real_lock,
+            &lock_bytes,
+            std::slice::from_ref(&real_ws),
+            true,
+            None,
+            Some(&trust_dir),
+        )
+        .expect("valid Ed25519 signature must verify");
+        assert!(
+            matches!(status, LockSignatureStatus::Verified { ref fingerprint, .. } if fingerprint == &sign_fp),
+            "expected Verified({sign_fp}), got {status:?}"
+        );
+
+        // 2. Valid verification via raw 32-byte key in RIFFTY_PLUGINS_PUBKEY override
+        let (raw_pub_32, parsed_fp) =
+            parse_ed25519_public_key_bytes(&fs::read(&pub_key).unwrap()).unwrap();
+        assert_eq!(parsed_fp, sign_fp);
+        let raw_pub_file = outside.join("raw32.pub");
+        fs::write(&raw_pub_file, raw_pub_32).unwrap();
+        let status_raw = verify_lockfile_signature_with_config(
+            &real_lock,
+            &lock_bytes,
+            std::slice::from_ref(&real_ws),
+            true,
+            Some(&raw_pub_file),
+            None,
+        )
+        .expect("raw 32-byte Ed25519 public key must verify");
+        assert!(matches!(status_raw, LockSignatureStatus::Verified { .. }));
+
+        // 3. Valid verification via trusted_keys/*.pub directory when companion .pub is absent
+        let trust_pub = trust_dir.join("operator.pub");
+        fs::copy(&pub_key, &trust_pub).unwrap();
+        fs::remove_file(&pub_key).unwrap();
+        let status_trust = verify_lockfile_signature_with_config(
+            &real_lock,
+            &lock_bytes,
+            std::slice::from_ref(&real_ws),
+            true,
+            None,
+            Some(&trust_dir),
+        )
+        .expect("trusted_keys/*.pub must verify");
+        assert!(matches!(status_trust, LockSignatureStatus::Verified { .. }));
+
+        // 4. Tampered plugins.lock bytes -> REJECT
+        let mut tampered_lock = lock_bytes.clone();
+        tampered_lock.extend_from_slice(b"\n# tampered\n");
+        let err_tamper_lock = verify_lockfile_signature_with_config(
+            &real_lock,
+            &tampered_lock,
+            std::slice::from_ref(&real_ws),
+            false,
+            None,
+            Some(&trust_dir),
+        )
+        .expect_err("tampered plugins.lock must be rejected");
+        assert!(
+            matches!(err_tamper_lock, DispatchError::Reject(ref m) if m.contains("Ed25519 signature verification FAILED")),
+            "unexpected error: {err_tamper_lock:?}"
+        );
+
+        // 5. Tampered plugins.lock.sig -> REJECT
+        let orig_sig = fs::read_to_string(&sig_path).unwrap();
+        let mut bad_sig_bytes = decode_pem_or_base64(orig_sig.as_bytes(), "sig").unwrap();
+        bad_sig_bytes[0] ^= 0xff;
+        fs::write(
+            &sig_path,
+            format!(
+                "{}\n",
+                base64::engine::general_purpose::STANDARD.encode(&bad_sig_bytes)
+            ),
+        )
+        .unwrap();
+        let err_tamper_sig = verify_lockfile_signature_with_config(
+            &real_lock,
+            &lock_bytes,
+            std::slice::from_ref(&real_ws),
+            false,
+            None,
+            Some(&trust_dir),
+        )
+        .expect_err("tampered plugins.lock.sig must be rejected");
+        assert!(
+            matches!(err_tamper_sig, DispatchError::Reject(ref m) if m.contains("Ed25519 signature verification FAILED")),
+            "unexpected error: {err_tamper_sig:?}"
+        );
+
+        // 6. Missing .sig with require_sig=true -> REJECT (and require_sig=false -> Unsigned)
+        fs::remove_file(&sig_path).unwrap();
+        let err_missing_sig = verify_lockfile_signature_with_config(
+            &real_lock,
+            &lock_bytes,
+            std::slice::from_ref(&real_ws),
+            true,
+            None,
+            Some(&trust_dir),
+        )
+        .expect_err("missing .sig with RIFFTY_PLUGINS_REQUIRE_SIG=1 must be rejected");
+        assert!(
+            matches!(err_missing_sig, DispatchError::Reject(ref m) if m.contains("RIFFTY_PLUGINS_REQUIRE_SIG")),
+            "unexpected error: {err_missing_sig:?}"
+        );
+        let unsigned = verify_lockfile_signature_with_config(
+            &real_lock,
+            &lock_bytes,
+            std::slice::from_ref(&real_ws),
+            false,
+            None,
+            Some(&trust_dir),
+        )
+        .expect("missing .sig without require_sig should be Unsigned");
+        assert_eq!(unsigned, LockSignatureStatus::Unsigned);
+
+        // 7. In-repo public key (RIFFTY_PLUGINS_PUBKEY) -> REJECT
+        let in_repo_pub = ws.join("evil.pub");
+        fs::copy(&trust_pub, &in_repo_pub).unwrap();
+        let err_in_repo_pub = verify_lockfile_signature_with_config(
+            &real_lock,
+            &lock_bytes,
+            std::slice::from_ref(&real_ws),
+            false,
+            Some(&in_repo_pub),
+            None,
+        )
+        .expect_err("in-repo RIFFTY_PLUGINS_PUBKEY must be rejected");
+        assert!(
+            matches!(err_in_repo_pub, DispatchError::Reject(ref m) if m.contains("inside target workspace")),
+            "unexpected error: {err_in_repo_pub:?}"
+        );
+
+        // 8. In-repo signing key -> REJECT
+        let in_repo_priv = ws.join("evil.key");
+        fs::copy(&priv_key, &in_repo_priv).unwrap();
+        let err_in_repo_sign =
+            sign_lockfile_with_key(&lock_path, &in_repo_priv, std::slice::from_ref(&real_ws))
+                .expect_err("in-repo signing key must be rejected");
+        assert!(
+            matches!(err_in_repo_sign, DispatchError::Reject(ref m) if m.contains("inside protected workspace")),
+            "unexpected error: {err_in_repo_sign:?}"
+        );
 
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&outside);

@@ -1738,3 +1738,149 @@ fn cli_report_source_date_epoch_is_byte_reproducible_and_blocks_non_advisory_mem
 
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[test]
+fn e2e_plugins_lock_ed25519_sign_status_and_fail_closed_tamper_checks() {
+    let base = std::env::temp_dir().join(format!("riffty_e2e_ed25519_lock_{}", std::process::id()));
+    let ws = base.join("workspace");
+    let outside = base.join("outside");
+    let fake_home = outside.join("home");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(fake_home.join(".riffty/bin")).unwrap();
+
+    let lock_path = outside.join("plugins.lock");
+    let key_path = outside.join("plugins.key");
+    let sig_path = outside.join("plugins.lock.sig");
+    let pub_path = outside.join("plugins.lock.pub");
+    let bin = env!("CARGO_BIN_EXE_riffty");
+
+    // 1. `riffty runtime lock-init --out <outside>/plugins.lock --generate-key --sign-key <outside>/plugins.key`
+    let init_out = Command::new(bin)
+        .current_dir(&ws)
+        .env("HOME", &fake_home)
+        .args([
+            "runtime",
+            "lock-init",
+            "--out",
+            lock_path.to_str().unwrap(),
+            "--generate-key",
+            "--sign-key",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run riffty runtime lock-init --generate-key");
+    assert!(
+        init_out.status.success(),
+        "lock-init --generate-key failed: stderr={}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_stdout = String::from_utf8_lossy(&init_out.stdout);
+    assert!(
+        init_stdout.contains("ed25519_sig:"),
+        "expected ed25519_sig in lock-init output:\n{init_stdout}"
+    );
+    assert!(sig_path.is_file(), "plugins.lock.sig should exist");
+    assert!(pub_path.is_file(), "plugins.lock.pub should exist");
+    assert!(key_path.is_file(), "plugins.key should exist");
+
+    // 2. `riffty status` verifies Ed25519 signature and prints `Ed25519 VERIFIED (SHA256:...)`
+    let status_ok = Command::new(bin)
+        .current_dir(&ws)
+        .env("HOME", &fake_home)
+        .env("RIFFTY_PLUGINS_LOCK", &lock_path)
+        .env("RIFFTY_PLUGINS_REQUIRE_SIG", "1")
+        .args(["status", ws.to_str().unwrap()])
+        .output()
+        .expect("run riffty status");
+    assert!(
+        status_ok.status.success(),
+        "riffty status should pass with valid Ed25519 signature: stdout={}, stderr={}",
+        String::from_utf8_lossy(&status_ok.stdout),
+        String::from_utf8_lossy(&status_ok.stderr)
+    );
+    let status_stdout = String::from_utf8_lossy(&status_ok.stdout);
+    assert!(
+        status_stdout.contains("Ed25519 VERIFIED (SHA256:"),
+        "expected Ed25519 VERIFIED in status output:\n{status_stdout}"
+    );
+
+    // 3. Tamper plugins.lock -> `riffty status` rejects with EXIT_REJECT (3)
+    let orig_lock = std::fs::read(&lock_path).unwrap();
+    let mut tampered_lock = orig_lock.clone();
+    tampered_lock.extend_from_slice(b"\n# tampered\n");
+    std::fs::write(&lock_path, &tampered_lock).unwrap();
+    let status_tampered_lock = Command::new(bin)
+        .current_dir(&ws)
+        .env("HOME", &fake_home)
+        .env("RIFFTY_PLUGINS_LOCK", &lock_path)
+        .args(["status", ws.to_str().unwrap()])
+        .output()
+        .expect("run riffty status on tampered lock");
+    assert_eq!(
+        status_tampered_lock.status.code(),
+        Some(3),
+        "tampered plugins.lock must exit 3: stdout={}",
+        String::from_utf8_lossy(&status_tampered_lock.stdout)
+    );
+    std::fs::write(&lock_path, &orig_lock).unwrap();
+
+    // 4. Tamper plugins.lock.sig -> `riffty status` rejects with EXIT_REJECT (3)
+    let orig_sig = std::fs::read(&sig_path).unwrap();
+    std::fs::write(
+        &sig_path,
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n",
+    )
+    .unwrap();
+    let status_tampered_sig = Command::new(bin)
+        .current_dir(&ws)
+        .env("HOME", &fake_home)
+        .env("RIFFTY_PLUGINS_LOCK", &lock_path)
+        .args(["status", ws.to_str().unwrap()])
+        .output()
+        .expect("run riffty status on tampered sig");
+    assert_eq!(
+        status_tampered_sig.status.code(),
+        Some(3),
+        "tampered plugins.lock.sig must exit 3: stdout={}",
+        String::from_utf8_lossy(&status_tampered_sig.stdout)
+    );
+
+    // 5. Missing plugins.lock.sig + RIFFTY_PLUGINS_REQUIRE_SIG=1 -> `riffty status` rejects with EXIT_REJECT (3)
+    std::fs::remove_file(&sig_path).unwrap();
+    let status_missing_sig = Command::new(bin)
+        .current_dir(&ws)
+        .env("HOME", &fake_home)
+        .env("RIFFTY_PLUGINS_LOCK", &lock_path)
+        .env("RIFFTY_PLUGINS_REQUIRE_SIG", "1")
+        .args(["status", ws.to_str().unwrap()])
+        .output()
+        .expect("run riffty status on missing sig with REQUIRE_SIG=1");
+    assert_eq!(
+        status_missing_sig.status.code(),
+        Some(3),
+        "missing sig with RIFFTY_PLUGINS_REQUIRE_SIG=1 must exit 3: stdout={}",
+        String::from_utf8_lossy(&status_missing_sig.stdout)
+    );
+
+    // 6. Restore sig, point RIFFTY_PLUGINS_PUBKEY inside workspace -> rejects with EXIT_REJECT (3)
+    std::fs::write(&sig_path, &orig_sig).unwrap();
+    let in_repo_pub = ws.join("evil.pub");
+    std::fs::copy(&pub_path, &in_repo_pub).unwrap();
+    let status_in_repo_pub = Command::new(bin)
+        .current_dir(&ws)
+        .env("HOME", &fake_home)
+        .env("RIFFTY_PLUGINS_LOCK", &lock_path)
+        .env("RIFFTY_PLUGINS_PUBKEY", &in_repo_pub)
+        .args(["status", ws.to_str().unwrap()])
+        .output()
+        .expect("run riffty status with in-repo pubkey");
+    assert_eq!(
+        status_in_repo_pub.status.code(),
+        Some(3),
+        "in-repo RIFFTY_PLUGINS_PUBKEY must exit 3: stdout={}",
+        String::from_utf8_lossy(&status_in_repo_pub.stdout)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
