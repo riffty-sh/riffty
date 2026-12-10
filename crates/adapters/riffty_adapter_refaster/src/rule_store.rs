@@ -370,7 +370,7 @@ fn match_pattern_for_lang(
 fn match_spec_for_lang(spec: &RefasterRuleSpec, source: &str) -> Vec<riffty_core::PatternMatch> {
     match_pattern_for_lang(spec.language, source, &spec.pattern)
         .into_iter()
-        .filter(|m| passes_syntactic_guards(&spec.guards, m, source))
+        .filter(|m| passes_syntactic_guards(spec, m, source))
         .collect()
 }
 

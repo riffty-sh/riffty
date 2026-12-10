@@ -1,4 +1,6 @@
+pub mod lexical;
 pub mod rule_store;
+pub use lexical::strip_comments_and_strings;
 pub use rule_store::{
     CompiledDbSummary, InlineFixCase, InlineRuleTests, PackRequires, RuleTestFailure,
     RuleTestSummary, SqliteQueryResult, WorkspaceManifest, compile_yaml_to_sqlite,
@@ -98,6 +100,8 @@ struct RawRefasterRuleSpec {
     pub checklist: Vec<String>,
     #[serde(default)]
     pub reference_url: Option<String>,
+    #[serde(default, alias = "lexical_strip")]
+    pub strip_comments_and_strings: bool,
     #[serde(default)]
     pub tests: InlineRuleTests,
 }
@@ -185,6 +189,8 @@ pub struct RefasterRuleSpec {
     pub checklist: Vec<String>,
     #[serde(default)]
     pub reference_url: Option<String>,
+    #[serde(default, alias = "lexical_strip")]
+    pub strip_comments_and_strings: bool,
     #[serde(default)]
     pub tests: InlineRuleTests,
 }
@@ -325,9 +331,13 @@ pub enum RefasterGuard {
     },
     FileContainsRegex {
         regex: String,
+        #[serde(default, alias = "lexical_strip")]
+        strip_comments_and_strings: bool,
     },
     FileNotContainsRegex {
         regex: String,
+        #[serde(default, alias = "lexical_strip")]
+        strip_comments_and_strings: bool,
     },
 }
 
@@ -450,6 +460,7 @@ impl RefasterYamlRule {
                 manual_reason: None,
                 checklist: Vec::new(),
                 reference_url: None,
+                strip_comments_and_strings: false,
                 tests: InlineRuleTests::default(),
             });
         }
@@ -501,6 +512,7 @@ impl RefasterYamlRule {
                 manual_reason: None,
                 checklist: Vec::new(),
                 reference_url: None,
+                strip_comments_and_strings: false,
                 tests: InlineRuleTests::default(),
             });
         }
@@ -527,6 +539,7 @@ impl RefasterYamlRule {
                 manual_reason: raw.manual_reason,
                 checklist: raw.checklist,
                 reference_url: raw.reference_url,
+                strip_comments_and_strings: raw.strip_comments_and_strings,
                 tests: raw.tests,
             });
         }
@@ -1138,10 +1151,29 @@ impl RulePlugin for RefasterYamlRule {
             return Vec::new();
         };
 
+        let needs_strip = self.spec.guards.iter().any(|g| match g {
+            RefasterGuard::FileContainsRegex {
+                strip_comments_and_strings,
+                ..
+            }
+            | RefasterGuard::FileNotContainsRegex {
+                strip_comments_and_strings,
+                ..
+            } => *strip_comments_and_strings || self.spec.strip_comments_and_strings,
+            _ => false,
+        });
+        let stripped_source =
+            needs_strip.then(|| strip_comments_and_strings(&view.tree.source, self.spec.language));
+
         let mut diagnostics = Vec::new();
         for m in matches {
-            let Some((type_proof, force_unsafe)) = evaluate_guards(&self.spec.guards, &m, view)
-            else {
+            let Some((type_proof, force_unsafe)) = evaluate_guards(
+                &self.spec.guards,
+                self.spec.strip_comments_and_strings,
+                stripped_source.as_deref(),
+                &m,
+                view,
+            ) else {
                 continue;
             };
 
@@ -1216,11 +1248,12 @@ fn resolve_target_range(target: Option<&str>, m: &PatternMatch) -> Option<TextRa
 /// `file_contains_regex`, `file_not_contains_regex`) without requiring a semantic type oracle.
 /// Semantic guards return `true` here so inline `rules test` remains backward-compatible.
 pub(crate) fn passes_syntactic_guards(
-    guards: &[RefasterGuard],
+    spec: &RefasterRuleSpec,
     m: &PatternMatch,
     source: &str,
 ) -> bool {
-    for guard in guards {
+    let mut stripped_cache: Option<String> = None;
+    for guard in &spec.guards {
         match guard {
             RefasterGuard::MetavarRegex { target, regex } => {
                 let Some(span) = resolve_target_range(target.as_deref(), m) else {
@@ -1250,19 +1283,39 @@ pub(crate) fn passes_syntactic_guards(
                     return false;
                 }
             }
-            RefasterGuard::FileContainsRegex { regex } => {
+            RefasterGuard::FileContainsRegex {
+                regex,
+                strip_comments_and_strings: guard_strip,
+            } => {
                 let Ok(re) = compile_cached_regex(regex) else {
                     return false;
                 };
-                if !re.is_match(source) {
+                let haystack = if *guard_strip || spec.strip_comments_and_strings {
+                    stripped_cache
+                        .get_or_insert_with(|| strip_comments_and_strings(source, spec.language))
+                        .as_str()
+                } else {
+                    source
+                };
+                if !re.is_match(haystack) {
                     return false;
                 }
             }
-            RefasterGuard::FileNotContainsRegex { regex } => {
+            RefasterGuard::FileNotContainsRegex {
+                regex,
+                strip_comments_and_strings: guard_strip,
+            } => {
                 let Ok(re) = compile_cached_regex(regex) else {
                     return false;
                 };
-                if re.is_match(source) {
+                let haystack = if *guard_strip || spec.strip_comments_and_strings {
+                    stripped_cache
+                        .get_or_insert_with(|| strip_comments_and_strings(source, spec.language))
+                        .as_str()
+                } else {
+                    source
+                };
+                if re.is_match(haystack) {
                     return false;
                 }
             }
@@ -1274,6 +1327,8 @@ pub(crate) fn passes_syntactic_guards(
 
 fn evaluate_guards(
     guards: &[RefasterGuard],
+    rule_strip_comments_and_strings: bool,
+    stripped_source: Option<&str>,
     m: &PatternMatch,
     view: &AnalysisView<'_>,
 ) -> Option<(Option<serde_json::Value>, bool)> {
@@ -1436,16 +1491,32 @@ fn evaluate_guards(
                 }
                 proof_map.insert("metavar_not_regex".to_string(), serde_json::json!(regex));
             }
-            RefasterGuard::FileContainsRegex { regex } => {
+            RefasterGuard::FileContainsRegex {
+                regex,
+                strip_comments_and_strings: guard_strip,
+            } => {
                 let re = compile_cached_regex(regex).ok()?;
-                if !re.is_match(&view.tree.source) {
+                let haystack = if *guard_strip || rule_strip_comments_and_strings {
+                    stripped_source.unwrap_or(&view.tree.source)
+                } else {
+                    &view.tree.source
+                };
+                if !re.is_match(haystack) {
                     return None;
                 }
                 proof_map.insert("file_contains_regex".to_string(), serde_json::json!(regex));
             }
-            RefasterGuard::FileNotContainsRegex { regex } => {
+            RefasterGuard::FileNotContainsRegex {
+                regex,
+                strip_comments_and_strings: guard_strip,
+            } => {
                 let re = compile_cached_regex(regex).ok()?;
-                if re.is_match(&view.tree.source) {
+                let haystack = if *guard_strip || rule_strip_comments_and_strings {
+                    stripped_source.unwrap_or(&view.tree.source)
+                } else {
+                    &view.tree.source
+                };
+                if re.is_match(haystack) {
                     return None;
                 }
                 proof_map.insert(
@@ -2613,6 +2684,205 @@ rules:
             let diags = py_rule.evaluate(&root_node, &view);
             assert_eq!(diags.len(), expect_hits, "src={src}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lexical_strip_blocks_comment_and_dead_string_bypasses_across_languages() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("riffty_lexical_strip_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml_path = dir.join("lexical_strip.yml");
+        std::fs::write(
+            &yaml_path,
+            r#"pack: test-lexical-strip
+rules:
+  - id: TEST-LEX-PY-001
+    language: python
+    name: py-guard-level-strip
+    severity: warning
+    applicability: manual_only
+    message: "Missing max_body_size enforcement"
+    pattern: "FastAPI($$$ARGS)"
+    guards:
+      - kind: file_not_contains_regex
+        strip_comments_and_strings: true
+        regex: '\bmax_body_size\b'
+    tests:
+      must_match:
+        - |
+          from fastapi import FastAPI
+          # max_body_size = 1024
+          app = FastAPI()
+        - |
+          from fastapi import FastAPI
+          DEAD = "max_body_size"
+          app = FastAPI()
+        - |
+          from fastapi import FastAPI
+          """
+          max_body_size
+          """
+          app = FastAPI()
+      must_not_match:
+        - |
+          from fastapi import FastAPI
+          max_body_size = 10 * 1024 * 1024
+          app = FastAPI()
+  - id: TEST-LEX-PY-002
+    language: python
+    name: py-rule-level-lexical-strip-alias
+    severity: warning
+    applicability: manual_only
+    lexical_strip: true
+    message: "Missing max_body_size enforcement (rule-level)"
+    pattern: "Starlette($$$ARGS)"
+    guards:
+      - kind: file_not_contains_regex
+        regex: '\bmax_body_size\b'
+    tests:
+      must_match:
+        - |
+          from starlette.applications import Starlette
+          # max_body_size
+          DEAD = 'max_body_size'
+          app = Starlette()
+      must_not_match:
+        - |
+          from starlette.applications import Starlette
+          max_body_size = 1024
+          app = Starlette()
+  - id: TEST-LEX-JSTS-001
+    language: typescript
+    name: jsts-strip-comments-and-template-literals
+    severity: warning
+    applicability: manual_only
+    strip_comments_and_strings: true
+    message: "Missing max_body_size enforcement in TS"
+    pattern: "express()"
+    guards:
+      - kind: file_not_contains_regex
+        regex: '\bmax_body_size\b'
+    tests:
+      must_match:
+        - |
+          // max_body_size
+          /* max_body_size */
+          const dead1 = "max_body_size";
+          const dead2 = `template max_body_size`;
+          const app = express();
+      must_not_match:
+        - |
+          const max_body_size = 1024;
+          const app = express();
+  - id: TEST-LEX-JAVA-001
+    language: java
+    name: java-strip-comments-and-strings
+    severity: warning
+    applicability: manual_only
+    strip_comments_and_strings: true
+    message: "Missing max_body_size enforcement in Java"
+    pattern: "$FILE.getBytes()"
+    guards:
+      - kind: file_not_contains_regex
+        regex: '\bmax_body_size\b'
+    tests:
+      must_match:
+        - |
+          class Upload {
+              // max_body_size
+              /* max_body_size */
+              String dead = "max_body_size";
+              byte[] read(MultipartFile f) throws Exception { return f.getBytes(); }
+          }
+      must_not_match:
+        - |
+          class Upload {
+              int max_body_size = 1024;
+              byte[] read(MultipartFile f) throws Exception { return f.getBytes(); }
+          }
+"#,
+        )
+        .unwrap();
+
+        // 1. Inline test runner (`riffty rules test`)
+        let summary = test_yaml_paths(std::slice::from_ref(&yaml_path)).unwrap();
+        assert_eq!(summary.rules_checked, 4);
+        assert!(
+            summary.failures.is_empty(),
+            "unexpected inline lexical-strip test failures: {:#?}",
+            summary.failures
+        );
+
+        // 2. Runtime `RulePlugin::evaluate` for Python, JS/TS, and Java
+        let specs = RefasterYamlRule::load_specs_from_file(&yaml_path).unwrap();
+        let py_rule = RefasterYamlRule::new(specs[0].clone());
+        let matcher = riffty_adapter_ast_grep::AstGrepAdapter;
+        let oracle = NoOpTypeOracle;
+        for (src, expect_hits) in [
+            (
+                "from fastapi import FastAPI\n# max_body_size\napp = FastAPI()\n",
+                1usize,
+            ),
+            (
+                "from fastapi import FastAPI\nDEAD = \"max_body_size\"\napp = FastAPI()\n",
+                1usize,
+            ),
+            (
+                "from fastapi import FastAPI\nmax_body_size = 1024\napp = FastAPI()\n",
+                0usize,
+            ),
+        ] {
+            let stored_root = StoredNode {
+                id: NodeId(0),
+                kind: NodeKind::Module,
+                range: TextRange::new(0, src.len() as u32),
+                parent: None,
+                children: Vec::new(),
+                meta: NodeMeta::None,
+            };
+            let root_node = CanonicalNode {
+                id: NodeId(0),
+                kind: NodeKind::Module,
+                range: TextRange::new(0, src.len() as u32),
+                parent: None,
+                raw_text: src,
+            };
+            let tree =
+                CanonicalSyntaxTree::new(FileId(1), src.to_string(), vec![stored_root], Vec::new());
+            let view = AnalysisView {
+                file_id: FileId(1),
+                file_path: "app.py",
+                tree: &tree,
+                oracle: &oracle,
+                pattern_matcher: Some(&matcher),
+            };
+            let diags = py_rule.evaluate(&root_node, &view);
+            assert_eq!(diags.len(), expect_hits, "src={src}");
+        }
+
+        let jsts_rule = RefasterYamlRule::new(specs[2].clone());
+        let jsts_diags = evaluate_jsts_refaster_rules(
+            FileId(2),
+            Path::new("server.ts"),
+            "server.ts",
+            "// max_body_size\nconst s = `max_body_size`;\nconst app = express();\n",
+            &[jsts_rule],
+        );
+        assert_eq!(jsts_diags.len(), 1);
+
+        let java_rule = RefasterYamlRule::new(specs[3].clone());
+        let java_diags = evaluate_java_refaster_rules(
+            FileId(3),
+            "Upload.java",
+            "class Upload { /* max_body_size */ String s = \"max_body_size\"; byte[] r(MultipartFile f) { return f.getBytes(); } }",
+            &[java_rule],
+        );
+        assert_eq!(java_diags.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
