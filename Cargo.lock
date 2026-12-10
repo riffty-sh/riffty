@@ -1902,6 +1902,7 @@ dependencies = [
 name = "riffty_adapter_refaster"
 version = "0.4.2"
 dependencies = [
+ "regex",
  "riffty_adapter_ast_grep",
  "riffty_adapter_ruff_ast",
  "riffty_adapter_ty",

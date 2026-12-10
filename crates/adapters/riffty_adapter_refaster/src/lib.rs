@@ -24,6 +24,20 @@ use serde::{Deserialize, Serialize};
 static INTERNED_IDS: LazyLock<Mutex<HashSet<&'static str>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+static REGEX_CACHE: LazyLock<Mutex<HashMap<String, Result<regex::Regex, String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn compile_cached_regex(pattern: &str) -> Result<regex::Regex, String> {
+    let mut guard = REGEX_CACHE.lock().expect("regex cache lock");
+    if let Some(cached) = guard.get(pattern) {
+        return cached.clone();
+    }
+    let compiled =
+        regex::Regex::new(pattern).map_err(|e| format!("invalid guard regex `{pattern}`: {e}"));
+    guard.insert(pattern.to_string(), compiled.clone());
+    compiled
+}
+
 fn intern_rule_id(id: &str) -> &'static str {
     let mut guard = INTERNED_IDS.lock().expect("interner lock");
     if let Some(&existing) = guard.get(id) {
@@ -298,6 +312,22 @@ pub enum RefasterGuard {
     },
     NotInsideWith {
         callees: Vec<String>,
+    },
+    MetavarRegex {
+        #[serde(default)]
+        target: Option<String>,
+        regex: String,
+    },
+    MetavarNotRegex {
+        #[serde(default)]
+        target: Option<String>,
+        regex: String,
+    },
+    FileContainsRegex {
+        regex: String,
+    },
+    FileNotContainsRegex {
+        regex: String,
     },
 }
 
@@ -1182,6 +1212,66 @@ fn resolve_target_range(target: Option<&str>, m: &PatternMatch) -> Option<TextRa
     }
 }
 
+/// Evaluates purely syntactic/lexical guards (`metavar_regex`, `metavar_not_regex`,
+/// `file_contains_regex`, `file_not_contains_regex`) without requiring a semantic type oracle.
+/// Semantic guards return `true` here so inline `rules test` remains backward-compatible.
+pub(crate) fn passes_syntactic_guards(
+    guards: &[RefasterGuard],
+    m: &PatternMatch,
+    source: &str,
+) -> bool {
+    for guard in guards {
+        match guard {
+            RefasterGuard::MetavarRegex { target, regex } => {
+                let Some(span) = resolve_target_range(target.as_deref(), m) else {
+                    return false;
+                };
+                let Some(text) = source.get(span.start.0 as usize..span.end.0 as usize) else {
+                    return false;
+                };
+                let Ok(re) = compile_cached_regex(regex) else {
+                    return false;
+                };
+                if !re.is_match(text) {
+                    return false;
+                }
+            }
+            RefasterGuard::MetavarNotRegex { target, regex } => {
+                let Some(span) = resolve_target_range(target.as_deref(), m) else {
+                    return false;
+                };
+                let Some(text) = source.get(span.start.0 as usize..span.end.0 as usize) else {
+                    return false;
+                };
+                let Ok(re) = compile_cached_regex(regex) else {
+                    return false;
+                };
+                if re.is_match(text) {
+                    return false;
+                }
+            }
+            RefasterGuard::FileContainsRegex { regex } => {
+                let Ok(re) = compile_cached_regex(regex) else {
+                    return false;
+                };
+                if !re.is_match(source) {
+                    return false;
+                }
+            }
+            RefasterGuard::FileNotContainsRegex { regex } => {
+                let Ok(re) = compile_cached_regex(regex) else {
+                    return false;
+                };
+                if re.is_match(source) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 fn evaluate_guards(
     guards: &[RefasterGuard],
     m: &PatternMatch,
@@ -1321,6 +1411,47 @@ fn evaluate_guards(
                     return None;
                 }
                 proof_map.insert("not_inside_with".to_string(), serde_json::json!(callees));
+            }
+            RefasterGuard::MetavarRegex { target, regex } => {
+                let span = resolve_target_range(target.as_deref(), m)?;
+                let text = view
+                    .tree
+                    .source
+                    .get(span.start.0 as usize..span.end.0 as usize)?;
+                let re = compile_cached_regex(regex).ok()?;
+                if !re.is_match(text) {
+                    return None;
+                }
+                proof_map.insert("metavar_regex".to_string(), serde_json::json!(regex));
+            }
+            RefasterGuard::MetavarNotRegex { target, regex } => {
+                let span = resolve_target_range(target.as_deref(), m)?;
+                let text = view
+                    .tree
+                    .source
+                    .get(span.start.0 as usize..span.end.0 as usize)?;
+                let re = compile_cached_regex(regex).ok()?;
+                if re.is_match(text) {
+                    return None;
+                }
+                proof_map.insert("metavar_not_regex".to_string(), serde_json::json!(regex));
+            }
+            RefasterGuard::FileContainsRegex { regex } => {
+                let re = compile_cached_regex(regex).ok()?;
+                if !re.is_match(&view.tree.source) {
+                    return None;
+                }
+                proof_map.insert("file_contains_regex".to_string(), serde_json::json!(regex));
+            }
+            RefasterGuard::FileNotContainsRegex { regex } => {
+                let re = compile_cached_regex(regex).ok()?;
+                if re.is_match(&view.tree.source) {
+                    return None;
+                }
+                proof_map.insert(
+                    "file_not_contains_regex".to_string(),
+                    serde_json::json!(regex),
+                );
             }
         }
     }
@@ -2363,5 +2494,126 @@ rules:
         assert_eq!(conflict.other_source_path.as_ref(), Some(&file_b));
 
         let _ = std::fs::remove_dir_all(&unique_dir);
+    }
+
+    #[test]
+    fn syntactic_regex_guards_work_in_evaluate_and_inline_tests() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("riffty_syntactic_guards_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml_path = dir.join("guards.yml");
+        std::fs::write(
+            &yaml_path,
+            r#"pack: test-syntactic-guards
+rules:
+  - id: TEST-SYN-001
+    language: python
+    name: py-secret-var-guard
+    severity: error
+    applicability: manual_only
+    message: "Plaintext secret in execute"
+    pattern: "$CONN.execute($SQL, $PARAMS)"
+    guards:
+      - kind: metavar_regex
+        target: "$SQL"
+        regex: "(?i)\\b(INSERT\\s+INTO|UPDATE\\s+\\w+\\s+SET)\\b"
+      - kind: metavar_regex
+        target: "$PARAMS"
+        regex: "(?i)\\b\\w*(secret|password|token|api_?key)\\w*\\b"
+      - kind: metavar_not_regex
+        target: "$PARAMS"
+        regex: "(?i)(hash|bcrypt|argon2|pbkdf2|scrypt|fernet|encrypt|cipher|digest|hmac)"
+    tests:
+      must_match:
+        - |
+          def save(db, user, secret_val):
+              db.execute("INSERT INTO secrets (u, s) VALUES (?, ?)", (user, secret_val))
+      must_not_match:
+        - |
+          def save(db, user, password_hash):
+              db.execute("INSERT INTO users (u, p) VALUES (?, ?)", (user, password_hash))
+        - |
+          def fetch(db, user):
+              db.execute("SELECT secret FROM secrets WHERE u = ?", (user,))
+  - id: TEST-SYN-002
+    language: python
+    name: py-file-regex-guard
+    severity: warning
+    applicability: manual_only
+    message: "Missing body limit middleware"
+    pattern: "zipfile.ZipFile($$$ARGS)"
+    guards:
+      - kind: file_contains_regex
+        regex: "\\bUploadFile\\b"
+      - kind: file_not_contains_regex
+        regex: "(?i)(content[-_]length|\\b413\\b|MaxBodySize)"
+    tests:
+      must_match:
+        - |
+          import zipfile
+          from fastapi import FastAPI, UploadFile
+          async def f(file: UploadFile):
+              with zipfile.ZipFile(file.file) as zf:
+                  return zf.namelist()
+      must_not_match:
+        - |
+          import zipfile
+          from fastapi import FastAPI, UploadFile
+          # middleware returns 413 on content-length > limit
+          MAX_STATUS = 413
+          async def f(file: UploadFile):
+              with zipfile.ZipFile(file.file) as zf:
+                  return zf.namelist()
+"#,
+        )
+        .unwrap();
+
+        let summary = test_yaml_paths(std::slice::from_ref(&yaml_path)).unwrap();
+        assert_eq!(summary.rules_checked, 2);
+        assert!(
+            summary.failures.is_empty(),
+            "unexpected inline test failures: {:#?}",
+            summary.failures
+        );
+
+        let specs = RefasterYamlRule::load_specs_from_file(&yaml_path).unwrap();
+        let py_rule = RefasterYamlRule::new(specs[0].clone());
+        let src_hit = "def f(db, u, secret_val):\n    db.execute(\"INSERT INTO s VALUES (?, ?)\", (u, secret_val))\n";
+        let src_safe = "def f(db, u, encrypted_secret):\n    db.execute(\"INSERT INTO s VALUES (?, ?)\", (u, encrypted_secret))\n";
+        let matcher = riffty_adapter_ast_grep::AstGrepAdapter;
+        let oracle = NoOpTypeOracle;
+        for (src, expect_hits) in [(src_hit, 1usize), (src_safe, 0usize)] {
+            let stored_root = StoredNode {
+                id: NodeId(0),
+                kind: NodeKind::Module,
+                range: TextRange::new(0, src.len() as u32),
+                parent: None,
+                children: Vec::new(),
+                meta: NodeMeta::None,
+            };
+            let root_node = CanonicalNode {
+                id: NodeId(0),
+                kind: NodeKind::Module,
+                range: TextRange::new(0, src.len() as u32),
+                parent: None,
+                raw_text: src,
+            };
+            let tree =
+                CanonicalSyntaxTree::new(FileId(1), src.to_string(), vec![stored_root], Vec::new());
+            let view = AnalysisView {
+                file_id: FileId(1),
+                file_path: "app.py",
+                tree: &tree,
+                oracle: &oracle,
+                pattern_matcher: Some(&matcher),
+            };
+            let diags = py_rule.evaluate(&root_node, &view);
+            assert_eq!(diags.len(), expect_hits, "src={src}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

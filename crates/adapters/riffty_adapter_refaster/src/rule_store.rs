@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    RefasterRuleSpec, RefasterYamlRule, YamlApplicability, YamlSeverity, validate_yaml_paths,
+    RefasterRuleSpec, RefasterYamlRule, YamlApplicability, YamlSeverity, passes_syntactic_guards,
+    validate_yaml_paths,
 };
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -366,8 +367,15 @@ fn match_pattern_for_lang(
     }
 }
 
+fn match_spec_for_lang(spec: &RefasterRuleSpec, source: &str) -> Vec<riffty_core::PatternMatch> {
+    match_pattern_for_lang(spec.language, source, &spec.pattern)
+        .into_iter()
+        .filter(|m| passes_syntactic_guards(&spec.guards, m, source))
+        .collect()
+}
+
 fn apply_spec_once(spec: &RefasterRuleSpec, source: &str) -> (usize, String) {
-    let matches = match_pattern_for_lang(spec.language, source, &spec.pattern);
+    let matches = match_spec_for_lang(spec, source);
     let count = matches.len();
     let Some(ref template) = spec.replace else {
         return (count, source.to_string());
@@ -427,7 +435,7 @@ pub fn test_yaml_paths(paths: &[PathBuf]) -> Result<RuleTestSummary, String> {
         for spec in &specs {
             for sample in &spec.tests.must_match {
                 inline_cases_executed += 1;
-                let hits = match_pattern_for_lang(spec.language, sample, &spec.pattern);
+                let hits = match_spec_for_lang(spec, sample);
                 if hits.is_empty() {
                     failures.push(RuleTestFailure {
                         rule_id: spec.id.clone(),
@@ -441,7 +449,7 @@ pub fn test_yaml_paths(paths: &[PathBuf]) -> Result<RuleTestSummary, String> {
             }
             for sample in &spec.tests.must_not_match {
                 inline_cases_executed += 1;
-                let hits = match_pattern_for_lang(spec.language, sample, &spec.pattern);
+                let hits = match_spec_for_lang(spec, sample);
                 if !hits.is_empty() {
                     failures.push(RuleTestFailure {
                         rule_id: spec.id.clone(),
