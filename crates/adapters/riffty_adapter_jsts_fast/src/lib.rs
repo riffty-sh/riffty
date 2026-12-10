@@ -1,6 +1,8 @@
+pub mod bug_hunt_jsts;
 pub mod imports;
 
 use std::path::Path;
+use std::sync::LazyLock;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -38,7 +40,8 @@ pub struct JsTsRuleDoc {
 
 /// Documentation metadata for all built-in Tier 1 JS/TS rules (used by `riffty explain` and SARIF).
 pub fn jsts_fast_rule_catalog() -> &'static [JsTsRuleDoc] {
-    &[
+    static CATALOG: LazyLock<Vec<JsTsRuleDoc>> = LazyLock::new(|| {
+        let mut docs = vec![
         JsTsRuleDoc {
             id: "JSTS-NAN-EQ-001",
             name: "nan-equality-comparison",
@@ -121,7 +124,11 @@ pub fn jsts_fast_rule_catalog() -> &'static [JsTsRuleDoc] {
                 "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/async_function",
             ),
         },
-    ]
+        ];
+        docs.extend_from_slice(bug_hunt_jsts::BUG_HUNT_JSTS_RULE_DOCS);
+        docs
+    });
+    CATALOG.as_slice()
 }
 
 /// Infers `oxc_span::SourceType` deterministically across all 8 JS/TS extensions.
@@ -268,6 +275,15 @@ pub fn analyze_jsts_source(file_id: FileId, path: &Path, source: &str) -> Vec<Di
         collector.top_level_stmt_start = Some(stmt.span().start);
         collector.visit_statement(stmt);
     }
+
+    let bug_hunt_diags = bug_hunt_jsts::analyze_bug_hunt_rules(
+        file_id,
+        path,
+        source,
+        &parsed.program,
+        &collector.line_index,
+    );
+    collector.diagnostics.extend(bug_hunt_diags);
 
     collector.diagnostics
 }

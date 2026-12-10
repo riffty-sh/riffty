@@ -694,7 +694,7 @@ fn req_m2_04_cli_jsts_tier2_tsrs_require_tier2_pass_and_degraded_exit2() {
     let app_ts = repo.join("src/sort.ts");
     std::fs::write(
         &app_ts,
-        "export function orderPrices(prices: number[]): number[] {\n  return prices.sort();\n}\n",
+        "export function orderPrices(prices: number[]): number[] {\n  const copy = [...prices];\n  return copy.sort();\n}\n",
     )
     .unwrap();
 
@@ -730,7 +730,7 @@ fn req_m2_04_cli_jsts_tier2_tsrs_require_tier2_pass_and_degraded_exit2() {
     assert_eq!(fix_out.status.code(), Some(0));
     let fixed = std::fs::read_to_string(&app_ts).unwrap();
     assert!(
-        fixed.contains("prices.sort((a, b) => a - b)"),
+        fixed.contains("copy.sort((a, b) => a - b)"),
         "fixed:\n{fixed}"
     );
 

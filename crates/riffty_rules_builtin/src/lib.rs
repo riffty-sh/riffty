@@ -1,3 +1,5 @@
+pub mod bug_hunt_py;
+
 use riffty_core::{
     AnalysisView, Applicability, CallMeta, CanonicalNode, CanonicalSyntaxTree, CanonicalType,
     CompareOp, Diagnostic, Edit, Fix, ImportSpec, NodeId, NodeKind, NodeMeta, RulePlugin, Severity,
@@ -11,15 +13,18 @@ use riffty_core::{
 /// - `RFT-119`: `WarningsNarrowSkipFilePrefixesRule`
 /// - `RFT-301` / `RFT-202`: `AssertWarnsMigrationRule`
 /// - `RFT-302`: `SqlAlchemyLegacySessionQueryRule`
+/// - `PY-*`: 10 M07 0-token Python bug-discovery rules (`RSI-P0-02`)
 pub fn builtin_rules() -> Vec<Box<dyn RulePlugin>> {
-    vec![
+    let mut rules: Vec<Box<dyn RulePlugin>> = vec![
         Box::new(UnawaitedCoroutineRule),
         Box::new(CollectionIncompatibleTypeRule),
         Box::new(WarningsMissingStacklevelRule),
         Box::new(WarningsNarrowSkipFilePrefixesRule),
         Box::new(AssertWarnsMigrationRule),
         Box::new(SqlAlchemyLegacySessionQueryRule),
-    ]
+    ];
+    rules.extend(bug_hunt_py::py_bug_hunt_rules());
+    rules
 }
 
 /// `RFT-004`: Flags bare expression-statement calls to `Callable { is_async: true }`
