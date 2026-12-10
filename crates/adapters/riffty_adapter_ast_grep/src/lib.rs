@@ -263,9 +263,10 @@ const fn is_metavar_char(b: u8) -> bool {
     b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
 }
 
-/// Deterministic AST-based test assertion & skip counts (immune to comment/string spoofing).
+/// Deterministic AST-based test, assertion & skip counts (immune to comment/string spoofing).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TestIntegrityCounts {
+    pub tests: usize,
     pub assertions: usize,
     pub skips: usize,
 }
@@ -294,7 +295,12 @@ fn count_python_ast(source: &str) -> TestIntegrityCounts {
     let mut counts = TestIntegrityCounts::default();
     for node in grep.root().dfs() {
         let kind = node.kind();
-        if kind == "assert_statement" {
+        if kind == "function_definition"
+            && let Some(name) = node.field("name")
+            && name.text().starts_with("test_")
+        {
+            counts.tests += 1;
+        } else if kind == "assert_statement" {
             counts.assertions += 1;
         } else if kind == "call" {
             if let Some(func) = node.field("function") {
@@ -357,7 +363,12 @@ fn count_java_ast(source: &str) -> TestIntegrityCounts {
     let mut counts = TestIntegrityCounts::default();
     for node in grep.root().dfs() {
         let kind = node.kind();
-        if kind == "assert_statement" {
+        if kind == "function_definition"
+            && let Some(name) = node.field("name")
+            && name.text().starts_with("test_")
+        {
+            counts.tests += 1;
+        } else if kind == "assert_statement" {
             counts.assertions += 1;
         } else if kind == "method_invocation"
             && let Some(name_node) = node.field("name")
@@ -371,7 +382,9 @@ fn count_java_ast(source: &str) -> TestIntegrityCounts {
         {
             let name = name_node.text();
             let simple = name.rsplit('.').next().unwrap_or(name.as_ref());
-            if simple == "Disabled" || simple == "Ignore" {
+            if matches!(simple, "Test" | "ParameterizedTest" | "RepeatedTest") {
+                counts.tests += 1;
+            } else if simple == "Disabled" || simple == "Ignore" {
                 counts.skips += 1;
             }
         }
@@ -388,10 +401,28 @@ fn count_jsts_ast<L: LanguageExt + Copy>(lang: L, source: &str) -> TestIntegrity
         {
             let fn_text = func.text();
             let trimmed = fn_text.trim();
-            if trimmed == "expect"
+            if matches!(
+                trimmed,
+                "it" | "test"
+                    | "specify"
+                    | "it.only"
+                    | "test.only"
+                    | "it.each"
+                    | "test.each"
+                    | "it.concurrent"
+                    | "test.concurrent"
+                    | "it.sequential"
+                    | "test.sequential"
+                    | "it.fails"
+                    | "test.fails"
+            ) {
+                counts.tests += 1;
+            } else if trimmed == "expect"
                 || trimmed == "assert"
                 || trimmed.starts_with("assert.")
                 || trimmed.starts_with("expect.")
+                || trimmed == "chai.expect"
+                || trimmed.starts_with("chai.assert.")
             {
                 counts.assertions += 1;
             } else if matches!(
@@ -403,9 +434,12 @@ fn count_jsts_ast<L: LanguageExt + Copy>(lang: L, source: &str) -> TestIntegrity
                     | "context.skip"
                     | "specify.skip"
                     | "test.fixme"
+                    | "it.todo"
+                    | "test.todo"
                     | "xit"
                     | "xtest"
                     | "xdescribe"
+                    | "this.skip"
             ) {
                 counts.skips += 1;
             }
@@ -456,8 +490,72 @@ test("ok", () => {
 test.skip("later", () => {});
 "#;
         let ts_counts = count_test_integrity_ast(Path::new("app.spec.ts"), ts);
+        assert_eq!(ts_counts.tests, 1);
         assert_eq!(ts_counts.assertions, 1);
         assert_eq!(ts_counts.skips, 1);
+    }
+
+    #[test]
+    fn rsi_p1_06_jsts_test_metrics_counts_jest_vitest_and_mocha() {
+        // 1. Jest (.test.ts)
+        let jest_src = r#"
+// it("commented out", () => expect(1).toBe(1));
+describe("math", () => {
+  test("adds numbers", () => {
+    expect(1 + 2).toBe(3);
+    expect(2 + 2).toEqual(4);
+  });
+  it("handles zero", () => {
+    expect(0).toBe(0);
+  });
+  xit("legacy skipped", () => {});
+  xtest("legacy skipped 2", () => {});
+  test.skip("skipped test", () => {});
+});
+describe.skip("disabled suite", () => {});
+"#;
+        let jest = count_test_integrity_ast(Path::new("math.test.ts"), jest_src);
+        assert_eq!(jest.tests, 2);
+        assert_eq!(jest.assertions, 3);
+        assert_eq!(jest.skips, 4);
+
+        // 2. Vitest (.spec.tsx)
+        let vitest_src = r#"
+import { describe, it, test, expect } from "vitest";
+describe("vitest suite", () => {
+  it.concurrent("fast A", async () => {
+    expect.assertions(1);
+    expect(true).toBe(true);
+  });
+  test.each([1, 2])("param %i", (n) => {
+    expect(n).toBeGreaterThan(0);
+  });
+  it.skip("not ready", () => {});
+});
+"#;
+        let vitest = count_test_integrity_ast(Path::new("ui.spec.tsx"), vitest_src);
+        assert_eq!(vitest.tests, 2);
+        assert_eq!(vitest.assertions, 3);
+        assert_eq!(vitest.skips, 1);
+
+        // 3. Mocha + Node assert (.test.js)
+        let mocha_src = r#"
+const assert = require("assert");
+describe("parser", function () {
+  it("parses input", function () {
+    assert.strictEqual(1 + 1, 2);
+    assert.deepEqual([1], [1]);
+  });
+  it("checks truthy", function () {
+    assert.ok(true);
+  });
+  it.skip("skipped mocha case", function () {});
+});
+"#;
+        let mocha = count_test_integrity_ast(Path::new("parser.test.js"), mocha_src);
+        assert_eq!(mocha.tests, 2);
+        assert_eq!(mocha.assertions, 3);
+        assert_eq!(mocha.skips, 1);
     }
 
     #[test]

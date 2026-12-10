@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use riffty_core::{
-    CanonicalType, FileId, OverrideRisk, ParamInfo, PrimitiveKind, Purity, TextRange, TriState,
+    AnalysisView, CanonicalNode, CanonicalType, Diagnostic, FileId, LineIndex, NodeKind,
+    OverrideRisk, ParamInfo, PrimitiveKind, Purity, RulePlugin, Severity, TextRange, TriState,
     TypeOraclePort, WorkspaceFile, eval_has_custom_eq_default, eval_is_subtype,
     eval_is_subtype_with, is_tuple_type_head, normalize_subscript_canonical_type,
     parse_bare_nominal_or_primitive, split_top_level_type_commas, split_top_level_type_pipe,
@@ -394,7 +395,8 @@ struct FileSemanticSnapshot {
 
 /// Primary `TypeOraclePort` adapter powered by Astral's `ty` Salsa database (`ty_python_semantic`)
 /// combined with exact callable signature (`has_var_args`, `has_var_kwargs`, `is_async`), purity,
-/// CFG nullability, polymorphic override risk, and cross-file `reverse_dependents` indexing.
+/// CFG nullability, polymorphic override risk, cross-file `reverse_dependents` indexing, and
+/// unconditional `F821` undefined-name diagnostics from `TySemanticDb::check_file`.
 #[derive(Default)]
 pub struct TyOracleAdapter {
     snapshots: RwLock<HashMap<FileId, FileSemanticSnapshot>>,
@@ -402,7 +404,34 @@ pub struct TyOracleAdapter {
     class_infos: RwLock<HashMap<String, ClassInfo>>,
     reexports: RwLock<HashMap<String, String>>,
     unique_short_classes: RwLock<HashMap<String, String>>,
+    semantic_diagnostics: Arc<RwLock<HashMap<FileId, Vec<Diagnostic>>>>,
     venv_path: Option<PathBuf>,
+}
+
+/// `RulePlugin` backed by `TyOracleAdapter`'s `TySemanticDb::check_file` pass, emitting
+/// unconditional Python `F821` (undefined name) diagnostics on `NodeKind::Module`.
+#[derive(Clone)]
+pub struct TyUndefinedNameRule {
+    semantic_diagnostics: Arc<RwLock<HashMap<FileId, Vec<Diagnostic>>>>,
+}
+
+impl RulePlugin for TyUndefinedNameRule {
+    fn id(&self) -> &'static str {
+        "F821"
+    }
+
+    fn target_node_kinds(&self) -> &[NodeKind] {
+        const MODULE_ONLY: &[NodeKind] = &[NodeKind::Module];
+        MODULE_ONLY
+    }
+
+    fn evaluate(&self, _node: &CanonicalNode, view: &AnalysisView) -> Vec<Diagnostic> {
+        let guard = self
+            .semantic_diagnostics
+            .read()
+            .expect("TyOracleAdapter semantic_diagnostics lock");
+        guard.get(&view.file_id).cloned().unwrap_or_default()
+    }
 }
 
 impl TyOracleAdapter {
@@ -415,6 +444,34 @@ impl TyOracleAdapter {
             venv_path,
             ..Self::default()
         }
+    }
+
+    /// Returns a `RulePlugin` that emits `F821` undefined-name diagnostics collected during
+    /// `index_workspace` for each analyzed Python module.
+    pub fn undefined_name_rule(&self) -> TyUndefinedNameRule {
+        TyUndefinedNameRule {
+            semantic_diagnostics: Arc::clone(&self.semantic_diagnostics),
+        }
+    }
+
+    /// Returns cached `F821` undefined-name diagnostics collected by `TySemanticDb::check_file`
+    /// during the most recent `index_workspace` call for `file_id`.
+    pub fn semantic_diagnostics_for_file(&self, file_id: FileId) -> Vec<Diagnostic> {
+        let guard = self
+            .semantic_diagnostics
+            .read()
+            .expect("TyOracleAdapter semantic_diagnostics lock");
+        guard.get(&file_id).cloned().unwrap_or_default()
+    }
+
+    /// Indexes `files` and returns `F821` undefined-name diagnostics for `target_file_id`.
+    pub fn check_undefined_names(
+        &self,
+        files: &[WorkspaceFile],
+        target_file_id: FileId,
+    ) -> Vec<Diagnostic> {
+        self.index_workspace(files);
+        self.semantic_diagnostics_for_file(target_file_id)
     }
 
     /// Convenience helper for single-file unit/conformance tests.
@@ -869,8 +926,11 @@ impl TypeOraclePort for TyOracleAdapter {
         let shared_bases = Arc::new(bases_map.clone());
         let shared_reexports = Arc::new(reexports_map.clone());
 
-        // Pass 2: Build per-file semantic snapshot enriched by Salsa `SemanticModel` (`ty`).
+        // Pass 2: Build per-file semantic snapshot enriched by Salsa `SemanticModel` (`ty`)
+        // and collect unconditional `F821` undefined-name diagnostics via `TySemanticDb::check_file`.
         let mut new_snapshots: HashMap<FileId, FileSemanticSnapshot> =
+            HashMap::with_capacity(files.len());
+        let mut new_sem_diags: HashMap<FileId, Vec<Diagnostic>> =
             HashMap::with_capacity(files.len());
 
         for wf in files {
@@ -898,6 +958,11 @@ impl TypeOraclePort for TyOracleAdapter {
 
                 register_top_level_defs(suite, &mut env, &mut snapshot);
                 walk_suite_with_ty(suite, &db, &prog_env, &model, &mut env, &mut snapshot);
+
+                let f821_diags = collect_ty_f821_diagnostics(&db, db_file, wf.file_id, &wf.source, suite);
+                if !f821_diags.is_empty() {
+                    new_sem_diags.insert(wf.file_id, f821_diags);
+                }
             } else if let Ok(parsed) = ruff_python_parser::parse_module(&wf.source) {
                 let module = parsed.into_syntax();
                 register_top_level_defs(&module.body, &mut env, &mut snapshot);
@@ -908,6 +973,10 @@ impl TypeOraclePort for TyOracleAdapter {
         }
 
         *self.snapshots.write().expect("TyOracleAdapter lock") = new_snapshots;
+        *self
+            .semantic_diagnostics
+            .write()
+            .expect("TyOracleAdapter semantic_diagnostics lock") = new_sem_diags;
         *self
             .class_bases
             .write()
@@ -1193,6 +1262,110 @@ impl TypeOraclePort for TyOracleAdapter {
         out.sort_by_key(|(fid, r)| (*fid, r.start, r.end));
         out
     }
+}
+
+fn suite_has_wildcard_import(suite: &[Stmt]) -> bool {
+    for stmt in suite {
+        match stmt {
+            Stmt::ImportFrom(imp) => {
+                if imp.names.iter().any(|alias| alias.name.as_str() == "*") {
+                    return true;
+                }
+            }
+            Stmt::If(if_stmt) => {
+                if suite_has_wildcard_import(&if_stmt.body)
+                    || if_stmt
+                        .elif_else_clauses
+                        .iter()
+                        .any(|c| suite_has_wildcard_import(&c.body))
+                {
+                    return true;
+                }
+            }
+            Stmt::Try(try_stmt) => {
+                if suite_has_wildcard_import(&try_stmt.body)
+                    || suite_has_wildcard_import(&try_stmt.orelse)
+                    || suite_has_wildcard_import(&try_stmt.finalbody)
+                    || try_stmt.handlers.iter().any(|h| {
+                        let ruff_python_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        suite_has_wildcard_import(&eh.body)
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_f821_noqa_suppressed(line: &str) -> bool {
+    let Some(hash_idx) = line.find('#') else {
+        return false;
+    };
+    let comment = line[hash_idx + 1..].trim();
+    let lower = comment.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("noqa") {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return true;
+        }
+        if let Some(codes) = rest.strip_prefix(':') {
+            return codes
+                .split([',', ' ', '\t'])
+                .any(|c| c.trim().eq_ignore_ascii_case("f821"));
+        }
+    }
+    false
+}
+
+fn collect_ty_f821_diagnostics(
+    db: &RifftySalsaDb,
+    db_file: DbFile,
+    file_id: FileId,
+    source: &str,
+    suite: &[Stmt],
+) -> Vec<Diagnostic> {
+    let ty_diags = db.check_file(db_file);
+    if ty_diags.is_empty() {
+        return Vec::new();
+    }
+
+    // Fail-closed for `from m import *`: wildcard imports can dynamically bind arbitrary
+    // names into module scope (including from external/uninstalled packages or `__getattr__`).
+    if suite_has_wildcard_import(suite) {
+        return Vec::new();
+    }
+
+    let line_index = LineIndex::new(source);
+    let mut out = Vec::new();
+    for diag in ty_diags {
+        if !diag.id().is_lint_named("unresolved-reference") {
+            continue;
+        }
+        let Some(range) = diag.primary_span().and_then(|s| s.range()).map(to_core_range) else {
+            continue;
+        };
+        let line_num = line_index.line_of(range.start);
+        let line_text = line_index.line_slice(source, line_num);
+        if is_f821_noqa_suppressed(line_text) {
+            continue;
+        }
+        let message = diag.concise_message().to_string();
+        out.push(Diagnostic {
+            rule_id: "F821".to_string(),
+            rule_name: "undefined-name".to_string(),
+            severity: Severity::Error,
+            file_id,
+            range,
+            message,
+            type_proof: None,
+            fix: None,
+        });
+    }
+    out.sort_by_key(|d| (d.range.start, d.range.end));
+    out
 }
 
 fn is_stdlib_closed_standard_eq(fqn: &str) -> bool {
@@ -3367,6 +3540,145 @@ mod tests {
         assert_eq!(
             oracle.is_subtype(&rp_ty, &CanonicalType::parse_type_expr("Iterable[str]")),
             TriState::Yes
+        );
+    }
+
+    #[test]
+    fn rsi_p0_03_f821_detects_undefined_name_like_missing_pow_import() {
+        let src = concat!(
+            "def compute(x: int) -> int:\n",
+            "    return Pow(x, 2)\n",
+        );
+        let oracle = TyOracleAdapter::new();
+        oracle.index_single_file(FileId(1), "math_bug.py", src);
+
+        let diags = oracle.semantic_diagnostics_for_file(FileId(1));
+        assert_eq!(diags.len(), 1, "expected 1 F821 diagnostic, got: {diags:?}");
+        assert_eq!(diags[0].rule_id, "F821");
+        assert_eq!(diags[0].rule_name, "undefined-name");
+        assert_eq!(diags[0].severity, Severity::Error);
+        assert_eq!(diags[0].range.slice(src), Some("Pow"));
+        assert!(
+            diags[0].message.contains("Pow"),
+            "expected message to mention Pow, got: {}",
+            diags[0].message
+        );
+
+        // Verify `TyUndefinedNameRule` implements `RulePlugin` cleanly on `NodeKind::Module`.
+        let rule = oracle.undefined_name_rule();
+        assert_eq!(rule.id(), "F821");
+        assert_eq!(rule.target_node_kinds(), &[NodeKind::Module]);
+        let tree = riffty_core::CanonicalSyntaxTree::new(
+            FileId(1),
+            src.to_string(),
+            vec![riffty_core::StoredNode {
+                id: riffty_core::NodeId(0),
+                kind: NodeKind::Module,
+                range: TextRange::new(0, src.len() as u32),
+                parent: None,
+                children: Vec::new(),
+                meta: riffty_core::NodeMeta::default(),
+            }],
+            Vec::new(),
+        );
+        let view = AnalysisView {
+            file_id: FileId(1),
+            file_path: "math_bug.py",
+            tree: &tree,
+            oracle: &oracle,
+            pattern_matcher: None,
+        };
+        let root_node = tree.node(riffty_core::NodeId(0)).unwrap();
+        let rule_diags = rule.evaluate(&root_node, &view);
+        assert_eq!(rule_diags, diags);
+    }
+
+    #[test]
+    fn rsi_p0_03_f821_zero_false_positives_on_valid_python_constructs() {
+        let helper_src = "EXPORTED_CONST = 42\ndef helper_fn(v: int) -> int:\n    return v + 1\n";
+        let main_src = concat!(
+            "from __future__ import annotations\n",
+            "from typing import TYPE_CHECKING\n",
+            "import math\n",
+            "from helper import helper_fn\n",
+            "\n",
+            "if TYPE_CHECKING:\n",
+            "    from collections.abc import Sequence\n",
+            "\n",
+            "class Node:\n",
+            "    def __init__(self, value: int, nxt: Node | None = None) -> None:\n",
+            "        self.value = value\n",
+            "        self.nxt = nxt\n",
+            "\n",
+            "    def chain(self, others: 'Sequence[Node]') -> list[int]:\n",
+            "        n = len(others)\n",
+            "        if n < 0:\n",
+            "            raise ValueError(__name__)\n",
+            "        return [helper_fn(int(math.sqrt(self.value)))]\n",
+            "\n",
+            "def suppressed_line() -> int:\n",
+            "    return UnknownSym()  # noqa: F821\n",
+        );
+
+        let files = vec![
+            WorkspaceFile {
+                file_id: FileId(1),
+                path: PathBuf::from("helper.py"),
+                relative_path: "helper.py".to_string(),
+                source: helper_src.to_string(),
+            },
+            WorkspaceFile {
+                file_id: FileId(2),
+                path: PathBuf::from("main.py"),
+                relative_path: "main.py".to_string(),
+                source: main_src.to_string(),
+            },
+        ];
+
+        let oracle = TyOracleAdapter::new();
+        let main_diags = oracle.check_undefined_names(&files, FileId(2));
+        assert!(
+            main_diags.is_empty(),
+            "expected 0 F821 false positives on valid Python, got: {main_diags:?}"
+        );
+
+        // Star import from resolved local module: exported symbol OK, genuinely undefined still caught.
+        let star_local_src = concat!(
+            "from helper import *\n",
+            "def ok() -> int:\n",
+            "    return helper_fn(EXPORTED_CONST)\n",
+        );
+        let star_local_files = vec![
+            WorkspaceFile {
+                file_id: FileId(1),
+                path: PathBuf::from("helper.py"),
+                relative_path: "helper.py".to_string(),
+                source: helper_src.to_string(),
+            },
+            WorkspaceFile {
+                file_id: FileId(3),
+                path: PathBuf::from("star_local.py"),
+                relative_path: "star_local.py".to_string(),
+                source: star_local_src.to_string(),
+            },
+        ];
+        let star_local_diags = oracle.check_undefined_names(&star_local_files, FileId(3));
+        assert!(
+            star_local_diags.is_empty(),
+            "expected 0 F821 FPs on local `from helper import *`, got: {star_local_diags:?}"
+        );
+
+        // Star import from unresolved external module: fail-closed (0 FPs).
+        let star_ext_src = concat!(
+            "from nonexistent_third_party_pkg import *\n",
+            "def ok() -> int:\n",
+            "    return ExternalSymbol(1)\n",
+        );
+        oracle.index_single_file(FileId(4), "star_ext.py", star_ext_src);
+        let star_ext_diags = oracle.semantic_diagnostics_for_file(FileId(4));
+        assert!(
+            star_ext_diags.is_empty(),
+            "expected 0 F821 FPs on unresolved `from pkg import *`, got: {star_ext_diags:?}"
         );
     }
 }

@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use riffty_ab_core::{
-    CURRENT_SCHEMA_VERSION, PerfComparison, compute_perf_comparison, compute_sha256_hex,
+    CURRENT_SCHEMA_VERSION, DEFAULT_GUARD_NOISE_FLOOR_PCT, PerfComparison,
+    compute_perf_comparison, compute_sha256_hex, is_statistically_significant_improvement,
+    is_statistically_significant_regression,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +21,14 @@ pub struct CompareMetricsArgs {
     /// Optional output path for Markdown summary report
     #[arg(long)]
     pub out_md: Option<PathBuf>,
+
+    /// Primary metric name that governs `VERIFIED_IMPROVED` (e.g. `latency_ms`)
+    #[arg(long)]
+    pub primary_metric: Option<String>,
+
+    /// Comma-separated guard metrics that veto `VERIFIED_IMPROVED` only on statistically significant regression (e.g. `cpu_us,peak_memory_kib`)
+    #[arg(long, value_delimiter = ',')]
+    pub guard_metrics: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -40,6 +50,10 @@ pub struct MultiMetricInput {
     pub metrics: Vec<MetricSeriesInput>,
     #[serde(default)]
     pub evidence_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_metric: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_metrics: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +70,10 @@ pub struct MultiMetricAbReport {
     pub execution_order: Vec<String>,
     pub window_secs: u64,
     pub warmup_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_metric: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_metrics: Vec<String>,
     pub metrics: Vec<MultiMetricEntry>,
     pub overall_verdict: String,
     pub evidence_hashes: BTreeMap<String, String>,
@@ -109,7 +127,54 @@ pub fn build_multi_metric_report(
         });
     }
 
-    let overall_verdict = if regressed_count > 0 && improved_count == 0 {
+    let overall_verdict = if let Some(ref primary_name) = input.primary_metric {
+        let primary_entry = entries
+            .iter()
+            .find(|e| e.comparison.metric_name == *primary_name)
+            .ok_or_else(|| {
+                format!(
+                    "primary metric '{primary_name}' not found in input metrics"
+                )
+            })?;
+
+        let guard_names: Vec<String> = if !input.guard_metrics.is_empty() {
+            for gm in &input.guard_metrics {
+                if !entries.iter().any(|e| e.comparison.metric_name == *gm) {
+                    return Err(format!(
+                        "guard metric '{gm}' not found in input metrics"
+                    ));
+                }
+            }
+            input.guard_metrics.clone()
+        } else {
+            entries
+                .iter()
+                .filter(|e| e.comparison.metric_name != *primary_name)
+                .map(|e| e.comparison.metric_name.clone())
+                .collect()
+        };
+
+        if is_statistically_significant_improvement(&primary_entry.comparison) {
+            let any_guard_regressed = entries.iter().any(|e| {
+                guard_names.contains(&e.comparison.metric_name)
+                    && is_statistically_significant_regression(
+                        &e.comparison,
+                        DEFAULT_GUARD_NOISE_FLOOR_PCT,
+                    )
+            });
+            if any_guard_regressed {
+                "MIXED".to_string()
+            } else {
+                "VERIFIED_IMPROVED".to_string()
+            }
+        } else if primary_entry.verdict == "REGRESSED"
+            || is_statistically_significant_regression(&primary_entry.comparison, 0.0)
+        {
+            "REGRESSED".to_string()
+        } else {
+            "INCONCLUSIVE".to_string()
+        }
+    } else if regressed_count > 0 && improved_count == 0 {
         "REGRESSED".to_string()
     } else if improved_count == entries.len() {
         "VERIFIED_IMPROVED".to_string()
@@ -147,6 +212,8 @@ pub fn build_multi_metric_report(
         execution_order: input.execution_order.clone(),
         window_secs: input.window_secs,
         warmup_secs: input.warmup_secs,
+        primary_metric: input.primary_metric.clone(),
+        guard_metrics: input.guard_metrics.clone(),
         metrics: entries,
         overall_verdict,
         evidence_hashes,
@@ -170,6 +237,15 @@ pub fn render_multi_metric_md(report: &MultiMetricAbReport) -> String {
         "- **Overall Verdict:** `{}`\n",
         report.overall_verdict
     ));
+    if let Some(ref primary) = report.primary_metric {
+        md.push_str(&format!("- **Primary Metric:** `{primary}`\n"));
+        if !report.guard_metrics.is_empty() {
+            md.push_str(&format!(
+                "- **Guard Metrics:** `{}`\n",
+                report.guard_metrics.join(", ")
+            ));
+        }
+    }
     md.push_str(&format!(
         "- **Execution Order:** `{}`\n",
         report.execution_order.join(", ")
@@ -238,8 +314,15 @@ pub fn render_multi_metric_md(report: &MultiMetricAbReport) -> String {
 pub fn run_compare_metrics(args: CompareMetricsArgs) -> Result<MultiMetricAbReport, String> {
     let raw = std::fs::read_to_string(&args.input)
         .map_err(|e| format!("failed to read {}: {e}", args.input.display()))?;
-    let input: MultiMetricInput = serde_json::from_str(&raw)
+    let mut input: MultiMetricInput = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid JSON in {}: {e}", args.input.display()))?;
+
+    if args.primary_metric.is_some() {
+        input.primary_metric = args.primary_metric;
+    }
+    if !args.guard_metrics.is_empty() {
+        input.guard_metrics = args.guard_metrics;
+    }
 
     let report = build_multi_metric_report(&input, args.input.parent())?;
     let json_pretty = serde_json::to_string_pretty(&report)
@@ -335,6 +418,8 @@ mod tests {
             input: input_path.clone(),
             out_json: Some(out_json_1.clone()),
             out_md: Some(out_md_1.clone()),
+            primary_metric: None,
+            guard_metrics: Vec::new(),
         })
         .unwrap();
 
@@ -344,6 +429,8 @@ mod tests {
             input: input_path,
             out_json: Some(out_json_2),
             out_md: Some(out_md_2),
+            primary_metric: None,
+            guard_metrics: Vec::new(),
         })
         .unwrap();
 
@@ -388,5 +475,70 @@ mod tests {
         assert!(md.contains("prom_snapshot.json"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rsi_p0_06_primary_and_guard_metrics_eliminate_rss_jitter_veto_but_catch_real_regression() {
+        // 1. Primary latency_ms improves significantly; peak_memory_kib has +-5-53% RSS jitter -> VERIFIED_IMPROVED
+        let jitter_input = MultiMetricInput {
+            case_id: "rsi-p0-06-jitter".to_string(),
+            execution_order: vec![
+                "AB".into(),
+                "BA".into(),
+                "AB".into(),
+                "BA".into(),
+                "AB".into(),
+            ],
+            window_secs: 10,
+            warmup_secs: 1,
+            metrics: vec![
+                MetricSeriesInput {
+                    name: "latency_ms".to_string(),
+                    unit: "ms".to_string(),
+                    higher_is_better: false,
+                    samples_a: vec![100.0, 102.0, 98.0, 101.0, 99.0],
+                    samples_b: vec![70.0, 71.0, 69.0, 70.5, 69.5],
+                },
+                MetricSeriesInput {
+                    name: "cpu_us".to_string(),
+                    unit: "us".to_string(),
+                    higher_is_better: false,
+                    samples_a: vec![95000.0, 96000.0, 94000.0, 95500.0, 94500.0],
+                    samples_b: vec![68000.0, 69000.0, 67000.0, 68500.0, 67500.0],
+                },
+                MetricSeriesInput {
+                    name: "peak_memory_kib".to_string(),
+                    unit: "KiB".to_string(),
+                    higher_is_better: false,
+                    samples_a: vec![40000.0, 42000.0, 39000.0, 45000.0, 41000.0],
+                    samples_b: vec![41500.0, 38500.0, 59000.0, 43000.0, 41200.0],
+                },
+            ],
+            evidence_files: Vec::new(),
+            primary_metric: Some("latency_ms".to_string()),
+            guard_metrics: vec!["cpu_us".to_string(), "peak_memory_kib".to_string()],
+        };
+
+        let report_ok = build_multi_metric_report(&jitter_input, None).unwrap();
+        assert_eq!(report_ok.overall_verdict, "VERIFIED_IMPROVED");
+        assert_eq!(report_ok.primary_metric.as_deref(), Some("latency_ms"));
+        assert_eq!(
+            report_ok.guard_metrics,
+            vec!["cpu_us".to_string(), "peak_memory_kib".to_string()]
+        );
+
+        // 2. Primary latency_ms improves significantly, but peak_memory_kib has a REAL +15% regression -> MIXED (vetoed!)
+        let mut real_reg_input = jitter_input.clone();
+        real_reg_input.case_id = "rsi-p0-06-real-mem-regression".to_string();
+        real_reg_input.metrics[2].samples_a = vec![40000.0, 40100.0, 39900.0, 40050.0, 39950.0];
+        real_reg_input.metrics[2].samples_b = vec![46000.0, 46200.0, 45800.0, 46100.0, 45900.0];
+
+        let report_veto = build_multi_metric_report(&real_reg_input, None).unwrap();
+        assert_eq!(report_veto.overall_verdict, "MIXED");
+
+        // 3. Unknown primary metric -> fails closed with clear error
+        let mut bad_primary = jitter_input;
+        bad_primary.primary_metric = Some("nonexistent_metric".to_string());
+        assert!(build_multi_metric_report(&bad_primary, None).is_err());
     }
 }

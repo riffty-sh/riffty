@@ -47,7 +47,13 @@ impl<'a> LanguageAnalyzerPort for PythonLanguageAnalyzer<'a> {
                 continue;
             }
             files_analyzed += 1;
-            let tree = self.engine.parser.parse(wf.file_id, &wf.source)?;
+            let tree = match self.engine.parser.parse(wf.file_id, &wf.source) {
+                Ok(tree) => tree,
+                Err(err) => {
+                    diagnostics.push(crate::make_parse_error_diagnostic(wf.file_id, &err));
+                    continue;
+                }
+            };
             let view = AnalysisView {
                 file_id: wf.file_id,
                 file_path: &wf.relative_path,
@@ -319,7 +325,9 @@ fn run_analyzer_fixpoint(
             }
             if let Some(scopes) = &active_scopes {
                 let allowed = scopes.get(&wf.file_id).map(Vec::as_slice).unwrap_or(&[]);
-                diags.retain(|d| allowed.iter().any(|sp| sp.intersects(d.range)));
+                diags.retain(|d| {
+                    d.rule_id == "PARSE_ERROR" || allowed.iter().any(|sp| sp.intersects(d.range))
+                });
             }
 
             if !config.apply_fixes {

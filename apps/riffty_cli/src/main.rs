@@ -316,11 +316,93 @@ enum OutputFormat {
     Sarif,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CheckProfile {
+    /// Run all built-in and configured rules (default)
+    All,
+    /// Focus on correctness/bug/security/perf diagnostics; suppress style noise (e.g. RFT-118)
+    BugHunt,
+    /// Focus on security diagnostics
+    Security,
+    /// Focus on performance diagnostics
+    Perf,
+}
+
+impl CheckProfile {
+    fn allows_rule(self, rule_id: &str, rule_name: &str) -> bool {
+        let id_upper = rule_id.to_ascii_uppercase();
+        if id_upper == "PARSE_ERROR" {
+            return true;
+        }
+        let name_upper = rule_name.to_ascii_uppercase();
+        match self {
+            Self::All => true,
+            Self::BugHunt => {
+                !matches!(id_upper.as_str(), "RFT-118" | "RFT-119")
+                    && !matches!(
+                        name_upper.as_str(),
+                        "WARNINGS-WARN-MISSING-STACKLEVEL"
+                            | "WARNINGS-NARROW-SKIP-FILE-PREFIXES"
+                    )
+            }
+            Self::Security => {
+                const SEC_TOKENS: &[&str] = &[
+                    "SEC",
+                    "CWE",
+                    "XSS",
+                    "SQL",
+                    "INJECT",
+                    "EVAL",
+                    "EXEC",
+                    "SECRET",
+                    "CRYPTO",
+                    "SSRF",
+                    "TRAVERSAL",
+                    "AUTH",
+                    "CSRF",
+                    "DESER",
+                    "SHELL",
+                    "CMD",
+                    "TAINT",
+                    "SECURITY",
+                    "SUBPROCESS",
+                ];
+                SEC_TOKENS
+                    .iter()
+                    .any(|tok| id_upper.contains(tok) || name_upper.contains(tok))
+            }
+            Self::Perf => {
+                const PERF_TOKENS: &[&str] = &[
+                    "PERF",
+                    "ALLOC",
+                    "REGEX",
+                    "LOOP",
+                    "COPY",
+                    "CLONE",
+                    "BLOCKING",
+                    "NPLUS1",
+                    "CACHE",
+                    "PIN",
+                    "BIGDEC",
+                    "PERFORMANCE",
+                ];
+                PERF_TOKENS
+                    .iter()
+                    .any(|tok| id_upper.contains(tok) || name_upper.contains(tok))
+            }
+        }
+    }
+}
+
 #[derive(Debug, clap::Args)]
 struct CheckArgs {
-    /// Target file or workspace directory (Python, JS/TS, Java)
-    #[arg(default_value = ".")]
-    path: PathBuf,
+    /// Target file(s) or workspace director(y/ies) (Python, JS/TS, Java; defaults to `.`)
+    #[arg(value_name = "PATHS")]
+    paths: Vec<PathBuf>,
+
+    /// Rule profile (`all`, `bug-hunt`, `security`, `perf`)
+    #[arg(long, value_enum, default_value_t = CheckProfile::All)]
+    profile: CheckProfile,
 
     /// Emit AST-based test assertion & skip counts as JSON (Anti-Cheat Gate 0 helper)
     #[arg(long)]
@@ -905,11 +987,16 @@ async fn main() -> ExitCode {
 }
 
 fn run_check(args: CheckArgs) -> Result<bool, String> {
+    let effective_paths: Vec<PathBuf> = if args.paths.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        args.paths.clone()
+    };
     if args.test_metrics {
-        return run_test_metrics_ast(&args.path);
+        return run_test_metrics_ast(&effective_paths);
     }
     let started_at = Instant::now();
-    let resolved_ws = WorkspaceResolver::resolve(&args.path);
+    let resolved_ws = WorkspaceResolver::resolve(&effective_paths[0]);
     let workspace_root_dir: &Path = &resolved_ws.root;
     let toml_cfg = RifftyTomlConfig::discover(workspace_root_dir)?;
     let effective_python_venv = args.python_venv.or_else(|| toml_cfg.python_venv.clone());
@@ -955,6 +1042,9 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
         };
 
     let mut rules: Vec<Box<dyn RulePlugin>> = builtin_rules();
+    if !args.no_type_oracle {
+        rules.push(Box::new(ty_oracle.undefined_name_rule()));
+    }
     let mut jsts_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut java_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rules_paths: Vec<PathBuf> = Vec::new();
@@ -992,6 +1082,11 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
         }
     }
 
+    // Filter Python rules up front for `--profile` so suppressed rules do not emit diagnostics or edits.
+    if args.profile != CheckProfile::All {
+        rules.retain(|r| args.profile.allows_rule(r.id(), ""));
+    }
+
     let mut registry = AnalyzerRegistry::new();
     registry.register(PythonLanguageAnalyzer {
         engine: RifftyEngine {
@@ -1007,7 +1102,90 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
 
     let mut all_extensions: Vec<&'static str> = vec!["py", "java"];
     all_extensions.extend_from_slice(Language::JSTS_EXTENSIONS);
-    let mut workspace_files = fs_adapter.discover_files(&args.path, &all_extensions)?;
+
+    // RSI-P0-01: In `--diff` mode, resolve changed + untracked files BEFORE walking the workspace
+    // so `--diff` is O(delta) (< 1s on 5k+ file repos, < 5ms on clean tree).
+    let (mut workspace_files, precomputed_diff_entries) = if args.diff {
+        let diff_target = if let Some(base_ref) = &args.base_ref {
+            DiffTarget::BranchDiff {
+                base_ref: base_ref.clone(),
+            }
+        } else if args.staged {
+            DiffTarget::Staged
+        } else {
+            DiffTarget::Unstaged
+        };
+
+        let raw_diff_entries = fs_adapter.touched_ranges(workspace_root_dir, &diff_target)?;
+        let canonical_ws_root = workspace_root_dir
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root_dir.to_path_buf());
+        let canonical_targets: Vec<PathBuf> = effective_paths
+            .iter()
+            .map(|p| {
+                let abs = if p.is_absolute() {
+                    p.clone()
+                } else {
+                    std::env::current_dir()
+                        .map(|cwd| cwd.join(p))
+                        .unwrap_or_else(|_| p.clone())
+                };
+                abs.canonicalize().unwrap_or(abs)
+            })
+            .collect();
+
+        let filtered_entries: Vec<riffty_core::FileDiffRanges> = raw_diff_entries
+            .into_iter()
+            .filter(|entry| {
+                let rel_str = normalize_rel(&entry.relative_path.to_string_lossy());
+                if !toml_cfg.exclude.is_empty() && is_excluded(&rel_str, &toml_cfg.exclude) {
+                    return false;
+                }
+                let abs_entry = canonical_ws_root.join(&entry.relative_path);
+                let canon_entry = abs_entry.canonicalize().unwrap_or(abs_entry);
+                canonical_targets
+                    .iter()
+                    .any(|t| canon_entry == *t || canon_entry.starts_with(t))
+            })
+            .collect();
+
+        let delta_rel_paths: Vec<PathBuf> = filtered_entries
+            .iter()
+            .map(|e| e.relative_path.clone())
+            .collect();
+        let files = if delta_rel_paths.is_empty() {
+            Vec::new()
+        } else {
+            fs_adapter.load_specific_files(
+                workspace_root_dir,
+                &delta_rel_paths,
+                &all_extensions,
+            )?
+        };
+        (files, Some(filtered_entries))
+    } else if effective_paths.len() == 1 {
+        let files = fs_adapter.discover_files(&effective_paths[0], &all_extensions)?;
+        (files, None)
+    } else {
+        let canonical_ws_root = workspace_root_dir
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root_dir.to_path_buf());
+        let mut seen = std::collections::HashSet::new();
+        let mut merged = Vec::new();
+        for p in &effective_paths {
+            for mut wf in fs_adapter.discover_files(p, &all_extensions)? {
+                let canon = wf.path.canonicalize().unwrap_or_else(|_| wf.path.clone());
+                if seen.insert(canon.clone()) {
+                    if let Ok(rel) = canon.strip_prefix(&canonical_ws_root) {
+                        wf.relative_path = rel.to_string_lossy().replace('\\', "/");
+                    }
+                    wf.file_id = FileId((merged.len() + 1) as u32);
+                    merged.push(wf);
+                }
+            }
+        }
+        (merged, None)
+    };
     if !toml_cfg.exclude.is_empty() {
         workspace_files.retain(|wf| !is_excluded(&wf.relative_path, &toml_cfg.exclude));
     }
@@ -1086,18 +1264,7 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
         architecture_forbid: toml_cfg.jsts.architecture.forbid.clone(),
     });
 
-    let scoped_ranges = if args.diff {
-        let diff_target = if let Some(base_ref) = &args.base_ref {
-            DiffTarget::BranchDiff {
-                base_ref: base_ref.clone(),
-            }
-        } else if args.staged {
-            DiffTarget::Staged
-        } else {
-            DiffTarget::Unstaged
-        };
-
-        let diff_entries = fs_adapter.touched_ranges(workspace_root_dir, &diff_target)?;
+    let scoped_ranges = if let Some(diff_entries) = precomputed_diff_entries {
         let path_to_id: HashMap<String, FileId> = workspace_files
             .iter()
             .map(|wf| (normalize_rel(&wf.relative_path), wf.file_id))
@@ -1113,12 +1280,14 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
             }
         }
 
-        let snapshot = map.clone();
-        for analyzer in registry.analyzers() {
-            for (dep_fid, dep_range) in
-                analyzer.reverse_dependents(workspace_root_dir, &workspace_files, &snapshot)
-            {
-                map.entry(dep_fid).or_default().push(dep_range);
+        if !map.is_empty() {
+            let snapshot = map.clone();
+            for analyzer in registry.analyzers() {
+                for (dep_fid, dep_range) in
+                    analyzer.reverse_dependents(workspace_root_dir, &workspace_files, &snapshot)
+                {
+                    map.entry(dep_fid).or_default().push(dep_range);
+                }
             }
         }
         Some(map)
@@ -1175,6 +1344,14 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
                     }
                 }
             }
+        }
+    }
+
+    // Apply `--profile` filter across all languages' diagnostics.
+    if args.profile != CheckProfile::All {
+        for res in &mut run_output.files {
+            res.remaining_diagnostics
+                .retain(|d| args.profile.allows_rule(&d.rule_id, &d.rule_name));
         }
     }
 
@@ -1484,7 +1661,50 @@ struct TestMetricsOutput {
     skips: usize,
 }
 
-fn run_test_metrics_ast(root: &Path) -> Result<bool, String> {
+fn is_test_file_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if is_test_filename(name) {
+        return true;
+    }
+    let in_dunder_tests = path
+        .parent()
+        .is_some_and(|p| p.components().any(|c| c.as_os_str() == "__tests__"));
+    if in_dunder_tests {
+        return matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
+        );
+    }
+    false
+}
+
+fn is_test_filename(name: &str) -> bool {
+    (name.starts_with("test_") && name.ends_with(".py"))
+        || name.ends_with("_test.py")
+        || name.ends_with("Test.java")
+        || name.ends_with("Tests.java")
+        || name.ends_with("IT.java")
+        || name.ends_with(".spec.ts")
+        || name.ends_with(".test.ts")
+        || name.ends_with(".spec.tsx")
+        || name.ends_with(".test.tsx")
+        || name.ends_with(".spec.mts")
+        || name.ends_with(".test.mts")
+        || name.ends_with(".spec.cts")
+        || name.ends_with(".test.cts")
+        || name.ends_with(".spec.js")
+        || name.ends_with(".test.js")
+        || name.ends_with(".spec.jsx")
+        || name.ends_with(".test.jsx")
+        || name.ends_with(".spec.mjs")
+        || name.ends_with(".test.mjs")
+        || name.ends_with(".spec.cjs")
+        || name.ends_with(".test.cjs")
+}
+
+fn run_test_metrics_ast(roots: &[PathBuf]) -> Result<bool, String> {
     let mut files_scanned = 0usize;
     let mut assertions = 0usize;
     let mut skips = 0usize;
@@ -1501,24 +1721,6 @@ fn run_test_metrics_ast(root: &Path) -> Result<bool, String> {
                 | "dist"
                 | "build"
         )
-    }
-
-    fn is_test_filename(name: &str) -> bool {
-        (name.starts_with("test_") && name.ends_with(".py"))
-            || name.ends_with("_test.py")
-            || name.ends_with("Test.java")
-            || name.ends_with("Tests.java")
-            || name.ends_with("IT.java")
-            || name.ends_with(".spec.ts")
-            || name.ends_with(".test.ts")
-            || name.ends_with(".spec.tsx")
-            || name.ends_with(".test.tsx")
-            || name.ends_with(".spec.js")
-            || name.ends_with(".test.js")
-            || name.ends_with(".spec.mjs")
-            || name.ends_with(".test.mjs")
-            || name.ends_with(".spec.cjs")
-            || name.ends_with(".test.cjs")
     }
 
     fn visit(
@@ -1549,8 +1751,7 @@ fn run_test_metrics_ast(root: &Path) -> Result<bool, String> {
                     visit(&path, depth + 1, files_scanned, assertions, skips);
                 }
             } else if ft.is_file()
-                && let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && is_test_filename(name)
+                && is_test_file_path(&path)
                 && let Ok(src) = std::fs::read_to_string(&path)
             {
                 let counts = count_test_integrity_ast(&path, &src);
@@ -1561,17 +1762,19 @@ fn run_test_metrics_ast(root: &Path) -> Result<bool, String> {
         }
     }
 
-    if root.is_file() {
-        let src = std::fs::read_to_string(root)
-            .map_err(|e| format!("failed reading {}: {e}", root.display()))?;
-        let counts = count_test_integrity_ast(root, &src);
-        files_scanned = 1;
-        assertions = counts.assertions;
-        skips = counts.skips;
-    } else if root.is_dir() {
-        visit(root, 0, &mut files_scanned, &mut assertions, &mut skips);
-    } else {
-        return Err(format!("path does not exist: {}", root.display()));
+    for root in roots {
+        if root.is_file() {
+            let src = std::fs::read_to_string(root)
+                .map_err(|e| format!("failed reading {}: {e}", root.display()))?;
+            let counts = count_test_integrity_ast(root, &src);
+            files_scanned += 1;
+            assertions += counts.assertions;
+            skips += counts.skips;
+        } else if root.is_dir() {
+            visit(root, 0, &mut files_scanned, &mut assertions, &mut skips);
+        } else {
+            return Err(format!("path does not exist: {}", root.display()));
+        }
     }
 
     let out = TestMetricsOutput {
@@ -2657,5 +2860,98 @@ mod approve_tests {
             }
             other => panic!("expected Commands::Review(Craft), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rsi_p1_04_and_p2_02_and_p2_03_cli_parsing_variadic_paths_profile_and_verify() {
+        // 0 paths -> empty vec (defaults to `.` in run_check)
+        let c0 = Cli::try_parse_from(["riffty", "check"]).expect("0 paths ok");
+        match c0.command {
+            Commands::Check(args) => {
+                assert!(args.paths.is_empty());
+                assert_eq!(args.profile, CheckProfile::All);
+            }
+            other => panic!("expected Check, got {other:?}"),
+        }
+
+        // Multiple variadic paths + --profile bug-hunt
+        let c_multi = Cli::try_parse_from([
+            "riffty",
+            "check",
+            "--profile",
+            "bug-hunt",
+            "src/a.py",
+            "src/b.ts",
+            "pkg/",
+        ])
+        .expect("variadic paths + profile ok");
+        match c_multi.command {
+            Commands::Check(args) => {
+                assert_eq!(
+                    args.paths,
+                    vec![
+                        PathBuf::from("src/a.py"),
+                        PathBuf::from("src/b.ts"),
+                        PathBuf::from("pkg/"),
+                    ]
+                );
+                assert_eq!(args.profile, CheckProfile::BugHunt);
+            }
+            other => panic!("expected Check, got {other:?}"),
+        }
+
+        // Profile filtering: bug-hunt suppresses RFT-118 while keeping RFT-004, F821, PARSE_ERROR
+        assert!(!CheckProfile::BugHunt.allows_rule("RFT-118", "warnings-warn-missing-stacklevel"));
+        assert!(CheckProfile::BugHunt.allows_rule("RFT-004", "unawaited-coroutine"));
+        assert!(CheckProfile::BugHunt.allows_rule("F821", "undefined-name"));
+        assert!(CheckProfile::BugHunt.allows_rule("PARSE_ERROR", "parse-error"));
+        assert!(CheckProfile::All.allows_rule("RFT-118", "warnings-warn-missing-stacklevel"));
+        assert!(CheckProfile::Security.allows_rule("JSTS-SEC-001", "eval-injection"));
+        assert!(!CheckProfile::Security.allows_rule("RFT-118", "warnings-warn-missing-stacklevel"));
+        assert!(CheckProfile::Perf.allows_rule("JAVA-BIGDEC-001", "bigdecimal-double"));
+
+        // Verify: positional variadic paths + backward-compat --target + --patch + --docker-container
+        let v_pos = Cli::try_parse_from([
+            "riffty",
+            "verify",
+            "src/a.py",
+            "src/b.py",
+            "--target",
+            "src/c.py",
+            "--patch",
+            "fix.diff",
+            "--docker-container",
+            "ctr-42",
+        ])
+        .expect("verify variadic + patch + docker-container ok");
+        match v_pos.command {
+            Commands::Verify(args) => {
+                assert_eq!(
+                    args.paths,
+                    vec![PathBuf::from("src/a.py"), PathBuf::from("src/b.py")]
+                );
+                assert_eq!(args.targets, vec![PathBuf::from("src/c.py")]);
+                assert_eq!(args.patch, Some(PathBuf::from("fix.diff")));
+                assert_eq!(args.docker_container.as_deref(), Some("ctr-42"));
+            }
+            other => panic!("expected Verify, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rsi_p1_06_is_test_file_path_covers_dunder_tests_and_mts_cts_specs() {
+        assert!(is_test_file_path(Path::new("src/__tests__/helper.ts")));
+        assert!(is_test_file_path(Path::new("pkg/__tests__/sub/util.mts")));
+        assert!(is_test_file_path(Path::new("pkg/__tests__/util.cts")));
+        assert!(is_test_file_path(Path::new("a/b/foo.spec.mts")));
+        assert!(is_test_file_path(Path::new("a/b/foo.test.mts")));
+        assert!(is_test_file_path(Path::new("a/b/foo.spec.cts")));
+        assert!(is_test_file_path(Path::new("a/b/foo.test.cts")));
+        assert!(is_test_file_path(Path::new("a/b/foo.spec.js")));
+        assert!(is_test_file_path(Path::new("a/b/foo.test.js")));
+        assert!(is_test_file_path(Path::new("a/b/foo.spec.ts")));
+        assert!(is_test_file_path(Path::new("a/b/foo.test.ts")));
+        assert!(!is_test_file_path(Path::new("src/index.ts")));
+        assert!(!is_test_file_path(Path::new("src/__tests__/README.md")));
     }
 }

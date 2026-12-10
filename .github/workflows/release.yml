@@ -59,6 +59,14 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             ext: tar.gz
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-22.04
+            ext: tar.gz
+            musl: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            ext: tar.gz
+            musl: true
           - target: aarch64-apple-darwin
             os: macos-latest
             ext: tar.gz
@@ -86,7 +94,24 @@ jobs:
         env:
           SKIP_JAR_BUILD: "1"
         run: bash plugins/riffty-java/package_jlink_aot.sh
+      - name: Install musl-tools for static Linux musl build
+        if: matrix.musl == true
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools
+      - name: Build lean core release binaries (static musl)
+        if: matrix.musl == true
+        shell: bash
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          if command -v musl-gcc >/dev/null 2>&1; then
+            export CC_x86_64_unknown_linux_musl=musl-gcc
+            export CC_aarch64_unknown_linux_musl=musl-gcc
+          fi
+          cargo build --release --target ${{ matrix.target }} --bin riffty --bin riffty_mcp --bin riffty-ab
       - name: Build lean core release binaries
+        if: matrix.musl != true
         run: cargo build --release --target ${{ matrix.target }} --bin riffty --bin riffty_mcp --bin riffty-ab
       - name: Package Unix lean core + on-demand Java sidecar archives
         if: matrix.ext == 'tar.gz'

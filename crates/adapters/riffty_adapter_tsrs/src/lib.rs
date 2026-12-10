@@ -128,8 +128,9 @@ impl Drop for ProgramOwner {
 }
 
 /// Tier 2 in-process TypeScript 7 (`tsrs`) semantic analyzer for `Language::JsTs`.
-/// Automatically degrades to Tier 1 `oxc_semantic` with loud provenance if `tsconfig.json`
-/// or required `node_modules` are absent.
+/// Uses an in-memory synthetic `tsconfig` (`allowJs: true, checkJs: true`) when `tsconfig.json`
+/// is absent; degrades to Tier 1 `oxc_semantic` with loud provenance only if required
+/// `node_modules` are absent.
 #[derive(Default)]
 pub struct TsrsSemanticAnalyzer {
     pub refaster_rules: Vec<RefasterYamlRule>,
@@ -140,7 +141,7 @@ pub struct TsrsSemanticAnalyzer {
 #[derive(Debug)]
 enum Tier2Readiness {
     Ready {
-        tsconfig_path: PathBuf,
+        tsconfig_path: Option<PathBuf>,
         types_pkg_count: usize,
     },
     Degraded {
@@ -151,15 +152,12 @@ enum Tier2Readiness {
 
 fn check_tier2_readiness(workspace_root: &Path, files: &[WorkspaceFile]) -> Tier2Readiness {
     // 1. Locate tsconfig.json (at workspace_root or nearest ancestor of the first target file).
-    let mut tsconfig_path = find_tsconfig(workspace_root, files);
-    if tsconfig_path.is_none() {
-        return Tier2Readiness::Degraded {
-            reason: "tsconfig.json not found; type-dependent rules skipped".to_string(),
-            hint: "Add a tsconfig.json (or pass a workspace with tsconfig.json) to enable Tier 2 tsrs semantic proofs".to_string(),
-        };
-    }
-    let tsconfig = tsconfig_path.take().unwrap();
-    let project_dir = tsconfig.parent().unwrap_or(workspace_root);
+    //    When absent, Tier 2 runs with an in-memory synthetic `allowJs + checkJs` tsconfig (RSI-P1-06).
+    let tsconfig_path = find_tsconfig(workspace_root, files);
+    let project_dir = tsconfig_path
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(workspace_root);
 
     // 2. Check package.json dependencies vs node_modules presence (strictly read-only, zero RCE!).
     let node_modules_dir = find_node_modules_dir(project_dir, workspace_root);
@@ -179,7 +177,7 @@ fn check_tier2_readiness(workspace_root: &Path, files: &[WorkspaceFile]) -> Tier
         .unwrap_or(0);
 
     Tier2Readiness::Ready {
-        tsconfig_path: tsconfig,
+        tsconfig_path,
         types_pkg_count,
     }
 }
@@ -341,13 +339,18 @@ impl LanguageAnalyzerPort for TsrsSemanticAnalyzer {
             })
             .collect();
 
-        // REQ-M3-03: Content-hash keyed incremental workspace cache in `.riffty/cache/jsts-*.bin`
+        // REQ-M3-03 + RSI-P1-06: Content-hash keyed incremental workspace cache in `.riffty/cache/jsts-*.bin`
+        // When `tsconfig.json` is absent, key the cache on a deterministic synthetic sentinel under `workspace_root`.
+        let cache_key_tsconfig = tsconfig_path
+            .clone()
+            .unwrap_or_else(|| req.workspace_root.join("__riffty_synthetic_tsconfig__.json"));
         let env_fp = compute_env_fingerprint(
             req.workspace_root,
-            &tsconfig_path,
+            &cache_key_tsconfig,
             &self.architecture_forbid,
         );
-        let cache_path = JsTsWorkspaceCache::cache_file_path(req.workspace_root, &tsconfig_path);
+        let cache_path =
+            JsTsWorkspaceCache::cache_file_path(req.workspace_root, &cache_key_tsconfig);
         let mut cache = JsTsWorkspaceCache::load(&cache_path, &env_fp)
             .unwrap_or_else(|| JsTsWorkspaceCache::new(env_fp.clone()));
 
@@ -377,13 +380,16 @@ impl LanguageAnalyzerPort for TsrsSemanticAnalyzer {
             // 1. Run in-memory tsrs Program on cache misses (zero Node.js, zero RCE)
             let tsrs_diags = analyze_workspace_with_tsrs(
                 req.workspace_root,
-                &tsconfig_path,
+                tsconfig_path.as_deref(),
                 req.files,
                 &cache_misses,
             )?;
 
             let path_resolver = if !self.architecture_forbid.is_empty() {
-                TsPathResolver::from_tsconfig(&tsconfig_path)
+                tsconfig_path
+                    .as_deref()
+                    .map(TsPathResolver::from_tsconfig)
+                    .unwrap_or_default()
             } else {
                 TsPathResolver::default()
             };
@@ -444,11 +450,14 @@ impl LanguageAnalyzerPort for TsrsSemanticAnalyzer {
 
         diagnostics.sort_by_key(|d| (d.file_id, d.range.start, d.range.end));
 
-        let tsconfig_label = tsconfig_path
-            .strip_prefix(req.workspace_root)
-            .unwrap_or(&tsconfig_path)
-            .display()
-            .to_string();
+        let tsconfig_label = match tsconfig_path.as_deref() {
+            Some(p) => p
+                .strip_prefix(req.workspace_root)
+                .unwrap_or(p)
+                .display()
+                .to_string(),
+            None => "synthetic tsconfig (allowJs+checkJs)".to_string(),
+        };
 
         let runtime_detail = if used_full_cache {
             format!(
@@ -485,7 +494,7 @@ pub fn count_tsrs_semantic_errors(
 ) -> Result<usize, String> {
     let (_diags, semantic_error_count) = run_tsrs_program(
         workspace_root,
-        tsconfig_path,
+        Some(tsconfig_path),
         all_files,
         &all_files.iter().collect::<Vec<_>>(),
         true,
@@ -495,7 +504,7 @@ pub fn count_tsrs_semantic_errors(
 
 fn analyze_workspace_with_tsrs(
     workspace_root: &Path,
-    tsconfig_path: &Path,
+    tsconfig_path: Option<&Path>,
     all_files: &[WorkspaceFile],
     target_files: &[&WorkspaceFile],
 ) -> Result<Vec<Diagnostic>, String> {
@@ -521,14 +530,16 @@ fn canonical_ts_path(path: &Path, cwd: &Path) -> String {
 
 fn run_tsrs_program(
     workspace_root: &Path,
-    tsconfig_path: &Path,
+    tsconfig_path: Option<&Path>,
     all_files: &[WorkspaceFile],
     target_files: &[&WorkspaceFile],
     count_semantic_errors: bool,
 ) -> Result<(Vec<Diagnostic>, usize), String> {
-    let project_dir = tsconfig_path.parent().unwrap_or(workspace_root);
+    let project_dir = tsconfig_path
+        .and_then(Path::parent)
+        .unwrap_or(workspace_root);
     let cwd_str = canonical_ts_path(project_dir, workspace_root);
-    let tsconfig_str = canonical_ts_path(tsconfig_path, workspace_root);
+    let tsconfig_str = tsconfig_path.map(|p| canonical_ts_path(p, workspace_root));
 
     // Build in-memory overrides map so Pass 1 and Pass 2 see exact in-memory `WorkspaceFile` content.
     let mut source_overrides: HashMap<String, String> = HashMap::with_capacity(all_files.len());
@@ -595,40 +606,40 @@ fn run_tsrs_program(
         cwd: cwd_str.clone(),
     };
 
-    // Parse tsconfig.json; ensure target files are included and `run_external_code` is strictly FALSE (Zero-RCE!).
-    let mut parsed_cmd: ParsedCommandLine =
-        match tsrs_tsoptions::get_parsed_command_line_of_config_file(
-            &tsconfig_str,
-            None,
-            None,
-            &cfg_host,
-            None,
+    // Parse tsconfig.json when present; otherwise synthesize an in-memory `allowJs + checkJs`
+    // tsconfig (RSI-P1-06), ensuring `run_external_code` is strictly FALSE (Zero-RCE!).
+    let parsed_from_file = tsconfig_str.as_deref().and_then(|cfg_path| {
+        tsrs_tsoptions::get_parsed_command_line_of_config_file(
+            cfg_path, None, None, &cfg_host, None,
         )
         .0
-        {
-            Some(cmd) => cmd,
-            None => tsrs_tsoptions::new_parsed_command_line(
-                P::new(CompilerOptions {
-                    allow_js: Tristate::True,
-                    module: ModuleKind::ES_NEXT,
-                    module_resolution: ModuleResolutionKind::BUNDLER,
-                    target: ScriptTarget::ES2022,
-                    jsx: JsxEmit::REACT_JSX,
-                    strict_null_checks: Tristate::True,
-                    strict_function_types: Tristate::True,
-                    es_module_interop: Tristate::True,
-                    resolve_json_module: Tristate::True,
-                    run_external_code: Tristate::False,
-                    ..Default::default()
-                }),
-                target_norm_paths.clone(),
-                Vec::new(),
-                tspath::ComparePathsOptions {
-                    current_directory: cwd_str.clone(),
-                    use_case_sensitive_file_names: fs.use_case_sensitive_file_names(),
-                },
-            ),
-        };
+    });
+    let mut parsed_cmd: ParsedCommandLine = match parsed_from_file {
+        Some(cmd) => cmd,
+        None => tsrs_tsoptions::new_parsed_command_line(
+            P::new(CompilerOptions {
+                allow_js: Tristate::True,
+                check_js: Tristate::True,
+                module: ModuleKind::ES_NEXT,
+                module_resolution: ModuleResolutionKind::BUNDLER,
+                target: ScriptTarget::ES2022,
+                jsx: JsxEmit::REACT_JSX,
+                strict_null_checks: Tristate::True,
+                strict_function_types: Tristate::True,
+                es_module_interop: Tristate::True,
+                resolve_json_module: Tristate::True,
+                no_emit: Tristate::True,
+                run_external_code: Tristate::False,
+                ..Default::default()
+            }),
+            target_norm_paths.clone(),
+            Vec::new(),
+            tspath::ComparePathsOptions {
+                current_directory: cwd_str.clone(),
+                use_case_sensitive_file_names: fs.use_case_sensitive_file_names(),
+            },
+        ),
+    };
 
     // Enforce Zero-RCE invariant: never allow tsconfig contentMappers external code execution.
     if let Some(opts) = parsed_cmd.compiler_options() {
@@ -1454,19 +1465,60 @@ mod tests {
 
     #[test]
     fn req_m2_01_healthy_tier2_vs_degraded_tier1_fallback() {
-        // 1. Degraded: no tsconfig.json -> Tier 1 with loud degraded_reason
-        let degraded_root = make_temp_ts_project(
-            "degraded",
-            &[(
-                "src/app.ts",
-                "export const nums: number[] = [10, 2];\nnums.sort();\n",
-            )],
+        // 1. RSI-P1-06: No tsconfig.json -> Tier 2 via synthetic `allowJs + checkJs` tsconfig!
+        let synthetic_root = make_temp_ts_project(
+            "synthetic_no_tsconfig",
+            &[
+                (
+                    "src/app.ts",
+                    "export const nums: number[] = [10, 2];\nnums.sort();\n",
+                ),
+                (
+                    "src/plain.js",
+                    "/** @type {number[]} */\nconst scores = [10, 2];\nscores.sort();\n",
+                ),
+            ],
             None,
         );
-        let out_deg = run_tsrs_on_project(&degraded_root, &["src/app.ts"], false);
-        assert_eq!(out_deg.provenance[0].tier, AnalysisTier::Tier1Syntactic);
-        assert!(out_deg.provenance[0].degraded_reason.is_some());
-        assert!(out_deg.files[0].remaining_diagnostics.is_empty());
+        let out_syn = run_tsrs_on_project(&synthetic_root, &["src/app.ts", "src/plain.js"], true);
+        assert_eq!(out_syn.provenance[0].tier, AnalysisTier::Tier2Semantic);
+        assert!(out_syn.provenance[0].degraded_reason.is_none());
+        assert!(
+            out_syn.provenance[0]
+                .runtime_detail
+                .as_deref()
+                .unwrap()
+                .contains("synthetic tsconfig (allowJs+checkJs)")
+        );
+        assert!(
+            out_syn.files[0]
+                .final_source
+                .contains("nums.sort((a, b) => a - b);"),
+            "TS file without tsconfig.json must get Tier 2 fix: {}",
+            out_syn.files[0].final_source
+        );
+        assert!(
+            out_syn.files[1]
+                .final_source
+                .contains("scores.sort((a, b) => a - b);"),
+            "JS file without tsconfig.json must get Tier 2 fix via allowJs+checkJs: {}",
+            out_syn.files[1].final_source
+        );
+
+        // Warm cache hit when tsconfig.json is absent uses synthetic cache key cleanly
+        // (apply_fixes=false on both calls so the disk source hash matches the cached entry)
+        let _out_syn_cold_check =
+            run_tsrs_on_project(&synthetic_root, &["src/app.ts", "src/plain.js"], false);
+        let out_syn_warm =
+            run_tsrs_on_project(&synthetic_root, &["src/app.ts", "src/plain.js"], false);
+        assert_eq!(out_syn_warm.provenance[0].tier, AnalysisTier::Tier2Semantic);
+        assert!(
+            out_syn_warm.provenance[0]
+                .runtime_detail
+                .as_deref()
+                .unwrap()
+                .contains("cached")
+        );
 
         // 2. Degraded: package.json has dependencies, node_modules absent -> Tier 1 with npm ci hint
         let missing_nm_root = make_temp_ts_project(
@@ -1517,7 +1569,7 @@ mod tests {
                 .contains("nums.sort((a, b) => a - b);")
         );
 
-        let _ = std::fs::remove_dir_all(&degraded_root);
+        let _ = std::fs::remove_dir_all(&synthetic_root);
         let _ = std::fs::remove_dir_all(&missing_nm_root);
         let _ = std::fs::remove_dir_all(&healthy_root);
     }

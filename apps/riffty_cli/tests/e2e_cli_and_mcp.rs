@@ -622,26 +622,27 @@ fn cli_jsts_tier1_fix_sarif_explain_ignore_and_require_tier2() {
         assert!(stdout.contains("After:"), "missing After in:\n{stdout}");
     }
 
-    // 2. REQ-M1-06: `--require-tier2` fails closed with exit code 2
+    // 2. RSI-P1-06: Synthetic in-memory allowJs tsconfig enables Tier 2 even without tsconfig.json
+    //    (--require-tier2 succeeds with exit code 1 for the 5 diagnostics rather than exit code 2).
     let req2 = Command::new(bin)
         .args(["check", "--require-tier2", repo.to_str().unwrap()])
         .output()
         .expect("riffty check --require-tier2");
-    assert_eq!(req2.status.code(), Some(2));
+    assert_eq!(req2.status.code(), Some(1));
 
-    // 3. REQ-M1-06: JSON provenance emits `tier1_syntactic` with `oxc_semantic`
+    // 3. REQ-M1-06 / RSI-P1-06: JSON provenance emits `tier2_semantic` via synthetic tsconfig (`tsrs`)
     let json_out = Command::new(bin)
         .args(["check", "--format", "json", repo.to_str().unwrap()])
         .output()
         .expect("riffty check --format json");
     let report: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("valid json");
     assert_eq!(report["provenance"][0]["language"], "jsts");
-    assert_eq!(report["provenance"][0]["tier"], "tier1_syntactic");
+    assert_eq!(report["provenance"][0]["tier"], "tier2_semantic");
     assert!(
         report["provenance"][0]["runtime_detail"]
             .as_str()
             .unwrap()
-            .contains("oxc_semantic")
+            .contains("tsrs")
     );
     // REQ-M1-04: Suppressed line 2 must not be reported; 5 unsuppressed findings remain
     assert_eq!(report["diagnostics_count"], 5, "report: {report}");

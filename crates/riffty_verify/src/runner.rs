@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::domain::check_real_domain_hazard;
 use crate::model::{
@@ -26,20 +27,164 @@ fn tail_string(bytes: &[u8]) -> String {
     }
 }
 
-fn run_shell_command(cmd: &str, cwd: &Path) -> Result<CommandOutcome, String> {
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| format!("failed to execute shell command `{cmd}`: {e}"))?;
+fn resolve_docker_bin() -> String {
+    std::env::var("RIFFTY_DOCKER_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "docker".to_string())
+}
+
+pub fn validate_docker_container_id(container: &str) -> Result<(), String> {
+    let trimmed = container.trim();
+    if trimmed.is_empty() {
+        return Err("invalid --docker-container: container ID/name must not be empty".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "invalid --docker-container `{trimmed}`: must not start with `-`"
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(format!(
+            "invalid --docker-container `{trimmed}`: contains disallowed characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Extracts touched relative file paths from unified diff `+++ ` headers.
+pub fn parse_patch_touched_files(patch_content: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for line in patch_content.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let trimmed = rest.split('\t').next().unwrap_or(rest).trim();
+            if trimmed == "/dev/null" || trimmed.is_empty() {
+                continue;
+            }
+            let rel = trimmed.strip_prefix("b/").unwrap_or(trimmed).to_string();
+            if !files.contains(&rel) {
+                files.push(rel);
+            }
+        }
+    }
+    files
+}
+
+fn run_target_command(
+    cmd: &str,
+    cwd: &Path,
+    docker_container: Option<&str>,
+    docker_bin: &str,
+) -> Result<CommandOutcome, String> {
+    let (output, display_cmd) = if let Some(cid) = docker_container {
+        let out = Command::new(docker_bin)
+            .arg("exec")
+            .arg(cid)
+            .arg("sh")
+            .arg("-c")
+            .arg(cmd)
+            .output()
+            .map_err(|e| format!("failed to execute `{docker_bin} exec {cid}`: {e}"))?;
+        (out, format!("{docker_bin} exec {cid} sh -c {cmd:?}"))
+    } else {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(cwd)
+            .output()
+            .map_err(|e| format!("failed to execute shell command `{cmd}`: {e}"))?;
+        (out, cmd.to_string())
+    };
 
     Ok(CommandOutcome {
-        command: cmd.to_string(),
+        command: display_cmd,
         exit_code: output.status.code().unwrap_or(-1),
         stdout_tail: tail_string(&output.stdout),
         stderr_tail: tail_string(&output.stderr),
     })
+}
+
+fn apply_or_reverse_patch(
+    patch_bytes: &[u8],
+    cwd: &Path,
+    docker_container: Option<&str>,
+    docker_bin: &str,
+    reverse: bool,
+) -> Result<CommandOutcome, String> {
+    let patch_cmd = if reverse {
+        "git apply -R --whitespace=nowarn - 2>/dev/null || patch -R -p1"
+    } else {
+        "git apply --whitespace=nowarn - 2>/dev/null || patch -p1"
+    };
+
+    let (mut child, display_cmd) = if let Some(cid) = docker_container {
+        let child = Command::new(docker_bin)
+            .arg("exec")
+            .arg("-i")
+            .arg(cid)
+            .arg("sh")
+            .arg("-c")
+            .arg(patch_cmd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn `{docker_bin} exec -i {cid}` for patch: {e}"))?;
+        (child, format!("{docker_bin} exec -i {cid} sh -c {patch_cmd:?}"))
+    } else {
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(patch_cmd)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn patch command `{patch_cmd}`: {e}"))?;
+        (child, patch_cmd.to_string())
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(patch_bytes)
+            .map_err(|e| format!("failed to write patch to stdin: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for patch command: {e}"))?;
+
+    Ok(CommandOutcome {
+        command: display_cmd,
+        exit_code: output.status.code().unwrap_or(-1),
+        stdout_tail: tail_string(&output.stdout),
+        stderr_tail: tail_string(&output.stderr),
+    })
+}
+
+struct DockerPatchRestoreGuard {
+    enabled: bool,
+    applied: bool,
+    docker_container: String,
+    docker_bin: String,
+    cwd: PathBuf,
+    patch_bytes: Vec<u8>,
+}
+
+impl Drop for DockerPatchRestoreGuard {
+    fn drop(&mut self) {
+        if self.enabled && self.applied {
+            let _ = apply_or_reverse_patch(
+                &self.patch_bytes,
+                &self.cwd,
+                Some(&self.docker_container),
+                &self.docker_bin,
+                true,
+            );
+        }
+    }
 }
 
 fn resolve_riffty_bin(explicit: Option<&PathBuf>) -> PathBuf {
@@ -161,48 +306,178 @@ impl Drop for RestoreGuard {
 
 /// Execute the full 5-gate deterministic issue verification workflow.
 pub fn run_verification(req: &VerifyRequest) -> Result<VerifyReport, String> {
-    if !req.repo_root.is_dir() {
+    let docker_container = match &req.docker_container {
+        Some(cid) => {
+            validate_docker_container_id(cid)?;
+            Some(cid.trim().to_string())
+        }
+        None => None,
+    };
+    let docker_bin = resolve_docker_bin();
+
+    let patch_bytes_and_files: Option<(Vec<u8>, Vec<String>)> = match &req.patch_file {
+        Some(patch_path) => {
+            let bytes = fs::read(patch_path).map_err(|e| {
+                format!("failed to read --patch file `{}`: {e}", patch_path.display())
+            })?;
+            if bytes.is_empty() {
+                return Err(format!(
+                    "--patch file `{}` is empty",
+                    patch_path.display()
+                ));
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let touched = parse_patch_touched_files(&text);
+            Some((bytes, touched))
+        }
+        None => None,
+    };
+
+    if docker_container.is_none() && !req.repo_root.is_dir() {
         return Err(format!(
             "repo_root does not exist or is not a directory: {}",
             req.repo_root.display()
         ));
     }
 
-    let targets = resolve_targets(&req.repo_root, &req.targets)?;
-    let target_display: Vec<String> = targets
-        .iter()
-        .map(|p| {
-            p.strip_prefix(&req.repo_root)
-                .unwrap_or(p)
-                .to_string_lossy()
-                .replace('\\', "/")
-        })
-        .collect();
+    // Resolve targets: if `--patch` is supplied and no explicit targets were passed, derive targets from patch headers.
+    let effective_target_inputs: Vec<PathBuf> = if !req.targets.is_empty() {
+        req.targets.clone()
+    } else if let Some((_, ref touched)) = patch_bytes_and_files {
+        touched.iter().map(PathBuf::from).collect()
+    } else {
+        Vec::new()
+    };
+
+    let (targets, target_display, local_targets_exist): (Vec<PathBuf>, Vec<String>, bool) =
+        if docker_container.is_some() {
+        let local_ok = req.repo_root.is_dir()
+            && !effective_target_inputs.is_empty()
+            && resolve_targets(&req.repo_root, &effective_target_inputs).is_ok();
+        if local_ok {
+            let resolved = resolve_targets(&req.repo_root, &effective_target_inputs)?;
+            let display = resolved
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(&req.repo_root)
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect();
+            (resolved, display, true)
+        } else {
+            let display = effective_target_inputs
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect();
+            (Vec::new(), display, false)
+        }
+    } else {
+        let resolved = resolve_targets(&req.repo_root, &effective_target_inputs)?;
+        let display = resolved
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&req.repo_root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        (resolved, display, true)
+    };
 
     // Gate 1: Static Reachability
-    let gate1 = check_reachability(&req.repo_root, &targets, req.symbol.as_deref());
+    let gate1 = if local_targets_exist {
+        check_reachability(&req.repo_root, &targets, req.symbol.as_deref())
+    } else {
+        crate::model::ReachabilityReport {
+            status: GateStatus::Skipped,
+            classification: ReachabilityClass::Skipped,
+            symbol: req.symbol.clone(),
+            target_in_production_tree: true,
+            is_public_symbol: false,
+            production_caller_files: Vec::new(),
+            test_caller_files: Vec::new(),
+            detail: "Skipped local static reachability (container-only verification target)."
+                .to_string(),
+        }
+    };
 
     // Gate 2: Target-Runtime Applicability
-    let gate2 = check_target_runtime(&req.repo_root, req.rule_id.as_deref());
+    let gate2 = if req.repo_root.is_dir() && local_targets_exist {
+        check_target_runtime(&req.repo_root, req.rule_id.as_deref())
+    } else {
+        crate::model::RuntimeReport {
+            status: GateStatus::Skipped,
+            applicability: RuntimeApplicability::Unknown,
+            detected_ecosystem: None,
+            declared_runtime: None,
+            manifest_path: None,
+            detail: "Skipped local manifest runtime check (container-only verification target)."
+                .to_string(),
+        }
+    };
 
     // Gate 2b: Real-Domain Finite Enum / Switch Check
-    let gate2b = check_real_domain_hazard(&targets, req.rule_id.as_deref());
+    let gate2b = if local_targets_exist {
+        check_real_domain_hazard(&targets, req.rule_id.as_deref())
+    } else {
+        crate::model::RealDomainReport {
+            status: GateStatus::Skipped,
+            hazard: DomainHazardStatus::NotApplicable,
+            matched_literals: Vec::new(),
+            inspected_literals: 0,
+            detail: "Skipped local real-domain check (container-only verification target)."
+                .to_string(),
+        }
+    };
 
-    // Snapshot originals before any mutations; RAII Drop guarantees rollback even on early error.
+    // Snapshot local originals before any mutations; RAII Drop guarantees rollback even on early error.
     let mut originals: HashMap<PathBuf, Vec<u8>> = HashMap::new();
-    for t in &targets {
-        let bytes =
-            fs::read(t).map_err(|e| format!("failed to snapshot target {}: {e}", t.display()))?;
-        originals.insert(t.clone(), bytes);
+    if docker_container.is_none() {
+        for t in &targets {
+            let bytes = fs::read(t)
+                .map_err(|e| format!("failed to snapshot target {}: {e}", t.display()))?;
+            originals.insert(t.clone(), bytes);
+        }
+        if let Some((_, ref touched)) = patch_bytes_and_files {
+            for rel in touched {
+                let p = req.repo_root.join(rel);
+                if p.is_file() && !originals.contains_key(&p) {
+                    let bytes = fs::read(&p).map_err(|e| {
+                        format!("failed to snapshot patch target {}: {e}", p.display())
+                    })?;
+                    originals.insert(p, bytes);
+                }
+            }
+        }
     }
     let guard = RestoreGuard {
-        enabled: req.restore_after,
+        enabled: req.restore_after && docker_container.is_none(),
         originals,
+    };
+
+    let mut docker_patch_guard = match (&docker_container, &patch_bytes_and_files) {
+        (Some(cid), Some((bytes, _))) => Some(DockerPatchRestoreGuard {
+            enabled: req.restore_after,
+            applied: false,
+            docker_container: cid.clone(),
+            docker_bin: docker_bin.clone(),
+            cwd: req.repo_root.clone(),
+            patch_bytes: bytes.clone(),
+        }),
+        _ => None,
     };
 
     // Gate 3: Pre-fix reproduction (MUST FAIL if `--repro-cmd` is provided)
     let gate3 = if let Some(repro_cmd) = &req.repro_cmd {
-        let outcome = run_shell_command(repro_cmd, &req.repo_root)?;
+        let outcome = run_target_command(
+            repro_cmd,
+            &req.repo_root,
+            docker_container.as_deref(),
+            &docker_bin,
+        )?;
         if outcome.exit_code != 0 {
             ReproGateReport {
                 status: GateStatus::Pass,
@@ -228,7 +503,7 @@ pub fn run_verification(req: &VerifyRequest) -> Result<VerifyReport, String> {
         }
     };
 
-    // Gate 4: Deterministic `riffty check --fix` + Post-fix reproduction (MUST PASS)
+    // Gate 4: Apply `--patch` OR Deterministic `riffty check --fix` + Post-fix reproduction (MUST PASS)
     let gate4 = if gate3.status == GateStatus::Fail {
         FixGateReport {
             status: GateStatus::Skipped,
@@ -236,6 +511,99 @@ pub fn run_verification(req: &VerifyRequest) -> Result<VerifyReport, String> {
             riffty_outcome: None,
             post_fix_repro: None,
             detail: "Skipped because Gate 3 (pre-fix repro) did not fail on baseline.".to_string(),
+        }
+    } else if let Some((ref patch_bytes, ref patch_touched)) = patch_bytes_and_files {
+        let apply_outcome = apply_or_reverse_patch(
+            patch_bytes,
+            &req.repo_root,
+            docker_container.as_deref(),
+            &docker_bin,
+            false,
+        )?;
+
+        if apply_outcome.exit_code != 0 {
+            FixGateReport {
+                status: GateStatus::Fail,
+                files_mutated: Vec::new(),
+                riffty_outcome: Some(apply_outcome),
+                post_fix_repro: None,
+                detail: "Failed to apply --patch cleanly.".to_string(),
+            }
+        } else {
+            if let Some(ref mut dguard) = docker_patch_guard {
+                dguard.applied = true;
+            }
+            let files_mutated = if docker_container.is_some() {
+                if patch_touched.is_empty() {
+                    target_display.clone()
+                } else {
+                    patch_touched.clone()
+                }
+            } else {
+                let mut mutated = Vec::new();
+                for (path, orig) in &guard.originals {
+                    if let Ok(after) = fs::read(path)
+                        && &after != orig
+                    {
+                        mutated.push(
+                            path.strip_prefix(&req.repo_root)
+                                .unwrap_or(path)
+                                .to_string_lossy()
+                                .replace('\\', "/"),
+                        );
+                    }
+                }
+                if mutated.is_empty() {
+                    patch_touched.clone()
+                } else {
+                    mutated.sort();
+                    mutated
+                }
+            };
+
+            if let Some(repro_cmd) = &req.repro_cmd {
+                let post = run_target_command(
+                    repro_cmd,
+                    &req.repo_root,
+                    docker_container.as_deref(),
+                    &docker_bin,
+                )?;
+                if post.exit_code == 0 {
+                    FixGateReport {
+                        status: GateStatus::Pass,
+                        detail: format!(
+                            "Applied patch ({} file(s)) and reproduction flipped FAIL -> PASS (exit_code=0).",
+                            files_mutated.len()
+                        ),
+                        files_mutated,
+                        riffty_outcome: Some(apply_outcome),
+                        post_fix_repro: Some(post),
+                    }
+                } else {
+                    FixGateReport {
+                        status: GateStatus::Fail,
+                        detail: format!(
+                            "Applied patch ({} file(s)), but post-fix reproduction still failed (exit_code={}).",
+                            files_mutated.len(),
+                            post.exit_code
+                        ),
+                        files_mutated,
+                        riffty_outcome: Some(apply_outcome),
+                        post_fix_repro: Some(post),
+                    }
+                }
+            } else {
+                FixGateReport {
+                    status: GateStatus::Pass,
+                    detail: format!(
+                        "Applied patch cleanly ({} file(s); no --repro-cmd supplied).",
+                        files_mutated.len()
+                    ),
+                    files_mutated,
+                    riffty_outcome: Some(apply_outcome),
+                    post_fix_repro: None,
+                }
+            }
         }
     } else {
         let riffty_bin = resolve_riffty_bin(req.riffty_bin.as_ref());
@@ -303,7 +671,12 @@ pub fn run_verification(req: &VerifyRequest) -> Result<VerifyReport, String> {
                 detail: "riffty check --fix mutated 0 target files.".to_string(),
             }
         } else if let Some(repro_cmd) = &req.repro_cmd {
-            let post = run_shell_command(repro_cmd, &req.repo_root)?;
+            let post = run_target_command(
+                repro_cmd,
+                &req.repo_root,
+                docker_container.as_deref(),
+                &docker_bin,
+            )?;
             if post.exit_code == 0 {
                 FixGateReport {
                     status: GateStatus::Pass,
@@ -350,7 +723,12 @@ pub fn run_verification(req: &VerifyRequest) -> Result<VerifyReport, String> {
             detail: "Skipped because Gate 4 did not produce a verified fix.".to_string(),
         }
     } else if let Some(test_cmd) = &req.upstream_test_cmd {
-        let outcome = run_shell_command(test_cmd, &req.repo_root)?;
+        let outcome = run_target_command(
+            test_cmd,
+            &req.repo_root,
+            docker_container.as_deref(),
+            &docker_bin,
+        )?;
         if outcome.exit_code == 0 {
             RegressionReport {
                 status: GateStatus::Pass,
@@ -376,7 +754,8 @@ pub fn run_verification(req: &VerifyRequest) -> Result<VerifyReport, String> {
         }
     };
 
-    // Drop guard explicitly restores original files when `restore_after` is true.
+    // Drop guards explicitly restore original files / reverse container patch when `restore_after` is true.
+    drop(docker_patch_guard);
     drop(guard);
 
     let (priority, verdict, summary) = compute_verdict(

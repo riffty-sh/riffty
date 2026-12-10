@@ -361,6 +361,19 @@ pub fn edits_conflict(a: &Edit, b: &Edit) -> bool {
     a.range.start.0 < b.range.end.0 && b.range.start.0 < a.range.end.0
 }
 
+pub(crate) fn make_parse_error_diagnostic(file_id: FileId, err: &str) -> Diagnostic {
+    Diagnostic {
+        rule_id: "PARSE_ERROR".to_string(),
+        rule_name: "parse-error".to_string(),
+        severity: Severity::Warning,
+        file_id,
+        range: TextRange::new(0, 0),
+        message: format!("Failed to parse file (isolated): {err}"),
+        type_proof: None,
+        fix: None,
+    }
+}
+
 pub struct RifftyEngine<'a> {
     pub parser: &'a dyn SyntaxParserPort,
     pub oracle: &'a dyn TypeOraclePort,
@@ -405,20 +418,32 @@ impl<'a> RifftyEngine<'a> {
             self.oracle.index_workspace(&working_files);
 
             let mut parsed_trees: HashMap<FileId, CanonicalSyntaxTree> = HashMap::new();
+            let mut parse_errors: HashMap<FileId, Diagnostic> = HashMap::new();
             for wf in &working_files {
                 if let Some(scopes) = &active_scopes
                     && !scopes.contains_key(&wf.file_id)
                 {
                     continue;
                 }
-                let tree = self.parser.parse(wf.file_id, &wf.source)?;
-                parsed_trees.insert(wf.file_id, tree);
+                match self.parser.parse(wf.file_id, &wf.source) {
+                    Ok(tree) => {
+                        parsed_trees.insert(wf.file_id, tree);
+                    }
+                    Err(err) => {
+                        parse_errors
+                            .insert(wf.file_id, make_parse_error_diagnostic(wf.file_id, &err));
+                    }
+                }
             }
 
             latest_diagnostics.clear();
             let mut any_file_patched = false;
 
             for wf in &mut working_files {
+                if let Some(parse_diag) = parse_errors.remove(&wf.file_id) {
+                    latest_diagnostics.insert(wf.file_id, vec![parse_diag]);
+                    continue;
+                }
                 let Some(tree) = parsed_trees.get(&wf.file_id) else {
                     continue;
                 };
@@ -502,7 +527,14 @@ impl<'a> RifftyEngine<'a> {
                     {
                         continue;
                     }
-                    let tree = self.parser.parse(wf.file_id, &wf.source)?;
+                    let tree = match self.parser.parse(wf.file_id, &wf.source) {
+                        Ok(tree) => tree,
+                        Err(err) => {
+                            latest_diagnostics
+                                .insert(wf.file_id, vec![make_parse_error_diagnostic(wf.file_id, &err)]);
+                            continue;
+                        }
+                    };
                     let view = AnalysisView {
                         file_id: wf.file_id,
                         file_path: &wf.relative_path,
@@ -1450,5 +1482,93 @@ mod tests {
         assert_eq!(verdict.summary.blocking_issues, 1);
         assert_eq!(verdict.blocking_comments[0].file, "caller.py");
         assert_eq!(verdict.blocking_comments[0].rule, "RFT-CALLER");
+    }
+
+    #[test]
+    fn rsi_p0_07_single_file_parse_error_is_isolated_and_other_files_continue() {
+        struct FailingOnPython2Parser;
+
+        impl SyntaxParserPort for FailingOnPython2Parser {
+            fn parse(&self, file_id: FileId, source: &str) -> Result<CanonicalSyntaxTree, String> {
+                if source.contains("print \"legacy\"") {
+                    return Err("syntax error: Python 2 print statement".to_string());
+                }
+                LineTokenParser.parse(file_id, source)
+            }
+        }
+
+        let parser = FailingOnPython2Parser;
+        let oracle = StubOracle {
+            rev_deps: Vec::new(),
+        };
+        let imports = SimpleImportManager;
+        let engine = RifftyEngine {
+            parser: &parser,
+            oracle: &oracle,
+            import_manager: &imports,
+            pattern_matcher: None,
+            rules: vec![Box::new(CountingCallRule {
+                eval_calls: Arc::new(AtomicUsize::new(0)),
+            })],
+        };
+
+        let files = vec![
+            WorkspaceFile {
+                file_id: FileId(1),
+                path: PathBuf::from("legacy_py2.py"),
+                relative_path: "legacy_py2.py".to_string(),
+                source: "print \"legacy\"\n".to_string(),
+            },
+            WorkspaceFile {
+                file_id: FileId(2),
+                path: PathBuf::from("good.py"),
+                relative_path: "good.py".to_string(),
+                source: "legacy_fn()\n".to_string(),
+            },
+        ];
+
+        // 1. RifftyEngine::run_workspace isolates the parse error and still checks good.py
+        let results = engine
+            .run_workspace(&files, PipelineConfig::default(), None)
+            .expect("workspace run must not abort on single-file parse error");
+        assert_eq!(results.len(), 2);
+        let bad = results.iter().find(|r| r.file_id == FileId(1)).unwrap();
+        assert_eq!(bad.remaining_diagnostics.len(), 1);
+        assert_eq!(bad.remaining_diagnostics[0].rule_id, "PARSE_ERROR");
+        assert_eq!(bad.remaining_diagnostics[0].severity, Severity::Warning);
+        assert!(bad.remaining_diagnostics[0].message.contains("Python 2"));
+
+        let good = results.iter().find(|r| r.file_id == FileId(2)).unwrap();
+        assert_eq!(good.remaining_diagnostics.len(), 1);
+        assert_eq!(good.remaining_diagnostics[0].rule_id, "TEST-CALL");
+
+        // 2. WorkspaceOrchestrator + PythonLanguageAnalyzer also isolates the parse error
+        let mut reg = AnalyzerRegistry::new();
+        reg.register(PythonLanguageAnalyzer {
+            engine: RifftyEngine {
+                parser: &parser,
+                oracle: &oracle,
+                import_manager: &imports,
+                pattern_matcher: None,
+                rules: vec![Box::new(CountingCallRule {
+                    eval_calls: Arc::new(AtomicUsize::new(0)),
+                })],
+            },
+            tier: riffty_core::AnalysisTier::Tier1Syntactic,
+            runtime_detail: None,
+        });
+        let orch = WorkspaceOrchestrator { registry: &reg };
+        let out = orch
+            .run(Path::new("."), &files, &[], PipelineConfig::default(), None)
+            .expect("orchestrator must not abort on single-file parse error");
+        assert_eq!(out.files.len(), 2);
+        let orch_bad = out.files.iter().find(|r| r.file_id == FileId(1)).unwrap();
+        assert_eq!(orch_bad.remaining_diagnostics.len(), 1);
+        assert_eq!(orch_bad.remaining_diagnostics[0].rule_id, "PARSE_ERROR");
+        assert_eq!(orch_bad.remaining_diagnostics[0].severity, Severity::Warning);
+
+        let orch_good = out.files.iter().find(|r| r.file_id == FileId(2)).unwrap();
+        assert_eq!(orch_good.remaining_diagnostics.len(), 1);
+        assert_eq!(orch_good.remaining_diagnostics[0].rule_id, "TEST-CALL");
     }
 }

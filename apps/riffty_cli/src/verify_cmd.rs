@@ -13,13 +13,25 @@ pub enum VerifyFormat {
 
 #[derive(Debug, Args)]
 pub struct VerifyArgs {
+    /// Positional target source file(s) to verify (relative to `--repo` or absolute)
+    #[arg(value_name = "PATHS")]
+    pub paths: Vec<PathBuf>,
+
     /// Root directory of the target repository
     #[arg(long, default_value = ".")]
     pub repo: PathBuf,
 
     /// Target source file(s) to verify (repeatable; relative to `--repo` or absolute)
-    #[arg(long = "target", required = true)]
+    #[arg(long = "target")]
     pub targets: Vec<PathBuf>,
+
+    /// Optional unified diff patch file to apply in Gate 4 instead of `riffty check --fix`
+    #[arg(long)]
+    pub patch: Option<PathBuf>,
+
+    /// Optional running Docker container ID/name to execute 4-step verification inside via `docker exec`
+    #[arg(long)]
+    pub docker_container: Option<String>,
 
     /// Symbol (method, function, or class) to check for production reachability
     #[arg(long)]
@@ -59,9 +71,20 @@ pub struct VerifyArgs {
 }
 
 pub fn run_verify(args: VerifyArgs) -> ExitCode {
+    let mut combined_targets = Vec::with_capacity(args.targets.len() + args.paths.len());
+    for t in args.targets.into_iter().chain(args.paths.into_iter()) {
+        if !combined_targets.contains(&t) {
+            combined_targets.push(t);
+        }
+    }
+    if combined_targets.is_empty() && args.patch.is_none() {
+        eprintln!("riffty verify error: at least one target path, --target, or --patch is required");
+        return ExitCode::from(2);
+    }
+
     let req = VerifyRequest {
         repo_root: args.repo,
-        targets: args.targets,
+        targets: combined_targets,
         symbol: args.symbol,
         rule_id: args.rule_id,
         rules_path: args.rules,
@@ -69,6 +92,8 @@ pub fn run_verify(args: VerifyArgs) -> ExitCode {
         upstream_test_cmd: args.upstream_test_cmd,
         riffty_bin: None,
         restore_after: args.restore,
+        patch_file: args.patch,
+        docker_container: args.docker_container,
     };
 
     let report = match run_verification(&req) {

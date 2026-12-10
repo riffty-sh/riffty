@@ -23,6 +23,12 @@ pub struct VerifyRequest {
     pub riffty_bin: Option<PathBuf>,
     /// Restore modified target files to their original contents after verification finishes.
     pub restore_after: bool,
+    /// Optional unified diff patch file to apply in Gate 4 instead of `riffty check --fix`.
+    #[serde(default)]
+    pub patch_file: Option<PathBuf>,
+    /// Optional running Docker container ID/name to execute 4-step verification inside via `docker exec`.
+    #[serde(default)]
+    pub docker_container: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

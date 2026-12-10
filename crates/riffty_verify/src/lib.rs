@@ -251,6 +251,8 @@ class LogFactory {
             upstream_test_cmd: Some("true".to_string()),
             riffty_bin: Some(stub_bin),
             restore_after: true,
+            patch_file: None,
+            docker_container: None,
         };
 
         let report = run_verification(&req).expect("verification should succeed");
@@ -266,6 +268,101 @@ class LogFactory {
 
         // Verify `--restore` left the target file untouched
         assert_eq!(fs::read_to_string(&target).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rsi_p2_03_verify_patch_local_and_docker_exec_4_step_and_restore() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("patch_docker");
+        let container_dir = root.join("container_repo");
+        fs::create_dir_all(&container_dir).unwrap();
+
+        let original = "def calc(x):\n    return x + 1\n";
+        let fixed = "def calc(x):\n    return x + 2\n";
+        fs::write(container_dir.join("app.py"), original).unwrap();
+
+        let patch_path = root.join("fix.patch");
+        let patch_content = "\
+--- a/app.py
++++ b/app.py
+@@ -1,2 +1,2 @@
+ def calc(x):
+-    return x + 1
++    return x + 2
+";
+        fs::write(&patch_path, patch_content).unwrap();
+
+        // 1. Local `--patch` verification + restore
+        let req_local = VerifyRequest {
+            repo_root: container_dir.clone(),
+            targets: vec![], // auto-derived from patch headers
+            symbol: None,
+            rule_id: None,
+            rules_path: None,
+            repro_cmd: Some("grep -q 'return x + 2' app.py".to_string()),
+            upstream_test_cmd: Some("grep -q 'def calc' app.py".to_string()),
+            riffty_bin: None,
+            restore_after: true,
+            patch_file: Some(patch_path.clone()),
+            docker_container: None,
+        };
+        let rep_local = run_verification(&req_local).expect("local patch verify ok");
+        assert_eq!(rep_local.priority, PriorityTier::P0);
+        assert_eq!(rep_local.gate3_pre_fix_repro.status, GateStatus::Pass);
+        assert_eq!(rep_local.gate4_deterministic_fix.status, GateStatus::Pass);
+        assert_eq!(rep_local.gate5_upstream_regression.status, GateStatus::Pass);
+        assert_eq!(
+            fs::read_to_string(container_dir.join("app.py")).unwrap(),
+            original,
+            "local --restore must revert patched file"
+        );
+
+        // 2. Docker `--docker-container` + `--patch` via stub docker binary + restore
+        let fake_docker = root.join("fake_docker.sh");
+        let script = format!(
+            "#!/usr/bin/env sh\nset -e\n# Args: exec [-i] <cid> sh -c <cmd>\nshift\nif [ \"$1\" = \"-i\" ]; then shift; fi\nCID=\"$1\"; shift\nif [ \"$CID\" != \"test-ctr-123\" ]; then exit 99; fi\ncd \"{}\"\nexec \"$@\"\n",
+            container_dir.display()
+        );
+        fs::write(&fake_docker, script).unwrap();
+        fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Reject invalid container IDs (flag injection)
+        assert!(runner::validate_docker_container_id("--privileged").is_err());
+        assert!(runner::validate_docker_container_id("ctr;rm -rf /").is_err());
+        assert!(runner::validate_docker_container_id("test-ctr-123").is_ok());
+
+        unsafe {
+            std::env::set_var("RIFFTY_DOCKER_BIN", &fake_docker);
+        }
+        let req_docker = VerifyRequest {
+            repo_root: root.join("nonexistent_host_dir"),
+            targets: vec![],
+            symbol: None,
+            rule_id: None,
+            rules_path: None,
+            repro_cmd: Some("grep -q 'return x + 2' app.py".to_string()),
+            upstream_test_cmd: Some("grep -q 'def calc' app.py".to_string()),
+            riffty_bin: None,
+            restore_after: true,
+            patch_file: Some(patch_path.clone()),
+            docker_container: Some("test-ctr-123".to_string()),
+        };
+        let rep_docker = run_verification(&req_docker).expect("docker patch verify ok");
+        unsafe {
+            std::env::remove_var("RIFFTY_DOCKER_BIN");
+        }
+        assert_eq!(rep_docker.priority, PriorityTier::P0);
+        assert_eq!(rep_docker.gate3_pre_fix_repro.status, GateStatus::Pass);
+        assert_eq!(rep_docker.gate4_deterministic_fix.status, GateStatus::Pass);
+        assert_eq!(rep_docker.gate5_upstream_regression.status, GateStatus::Pass);
+        assert_eq!(rep_docker.targets, vec!["app.py"]);
+        // Verify container file was restored back to original after 4-step verification
+        let final_content = fs::read_to_string(container_dir.join("app.py")).unwrap();
+        assert_eq!(final_content, original);
+        assert_ne!(final_content, fixed);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -174,8 +174,89 @@ pub fn validate_git_ref(base_ref: &str) -> Result<(), String> {
     Ok(())
 }
 
+const SUPPORTED_DIFF_GLOBS: &[&str] = &[
+    "*.py", "*.java", "*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs",
+];
+
+/// Resolves and canonicalizes the git repository top-level directory containing `dir`
+/// via `git rev-parse --show-toplevel`.
+pub fn git_toplevel(dir: &Path) -> Result<PathBuf, String> {
+    let probe = if dir.is_file() {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(probe)
+        .arg("rev-parse")
+        .arg("--show-toplevel")
+        .output()
+        .map_err(|e| format!("failed to invoke `git rev-parse --show-toplevel`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`git rev-parse --show-toplevel` failed: {}",
+            stderr.trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let p = PathBuf::from(&raw);
+    Ok(p.canonicalize().unwrap_or(p))
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 pub struct FsWorkspaceAdapter;
+
+impl FsWorkspaceAdapter {
+    /// Loads only an explicit set of files relative to `root` without walking the workspace.
+    /// Used by `riffty check --diff` to achieve O(delta) runtime on large repositories.
+    pub fn load_specific_files(
+        &self,
+        root: &Path,
+        relative_paths: &[PathBuf],
+        extensions: &[&str],
+    ) -> Result<Vec<WorkspaceFile>, String> {
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let mut seen = std::collections::BTreeSet::new();
+        let mut candidate_paths: Vec<(PathBuf, String)> = Vec::new();
+
+        for rel in relative_paths {
+            let abs = if rel.is_absolute() {
+                rel.clone()
+            } else {
+                canonical_root.join(rel)
+            };
+            if !abs.is_file() || !matches_extension(&abs, extensions) {
+                continue;
+            }
+            let canonical_abs = abs.canonicalize().unwrap_or(abs);
+            if !seen.insert(canonical_abs.clone()) {
+                continue;
+            }
+            let normalized_rel = canonical_abs
+                .strip_prefix(&canonical_root)
+                .unwrap_or(&canonical_abs)
+                .to_string_lossy()
+                .replace('\\', "/");
+            candidate_paths.push((canonical_abs, normalized_rel));
+        }
+
+        candidate_paths.sort_by(|a, b| a.1.cmp(&b.1));
+
+        let mut files = Vec::with_capacity(candidate_paths.len());
+        for (idx, (path, rel)) in candidate_paths.into_iter().enumerate() {
+            let source = self.read_file(&path)?;
+            files.push(WorkspaceFile {
+                file_id: FileId((idx + 1) as u32),
+                path,
+                relative_path: rel,
+                source,
+            });
+        }
+        Ok(files)
+    }
+}
 
 fn matches_extension(path: &Path, extensions: &[&str]) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -384,9 +465,25 @@ impl GitDiffPort for FsWorkspaceAdapter {
         repo_root: &Path,
         target: &DiffTarget,
     ) -> Result<Vec<FileDiffRanges>, String> {
+        let canonical_repo_root = repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| repo_root.to_path_buf());
+        let canonical_git_root = git_toplevel(&canonical_repo_root).unwrap_or_else(|_| {
+            if canonical_repo_root.is_file() {
+                canonical_repo_root
+                    .parent()
+                    .unwrap_or(&canonical_repo_root)
+                    .to_path_buf()
+            } else {
+                canonical_repo_root.clone()
+            }
+        });
+
         let mut cmd = Command::new("git");
         cmd.arg("-C")
-            .arg(repo_root)
+            .arg(&canonical_git_root)
+            .arg("-c")
+            .arg("core.quotepath=false")
             .arg("diff")
             .arg("--unified=0")
             .arg("--no-color");
@@ -400,17 +497,10 @@ impl GitDiffPort for FsWorkspaceAdapter {
                 cmd.arg(format!("{base_ref}...HEAD"));
             }
         }
-        cmd.arg("--")
-            .arg("*.py")
-            .arg("*.java")
-            .arg("*.ts")
-            .arg("*.tsx")
-            .arg("*.mts")
-            .arg("*.cts")
-            .arg("*.js")
-            .arg("*.jsx")
-            .arg("*.mjs")
-            .arg("*.cjs");
+        cmd.arg("--");
+        for glob in SUPPORTED_DIFF_GLOBS {
+            cmd.arg(glob);
+        }
 
         let output = cmd
             .output()
@@ -423,18 +513,38 @@ impl GitDiffPort for FsWorkspaceAdapter {
         let diff_text = String::from_utf8_lossy(&output.stdout);
         let hunks_by_file = parse_unified_zero_diff(&diff_text);
 
-        let mut results = Vec::new();
-        for (rel_path, line_spans) in hunks_by_file {
-            let abs_path = repo_root.join(&rel_path);
+        let mut results_by_rel: BTreeMap<String, Vec<TextRange>> = BTreeMap::new();
+
+        let map_to_repo_rel = |abs_path: &Path| -> Option<String> {
+            let canonical_abs = abs_path.canonicalize().ok()?;
+            if canonical_repo_root.is_file() {
+                if canonical_abs == canonical_repo_root {
+                    return canonical_abs
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string());
+                }
+                return None;
+            }
+            canonical_abs
+                .strip_prefix(&canonical_repo_root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        };
+
+        for (rel_from_git, line_spans) in &hunks_by_file {
+            let abs_path = canonical_git_root.join(rel_from_git);
             if !abs_path.is_file() {
                 continue;
             }
+            let Some(repo_rel) = map_to_repo_rel(&abs_path) else {
+                continue;
+            };
             let source = fs::read_to_string(&abs_path)
                 .map_err(|e| format!("failed to read `{}`: {e}", abs_path.display()))?;
             let line_starts = compute_line_starts(&source);
             let mut ranges = Vec::with_capacity(line_spans.len());
 
-            for (start_line, line_count) in line_spans {
+            for &(start_line, line_count) in line_spans {
                 if line_count == 0 {
                     // Pure deletion hunk: anchor a 1-line neighborhood at `start_line`
                     let idx = start_line.saturating_sub(1) as usize;
@@ -453,12 +563,58 @@ impl GitDiffPort for FsWorkspaceAdapter {
             }
 
             if !ranges.is_empty() {
-                results.push(FileDiffRanges {
-                    relative_path: PathBuf::from(rel_path),
-                    touched_ranges: ranges,
-                });
+                results_by_rel.entry(repo_rel).or_default().extend(ranges);
             }
         }
+
+        // For unstaged diffs, also include untracked files via `git ls-files --others --exclude-standard`.
+        if matches!(target, DiffTarget::Unstaged) {
+            let mut ls_cmd = Command::new("git");
+            ls_cmd
+                .arg("-C")
+                .arg(&canonical_git_root)
+                .arg("-c")
+                .arg("core.quotepath=false")
+                .arg("ls-files")
+                .arg("--others")
+                .arg("--exclude-standard")
+                .arg("--");
+            for glob in SUPPORTED_DIFF_GLOBS {
+                ls_cmd.arg(glob);
+            }
+            if let Ok(ls_out) = ls_cmd.output()
+                && ls_out.status.success()
+            {
+                let stdout = String::from_utf8_lossy(&ls_out.stdout);
+                for line in stdout.lines() {
+                    let rel_from_git = line.trim();
+                    if rel_from_git.is_empty() {
+                        continue;
+                    }
+                    let abs_path = canonical_git_root.join(rel_from_git);
+                    if !abs_path.is_file() {
+                        continue;
+                    }
+                    let Some(repo_rel) = map_to_repo_rel(&abs_path) else {
+                        continue;
+                    };
+                    if results_by_rel.contains_key(&repo_rel) {
+                        continue;
+                    }
+                    let source = fs::read_to_string(&abs_path)
+                        .map_err(|e| format!("failed to read `{}`: {e}", abs_path.display()))?;
+                    results_by_rel.insert(repo_rel, vec![TextRange::new(0, source.len() as u32)]);
+                }
+            }
+        }
+
+        let results = results_by_rel
+            .into_iter()
+            .map(|(rel_path, ranges)| FileDiffRanges {
+                relative_path: PathBuf::from(rel_path),
+                touched_ranges: ranges,
+            })
+            .collect();
         Ok(results)
     }
 }
@@ -677,6 +833,87 @@ mod tests {
             .unwrap();
         let rels: Vec<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
         assert_eq!(rels, vec!["src/app.ts", "src/view.tsx"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rsi_p0_01_touched_ranges_includes_untracked_and_canonicalizes_subdirs() {
+        let root = make_temp_dir("rsi_p0_01_diff");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::write(root.join("src/tracked.py"), "x = 1\n").unwrap();
+        fs::write(root.join("other/outside.py"), "y = 1\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@riffty.sh"]);
+        git(&["config", "user.name", "Riffty Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "initial"]);
+
+        let adapter = FsWorkspaceAdapter;
+
+        // Clean tree returns empty quickly
+        let clean = adapter
+            .touched_ranges(&root, &DiffTarget::Unstaged)
+            .expect("clean diff ok");
+        assert!(clean.is_empty());
+
+        // Modify tracked file in src/ + tracked file in other/ + add untracked file in src/
+        fs::write(root.join("src/tracked.py"), "x = 2\n").unwrap();
+        fs::write(root.join("other/outside.py"), "y = 2\n").unwrap();
+        fs::write(root.join("src/new_untracked.py"), "z = 3\n").unwrap();
+
+        // From repo root: all 3 files reported
+        let root_diffs = adapter
+            .touched_ranges(&root, &DiffTarget::Unstaged)
+            .expect("root diff ok");
+        let root_rels: Vec<String> = root_diffs
+            .iter()
+            .map(|d| d.relative_path.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            root_rels,
+            vec!["other/outside.py", "src/new_untracked.py", "src/tracked.py"]
+        );
+
+        // From subdir `src/`: only files inside `src/` reported, with paths relative to `src/`
+        let subdir = root.join("src");
+        let sub_diffs = adapter
+            .touched_ranges(&subdir, &DiffTarget::Unstaged)
+            .expect("subdir diff ok");
+        let sub_rels: Vec<String> = sub_diffs
+            .iter()
+            .map(|d| d.relative_path.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(sub_rels, vec!["new_untracked.py", "tracked.py"]);
+
+        // `load_specific_files` loads only the requested delta
+        let loaded = adapter
+            .load_specific_files(
+                &root,
+                &[PathBuf::from("src/new_untracked.py")],
+                &["py"],
+            )
+            .expect("load_specific_files ok");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].relative_path, "src/new_untracked.py");
+        assert_eq!(loaded[0].source, "z = 3\n");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -10,6 +10,7 @@ use serde::Serialize;
 mod compare_metrics;
 mod executor;
 mod git_ops;
+mod python_pytest;
 mod riffty_invoker;
 mod runner;
 mod scan_cmd;
@@ -41,6 +42,8 @@ enum Commands {
     Attest(AttestArgs),
     /// Compare multi-metric A/B samples and emit attested JSON & Markdown reports
     CompareMetrics(compare_metrics::CompareMetricsArgs),
+    /// Run Python pytest benchmarks (supports `--in-process` via `pytest_runtest_protocol`)
+    PythonPytest(python_pytest::PythonPytestArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -178,6 +181,13 @@ fn main() -> ExitCode {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("riffty-ab compare-metrics error: {e}");
+                ExitCode::from(2)
+            }
+        },
+        Commands::PythonPytest(args) => match python_pytest::run_python_pytest(args) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("riffty-ab python-pytest error: {e}");
                 ExitCode::from(2)
             }
         },

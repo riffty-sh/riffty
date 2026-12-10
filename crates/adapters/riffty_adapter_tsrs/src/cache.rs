@@ -98,6 +98,8 @@ pub fn compute_env_fingerprint(
     if let Ok(cfg) = std::fs::read(tsconfig_path) {
         hasher.update(b"tsconfig:");
         hasher.update(&cfg);
+    } else {
+        hasher.update(b"tsconfig:synthetic-allowJs-checkJs-v1");
     }
 
     let project_dir = tsconfig_path.parent().unwrap_or(workspace_root);

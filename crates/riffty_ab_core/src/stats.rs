@@ -156,6 +156,100 @@ pub fn compute_perf_comparison(
     })
 }
 
+/// Default minimum relative regression percentage required before a guard metric
+/// regression is considered above the noise floor.
+pub const DEFAULT_GUARD_NOISE_FLOOR_PCT: f64 = 2.0;
+
+/// Returns true when `comparison` exhibits a statistically significant improvement:
+/// median improved in the desired direction, strictly more than half of interleaved pairs won,
+/// and the 95% Student-t confidence interval of paired improvements strictly excludes zero.
+pub fn is_statistically_significant_improvement(comparison: &PerfComparison) -> bool {
+    if !comparison.improved || comparison.samples_a.is_empty() {
+        return false;
+    }
+    let imp_diffs: Vec<f64> = comparison
+        .samples_a
+        .iter()
+        .zip(comparison.samples_b.iter())
+        .map(|(a, b)| {
+            if comparison.higher_is_better {
+                b - a
+            } else {
+                a - b
+            }
+        })
+        .collect();
+    let Ok(diff_stats) = compute_stats(&imp_diffs) else {
+        return false;
+    };
+    if diff_stats.n == 1 {
+        return diff_stats.mean > 0.0;
+    }
+    (diff_stats.mean - diff_stats.ci95_half_width) > 0.0
+}
+
+/// Returns true when `comparison` exhibits a statistically significant regression above
+/// `noise_floor_pct` (e.g. `DEFAULT_GUARD_NOISE_FLOOR_PCT` = 2.0%):
+/// median regressed in the undesired direction, strictly more than half of interleaved pairs lost,
+/// relative median regression exceeds `noise_floor_pct`, and the 95% Student-t confidence interval
+/// of paired regressions strictly excludes zero.
+///
+/// This eliminates false vetoes from high-variance RSS jitter (±5–53%) while reliably catching
+/// genuine memory or CPU regressions.
+pub fn is_statistically_significant_regression(
+    comparison: &PerfComparison,
+    noise_floor_pct: f64,
+) -> bool {
+    if comparison.samples_a.is_empty() {
+        return false;
+    }
+    let median_regressed = if comparison.higher_is_better {
+        comparison.stats_b.median < comparison.stats_a.median
+    } else {
+        comparison.stats_b.median > comparison.stats_a.median
+    };
+    if !median_regressed {
+        return false;
+    }
+    let paired_losses = comparison
+        .samples_a
+        .iter()
+        .zip(comparison.samples_b.iter())
+        .filter(|(a, b)| {
+            if comparison.higher_is_better {
+                b < a
+            } else {
+                b > a
+            }
+        })
+        .count();
+    if paired_losses * 2 <= comparison.measured_pairs {
+        return false;
+    }
+    if comparison.delta_pct.abs() < noise_floor_pct {
+        return false;
+    }
+    let reg_diffs: Vec<f64> = comparison
+        .samples_a
+        .iter()
+        .zip(comparison.samples_b.iter())
+        .map(|(a, b)| {
+            if comparison.higher_is_better {
+                a - b
+            } else {
+                b - a
+            }
+        })
+        .collect();
+    let Ok(diff_stats) = compute_stats(&reg_diffs) else {
+        return false;
+    };
+    if diff_stats.n == 1 {
+        return diff_stats.mean > 0.0;
+    }
+    (diff_stats.mean - diff_stats.ci95_half_width) > 0.0
+}
+
 /// Extracts a numeric metric from stdout via JSON key or prefix/label pattern,
 /// falling back to wall-clock `duration_ms` when neither extractor is configured.
 pub fn extract_metric_value(
@@ -320,5 +414,51 @@ mod tests {
         assert_eq!(stats100.p99, 99.0);
         assert_eq!(stats100.max, 100.0);
         assert!(stats100.ci95_half_width > 5.0 && stats100.ci95_half_width < 6.0);
+    }
+
+    #[test]
+    fn rsi_p0_06_significance_filters_rss_jitter_but_catches_real_regression() {
+        // High-variance RSS jitter (+5% to +53% noise swings): NOT statistically significant
+        let jitter = compute_perf_comparison(
+            "peak_memory_kib".to_string(),
+            false,
+            0,
+            vec![40000.0, 42000.0, 39000.0, 45000.0, 41000.0],
+            vec![41500.0, 38500.0, 59000.0, 43000.0, 41200.0],
+        )
+        .unwrap();
+        assert!(
+            !is_statistically_significant_regression(&jitter, DEFAULT_GUARD_NOISE_FLOOR_PCT),
+            "RSS jitter must not trigger a statistically significant regression veto"
+        );
+
+        // Genuine +15% peak memory regression with low variance: MUST be caught!
+        let real_reg = compute_perf_comparison(
+            "peak_memory_kib".to_string(),
+            false,
+            0,
+            vec![40000.0, 40100.0, 39900.0, 40050.0, 39950.0],
+            vec![46000.0, 46200.0, 45800.0, 46100.0, 45900.0],
+        )
+        .unwrap();
+        assert!(
+            is_statistically_significant_regression(&real_reg, DEFAULT_GUARD_NOISE_FLOOR_PCT),
+            "consistent +15% peak memory regression must be caught"
+        );
+
+        // Genuine latency improvement: statistically significant
+        let real_imp = compute_perf_comparison(
+            "latency_ms".to_string(),
+            false,
+            0,
+            vec![100.0, 101.0, 99.5, 100.5, 100.0],
+            vec![75.0, 76.0, 74.5, 75.5, 75.0],
+        )
+        .unwrap();
+        assert!(is_statistically_significant_improvement(&real_imp));
+        assert!(!is_statistically_significant_regression(
+            &real_imp,
+            DEFAULT_GUARD_NOISE_FLOOR_PCT
+        ));
     }
 }
