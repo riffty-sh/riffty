@@ -114,7 +114,7 @@ jobs:
             -v "${{ github.workspace }}:/work" \
             -w /work \
             alpine:3.21 sh -eu -c '
-              apk add --no-cache bash curl ca-certificates tar >/dev/null
+              apk add --no-cache bash curl ca-certificates tar binutils >/dev/null
               mkdir -p /opt/jdk25
               curl -fsSL "https://api.adoptium.net/v3/binary/latest/25/ga/alpine-linux/${ADOPTIUM_ARCH}/jdk/hotspot/normal/eclipse" \
                 | tar -xz -C /opt/jdk25 --strip-components=1
