@@ -45,7 +45,7 @@ jobs:
             plugins/riffty-java/dist/riffty-java-runner.jar
             plugins/riffty-java/dist/riffty-java.sha256
 
-  build-binaries:
+  build-linux:
     name: Build Core + On-Demand Java Sidecar (${{ matrix.target }})
     needs: build-java-sidecar-jar
     runs-on: ${{ matrix.os }}
@@ -55,34 +55,14 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
-            ext: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-            ext: tar.gz
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-22.04
-            ext: tar.gz
-            musl: true
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-            ext: tar.gz
-            musl: true
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            ext: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            ext: tar.gz
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            ext: zip
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: actions/setup-java@v5
-        if: matrix.musl != true
         with:
           distribution: temurin
           java-version: "25"
@@ -91,13 +71,55 @@ jobs:
           name: java-sidecar-jar
           path: plugins/riffty-java/dist
       - name: Package self-contained jlink JDK 25 runtime + Leyden AOT cache
-        if: matrix.musl != true
         shell: bash
         env:
           SKIP_JAR_BUILD: "1"
         run: bash plugins/riffty-java/package_jlink_aot.sh
+      - name: Build lean core release binaries
+        run: cargo build --release --target ${{ matrix.target }} --bin riffty --bin riffty_mcp --bin riffty-ab
+      - name: Package Unix lean core + on-demand Java sidecar archives
+        shell: bash
+        run: |
+          mkdir -p dist core-staging java-staging
+          cp "target/${{ matrix.target }}/release/riffty" core-staging/
+          cp "target/${{ matrix.target }}/release/riffty_mcp" core-staging/
+          cp "target/${{ matrix.target }}/release/riffty-ab" core-staging/
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES README.md core-staging/
+          tar -C core-staging -czf "dist/riffty-${{ matrix.target }}.tar.gz" .
+
+          cp -R plugins/riffty-java/dist/. java-staging/
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES java-staging/
+          tar -C java-staging -czf "dist/riffty-java-${{ matrix.target }}.tar.gz" .
+
+          (cd dist && sha256sum "riffty-${{ matrix.target }}.tar.gz" > "riffty-${{ matrix.target }}.tar.gz.sha256")
+          (cd dist && sha256sum "riffty-java-${{ matrix.target }}.tar.gz" > "riffty-java-${{ matrix.target }}.tar.gz.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  build-linux-musl:
+    name: Build Core + On-Demand Java Sidecar (${{ matrix.target }})
+    needs: build-java-sidecar-jar
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: java-sidecar-jar
+          path: plugins/riffty-java/dist
       - name: Package self-contained musl jlink JDK 25 runtime + Leyden AOT cache (Alpine 3.21)
-        if: matrix.musl == true
         shell: bash
         run: |
           set -euo pipefail
@@ -129,12 +151,10 @@ jobs:
               chown -R "$HOST_UID:$HOST_GID" plugins/riffty-java/dist
             '
       - name: Install musl-tools for static Linux musl build
-        if: matrix.musl == true
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends musl-tools
       - name: Build lean core release binaries (static musl)
-        if: matrix.musl == true
         shell: bash
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
@@ -144,11 +164,7 @@ jobs:
             export CC_aarch64_unknown_linux_musl=musl-gcc
           fi
           cargo build --release --target ${{ matrix.target }} --bin riffty --bin riffty_mcp --bin riffty-ab
-      - name: Build lean core release binaries
-        if: matrix.musl != true
-        run: cargo build --release --target ${{ matrix.target }} --bin riffty --bin riffty_mcp --bin riffty-ab
       - name: Package Unix lean core + on-demand Java sidecar archives
-        if: matrix.ext == 'tar.gz'
         shell: bash
         run: |
           mkdir -p dist core-staging java-staging
@@ -162,41 +178,152 @@ jobs:
           cp LICENSE NOTICE THIRD_PARTY_NOTICES java-staging/
           tar -C java-staging -czf "dist/riffty-java-${{ matrix.target }}.tar.gz" .
 
-          hash_file() {
-            if command -v sha256sum >/dev/null 2>&1; then
-              (cd dist && sha256sum "$1" > "$1.sha256")
-            else
-              (cd dist && shasum -a 256 "$1" > "$1.sha256")
-            fi
-          }
-          hash_file "riffty-${{ matrix.target }}.tar.gz"
-          hash_file "riffty-java-${{ matrix.target }}.tar.gz"
-      - name: Package Windows lean core + on-demand Java sidecar archives
-        if: matrix.ext == 'zip'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist, core-staging, java-staging | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/riffty.exe" core-staging/
-          Copy-Item "target/${{ matrix.target }}/release/riffty_mcp.exe" core-staging/
-          Copy-Item "target/${{ matrix.target }}/release/riffty-ab.exe" core-staging/
-          Copy-Item LICENSE, NOTICE, THIRD_PARTY_NOTICES, README.md core-staging/
-          Compress-Archive -Path core-staging/* -DestinationPath "dist/riffty-${{ matrix.target }}.zip"
-          $coreHash = (Get-FileHash "dist/riffty-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower()
-          "$coreHash  riffty-${{ matrix.target }}.zip" | Out-File -Encoding ascii "dist/riffty-${{ matrix.target }}.zip.sha256"
-
-          Copy-Item -Recurse -Force "plugins/riffty-java/dist/*" java-staging/
-          Copy-Item LICENSE, NOTICE, THIRD_PARTY_NOTICES java-staging/
-          Compress-Archive -Path java-staging/* -DestinationPath "dist/riffty-java-${{ matrix.target }}.zip"
-          $javaHash = (Get-FileHash "dist/riffty-java-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower()
-          "$javaHash  riffty-java-${{ matrix.target }}.zip" | Out-File -Encoding ascii "dist/riffty-java-${{ matrix.target }}.zip.sha256"
+          (cd dist && sha256sum "riffty-${{ matrix.target }}.tar.gz" > "riffty-${{ matrix.target }}.tar.gz.sha256")
+          (cd dist && sha256sum "riffty-java-${{ matrix.target }}.tar.gz" > "riffty-java-${{ matrix.target }}.tar.gz.sha256")
       - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.target }}
           path: dist/*
 
+  build-macos-arm64:
+    name: Build Core + On-Demand Java Sidecar (aarch64-apple-darwin)
+    needs: build-java-sidecar-jar
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: actions/download-artifact@v8
+        with:
+          name: java-sidecar-jar
+          path: plugins/riffty-java/dist
+      - name: Package self-contained jlink JDK 25 runtime + Leyden AOT cache
+        shell: bash
+        env:
+          SKIP_JAR_BUILD: "1"
+        run: bash plugins/riffty-java/package_jlink_aot.sh
+      - name: Build lean core release binaries
+        run: cargo build --release --target aarch64-apple-darwin --bin riffty --bin riffty_mcp --bin riffty-ab
+      - name: Package Unix lean core + on-demand Java sidecar archives
+        shell: bash
+        run: |
+          mkdir -p dist core-staging java-staging
+          cp "target/aarch64-apple-darwin/release/riffty" core-staging/
+          cp "target/aarch64-apple-darwin/release/riffty_mcp" core-staging/
+          cp "target/aarch64-apple-darwin/release/riffty-ab" core-staging/
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES README.md core-staging/
+          tar -C core-staging -czf "dist/riffty-aarch64-apple-darwin.tar.gz" .
+
+          cp -R plugins/riffty-java/dist/. java-staging/
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES java-staging/
+          tar -C java-staging -czf "dist/riffty-java-aarch64-apple-darwin.tar.gz" .
+
+          (cd dist && shasum -a 256 "riffty-aarch64-apple-darwin.tar.gz" > "riffty-aarch64-apple-darwin.tar.gz.sha256")
+          (cd dist && shasum -a 256 "riffty-java-aarch64-apple-darwin.tar.gz" > "riffty-java-aarch64-apple-darwin.tar.gz.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-aarch64-apple-darwin
+          path: dist/*
+
+  build-macos-intel:
+    name: Build Core + On-Demand Java Sidecar (x86_64-apple-darwin)
+    needs: build-java-sidecar-jar
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: actions/download-artifact@v8
+        with:
+          name: java-sidecar-jar
+          path: plugins/riffty-java/dist
+      - name: Package self-contained jlink JDK 25 runtime + Leyden AOT cache
+        shell: bash
+        env:
+          SKIP_JAR_BUILD: "1"
+        run: bash plugins/riffty-java/package_jlink_aot.sh
+      - name: Build lean core release binaries
+        run: cargo build --release --target x86_64-apple-darwin --bin riffty --bin riffty_mcp --bin riffty-ab
+      - name: Package Unix lean core + on-demand Java sidecar archives
+        shell: bash
+        run: |
+          mkdir -p dist core-staging java-staging
+          cp "target/x86_64-apple-darwin/release/riffty" core-staging/
+          cp "target/x86_64-apple-darwin/release/riffty_mcp" core-staging/
+          cp "target/x86_64-apple-darwin/release/riffty-ab" core-staging/
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES README.md core-staging/
+          tar -C core-staging -czf "dist/riffty-x86_64-apple-darwin.tar.gz" .
+
+          cp -R plugins/riffty-java/dist/. java-staging/
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES java-staging/
+          tar -C java-staging -czf "dist/riffty-java-x86_64-apple-darwin.tar.gz" .
+
+          (cd dist && shasum -a 256 "riffty-x86_64-apple-darwin.tar.gz" > "riffty-x86_64-apple-darwin.tar.gz.sha256")
+          (cd dist && shasum -a 256 "riffty-java-x86_64-apple-darwin.tar.gz" > "riffty-java-x86_64-apple-darwin.tar.gz.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-x86_64-apple-darwin
+          path: dist/*
+
+  build-windows:
+    name: Build Core + On-Demand Java Sidecar (x86_64-pc-windows-msvc)
+    needs: build-java-sidecar-jar
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: actions/download-artifact@v8
+        with:
+          name: java-sidecar-jar
+          path: plugins/riffty-java/dist
+      - name: Package self-contained jlink JDK 25 runtime + Leyden AOT cache
+        shell: bash
+        env:
+          SKIP_JAR_BUILD: "1"
+        run: bash plugins/riffty-java/package_jlink_aot.sh
+      - name: Build lean core release binaries
+        run: cargo build --release --target x86_64-pc-windows-msvc --bin riffty --bin riffty_mcp --bin riffty-ab
+      - name: Package Windows lean core + on-demand Java sidecar archives
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, core-staging, java-staging | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/riffty.exe" core-staging/
+          Copy-Item "target/x86_64-pc-windows-msvc/release/riffty_mcp.exe" core-staging/
+          Copy-Item "target/x86_64-pc-windows-msvc/release/riffty-ab.exe" core-staging/
+          Copy-Item LICENSE, NOTICE, THIRD_PARTY_NOTICES, README.md core-staging/
+          Compress-Archive -Path core-staging/* -DestinationPath "dist/riffty-x86_64-pc-windows-msvc.zip"
+          $coreHash = (Get-FileHash "dist/riffty-x86_64-pc-windows-msvc.zip" -Algorithm SHA256).Hash.ToLower()
+          "$coreHash  riffty-x86_64-pc-windows-msvc.zip" | Out-File -Encoding ascii "dist/riffty-x86_64-pc-windows-msvc.zip.sha256"
+
+          Copy-Item -Recurse -Force "plugins/riffty-java/dist/*" java-staging/
+          Copy-Item LICENSE, NOTICE, THIRD_PARTY_NOTICES java-staging/
+          Compress-Archive -Path java-staging/* -DestinationPath "dist/riffty-java-x86_64-pc-windows-msvc.zip"
+          $javaHash = (Get-FileHash "dist/riffty-java-x86_64-pc-windows-msvc.zip" -Algorithm SHA256).Hash.ToLower()
+          "$javaHash  riffty-java-x86_64-pc-windows-msvc.zip" | Out-File -Encoding ascii "dist/riffty-java-x86_64-pc-windows-msvc.zip.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-x86_64-pc-windows-msvc
+          path: dist/*
+
   verify-bundle-linux:
     name: Clean-Room Verify (Linux Debian 12 — Zero Runtimes)
-    needs: build-binaries
+    needs: build-linux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -262,7 +389,7 @@ jobs:
 
   verify-bundle-linux-musl:
     name: Clean-Room Verify (Linux Alpine 3.21 musl — Zero Runtimes)
-    needs: build-binaries
+    needs: build-linux-musl
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -326,7 +453,7 @@ jobs:
 
   verify-bundle-macos:
     name: Clean-Room Verify (macOS arm64 — Stripped env -i)
-    needs: build-binaries
+    needs: build-macos-arm64
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -377,7 +504,7 @@ jobs:
 
   verify-bundle-windows:
     name: Clean-Room Verify (Windows x64 — Stripped PATH)
-    needs: build-binaries
+    needs: build-windows
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -466,7 +593,7 @@ jobs:
 
   publish-release:
     name: Publish Attested GitHub Release + SBOM
-    needs: [build-binaries, verify-bundle-linux, verify-bundle-linux-musl, verify-bundle-macos, verify-bundle-windows]
+    needs: [build-linux, build-linux-musl, build-macos-arm64, build-macos-intel, build-windows, verify-bundle-linux, verify-bundle-linux-musl, verify-bundle-macos, verify-bundle-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
