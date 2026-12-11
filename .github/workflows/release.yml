@@ -606,7 +606,7 @@ jobs:
           output-file: artifacts/riffty-sbom.cdx.json
           upload-artifact: false
       - name: Attest SLSA Build Provenance for all release archives
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             artifacts/riffty-*.tar.gz
