@@ -47,7 +47,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://github.com/riffty-sh/riffty/r
 
 **From Source (Cargo):**
 ```bash
-cargo install --git https://github.com/riffty-sh/riffty --tag v0.4.2 riffty_cli riffty_ab # x-release-please-version
+cargo install --git https://github.com/riffty-sh/riffty --tag v0.4.3 riffty_cli riffty_ab # x-release-please-version
 ```
 
 ---
