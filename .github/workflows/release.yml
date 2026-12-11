@@ -225,6 +225,49 @@ jobs:
 
           (cd dist && shasum -a 256 "riffty-aarch64-apple-darwin.tar.gz" > "riffty-aarch64-apple-darwin.tar.gz.sha256")
           (cd dist && shasum -a 256 "riffty-java-aarch64-apple-darwin.tar.gz" > "riffty-java-aarch64-apple-darwin.tar.gz.sha256")
+      - name: Clean-Room Verify (macOS arm64 — Stripped env -i)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/dist
+          mkdir -p /tmp/dist
+          cp dist/* /tmp/dist/
+          cp scripts/install.sh /tmp/dist/riffty-installer.sh
+          python3 -m http.server 18080 --bind 127.0.0.1 --directory /tmp/dist >/tmp/http.log 2>&1 &
+          HTTP_PID=$!
+          trap 'kill "$HTTP_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/riffty-installer.sh >/dev/null; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          CLEAN_HOME="$(mktemp -d)"
+          mkdir -p "$CLEAN_HOME/demo"
+          printf 'async def f(): pass\ndef g(): f()\n' > "$CLEAN_HOME/demo/app.py"
+          printf 'export const x = [3, 1, 2].sort();\n' > "$CLEAN_HOME/demo/app.ts"
+          printf '{"compilerOptions":{"strict":true}}\n' > "$CLEAN_HOME/demo/tsconfig.json"
+          printf 'import java.math.BigDecimal;\nclass App { BigDecimal x = new BigDecimal(0.1); }\n' > "$CLEAN_HOME/demo/App.java"
+
+          env -i HOME="$CLEAN_HOME" SHELL="/bin/zsh" PATH="/usr/bin:/bin" bash -euo pipefail -c '
+            curl -LsSf http://127.0.0.1:18080/riffty-installer.sh | RIFFTY_BASE_URL=http://127.0.0.1:18080 sh
+            grep -Fq "$HOME/.local/bin" "$HOME/.zshrc"
+
+            export PATH="$HOME/.local/bin:/usr/bin:/bin"
+            riffty --version
+            riffty-ab --version
+            riffty plugin status
+
+            cd "$HOME/demo"
+            rc=0
+            RIFFTY_PLUGIN_BASE_URL=http://127.0.0.1:18080 riffty check --require-tier2 --fix --dry-run --summary . || rc=$?
+            if [ "$rc" -ge 2 ]; then
+              echo "ERROR: clean-room macOS check failed with fatal exit $rc" >&2
+              exit "$rc"
+            fi
+            riffty plugin status | grep -q "READY (SHA-256 OK)"
+          '
       - uses: actions/upload-artifact@v7
         with:
           name: dist-aarch64-apple-darwin
@@ -451,57 +494,6 @@ jobs:
             riffty plugin status | grep -q "READY (SHA-256 OK)"
           '
 
-  verify-bundle-macos:
-    name: Clean-Room Verify (macOS arm64 — Stripped env -i)
-    needs: build-macos-arm64
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: dist-aarch64-apple-darwin
-          path: /tmp/dist
-      - name: Verify installer, SHA-256, and live on-demand Java hydration on macOS arm64
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp scripts/install.sh /tmp/dist/riffty-installer.sh
-          python3 -m http.server 18080 --bind 127.0.0.1 --directory /tmp/dist >/tmp/http.log 2>&1 &
-          HTTP_PID=$!
-          trap 'kill "$HTTP_PID" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:18080/riffty-installer.sh >/dev/null; then
-              break
-            fi
-            sleep 0.2
-          done
-
-          CLEAN_HOME="$(mktemp -d)"
-          mkdir -p "$CLEAN_HOME/demo"
-          printf 'async def f(): pass\ndef g(): f()\n' > "$CLEAN_HOME/demo/app.py"
-          printf 'export const x = [3, 1, 2].sort();\n' > "$CLEAN_HOME/demo/app.ts"
-          printf '{"compilerOptions":{"strict":true}}\n' > "$CLEAN_HOME/demo/tsconfig.json"
-          printf 'import java.math.BigDecimal;\nclass App { BigDecimal x = new BigDecimal(0.1); }\n' > "$CLEAN_HOME/demo/App.java"
-
-          env -i HOME="$CLEAN_HOME" SHELL="/bin/zsh" PATH="/usr/bin:/bin" bash -euo pipefail -c '
-            curl -LsSf http://127.0.0.1:18080/riffty-installer.sh | RIFFTY_BASE_URL=http://127.0.0.1:18080 sh
-            grep -Fq "$HOME/.local/bin" "$HOME/.zshrc"
-
-            export PATH="$HOME/.local/bin:/usr/bin:/bin"
-            riffty --version
-            riffty-ab --version
-            riffty plugin status
-
-            cd "$HOME/demo"
-            rc=0
-            RIFFTY_PLUGIN_BASE_URL=http://127.0.0.1:18080 riffty check --require-tier2 --fix --dry-run --summary . || rc=$?
-            if [ "$rc" -ge 2 ]; then
-              echo "ERROR: clean-room macOS check failed with fatal exit $rc" >&2
-              exit "$rc"
-            fi
-            riffty plugin status | grep -q "READY (SHA-256 OK)"
-          '
-
   verify-bundle-windows:
     name: Clean-Room Verify (Windows x64 — Stripped PATH)
     needs: build-windows
@@ -593,7 +585,7 @@ jobs:
 
   publish-release:
     name: Publish Attested GitHub Release + SBOM
-    needs: [build-linux, build-linux-musl, build-macos-arm64, build-macos-intel, build-windows, verify-bundle-linux, verify-bundle-linux-musl, verify-bundle-macos, verify-bundle-windows]
+    needs: [build-linux, build-linux-musl, build-macos-arm64, build-macos-intel, build-windows, verify-bundle-linux, verify-bundle-linux-musl, verify-bundle-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
