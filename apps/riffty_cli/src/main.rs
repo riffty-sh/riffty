@@ -10,6 +10,7 @@ mod contract_cmd;
 mod dispatcher;
 mod infra_cmd;
 mod liturgy_report;
+mod models_cmd;
 mod plugin_cmd;
 mod sarif;
 mod verify_cmd;
@@ -48,7 +49,7 @@ use serde::Serialize;
     name = "riffty",
     version,
     about = "Deterministic polyglot (Python, JS/TS & Java) bug detector, verification engine & surgical byte-offset remediator",
-    after_help = "Secondary Modules (run `riffty <module> --help` for details):\n  OSS (Apache-2.0): runtime, rules, verify, contract, explain, spec, e2e, govern, review (craft|board), ab, efficiency, infra, report\n  External Drivers (handover.v1 / optional Commercial): ledger, replay (riffty-orchestrator), rsi (riffty-cloud)"
+    after_help = "Secondary Modules (run `riffty <module> --help` for details):\n  OSS (Apache-2.0): models, config, runtime, rules, verify, contract, explain, spec, e2e, govern, review (craft|board), ab, efficiency, infra, report\n  External Drivers (handover.v1 / optional Commercial): ledger, replay (riffty-orchestrator), rsi (riffty-cloud)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -77,6 +78,9 @@ enum Commands {
     /// Explain a built-in rule (or list all built-in rules)
     #[command(hide = true)]
     Explain(ExplainArgs),
+    /// Initialize repository configuration (e.g. `--ai` for `.mcp.json` + `AGENTS.md` / `CLAUDE.md`)
+    #[command(hide = true)]
+    Init(InitArgs),
     /// Analyze before/after workload efficiency, SLO compliance, and estimated cloud cost savings
     #[command(hide = true)]
     Efficiency(infra_cmd::EfficiencyArgs),
@@ -126,6 +130,12 @@ enum Commands {
     /// Generate deterministic SHA-256 stage liturgy reports (`REPORT.md`, `REPORT.json`, `SHA256SUMS.txt`)
     #[command(hide = true)]
     Report(liturgy_report::ReportArgs),
+    /// Manage per-model API keys (`0600 ~/.riffty/secrets.json`), search ready models, and switch the active model
+    #[command(hide = true)]
+    Models(models_cmd::ModelsArgs),
+    /// Initialize per-command CLI defaults (`~/.riffty/cli.json` or `<repo>/.riffty/cli.json`)
+    #[command(hide = true)]
+    Config(models_cmd::ConfigArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -605,6 +615,19 @@ enum DoctorFormat {
 }
 
 #[derive(Debug, clap::Args)]
+struct InitArgs {
+    /// Target repository directory (defaults to current directory)
+    #[arg(default_value = ".")]
+    path: PathBuf,
+    /// Generate `.mcp.json` and append/create `AGENTS.md` (and `CLAUDE.md` if present) for AI coding agents
+    #[arg(long)]
+    ai: bool,
+    /// Overwrite existing `.mcp.json` if it is malformed or needs resetting
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, clap::Args)]
 struct DoctorArgs {
     /// Target file or workspace directory to inspect
     #[arg(default_value = ".")]
@@ -691,6 +714,27 @@ async fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Commands::Init(args) => {
+            if !args.ai {
+                eprintln!(
+                    "riffty init: specify `--ai` to generate `.mcp.json` and `AGENTS.md` / `CLAUDE.md` agent rules"
+                );
+                return ExitCode::from(2);
+            }
+            match commands::run_init_ai(&args.path, args.force) {
+                Ok(actions) => {
+                    println!("riffty init --ai completed:");
+                    for action in actions {
+                        println!("  - {action}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("riffty init error: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         Commands::Doctor(args) => {
             match commands::run_doctor(&args.path, matches!(args.format, DoctorFormat::Json)) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -927,6 +971,8 @@ async fn main() -> ExitCode {
             dispatcher::dispatch_locked_plugin("ab", &args.args, &args.workspace, None)
         }
         Commands::Report(args) => liturgy_report::run_report(args),
+        Commands::Models(args) => models_cmd::run_models(args),
+        Commands::Config(args) => models_cmd::run_config(args),
         Commands::Verify(args) => verify_cmd::run_verify(args),
         Commands::Contract(args) => contract_cmd::run_contract(args),
         Commands::Rules(args) => match args.command {
