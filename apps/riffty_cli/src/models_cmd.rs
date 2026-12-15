@@ -93,6 +93,13 @@ struct CuratedModel {
 
 const CURATED_MODELS: &[CuratedModel] = &[
     CuratedModel {
+        alias: "nemotron-3-ultra-free",
+        provider: "openrouter",
+        model: "nvidia/nemotron-3-ultra-550b-a55b:free",
+        api_key_env: "OPENROUTER_API_KEY",
+        description: "NVIDIA Nemotron 3 Ultra 550B (A55B) Free via OpenRouter (Recommended)",
+    },
+    CuratedModel {
         alias: "nemotron-super",
         provider: "openrouter",
         model: "nvidia/llama-3.3-nemotron-super-49b-v1",
