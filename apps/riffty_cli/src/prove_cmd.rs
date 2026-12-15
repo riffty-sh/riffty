@@ -283,7 +283,7 @@ pub fn run_prove(mut args: ProveArgs) -> ExitCode {
         if args.strict {
             v_args.push("--strict".into());
         }
-        if args.restore {
+        if args.restore || args.ab_manifest.is_some() {
             v_args.push("--restore".into());
         }
         let g3 = run_gate(&exe, "3_verify_5gate", &v_args);
@@ -299,18 +299,37 @@ pub fn run_prove(mut args: ProveArgs) -> ExitCode {
     }
 
     // Gate 4: Interleaved AB/BA empirical benchmark (`riffty ab run`)
+    let ab_out_dir = args
+        .out_json
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("ab_out"))
+        .unwrap_or_else(|| repo.join(".riffty").join("ab_out"));
+    let mut effective_ab_report = args.ab_report.clone();
+
     if let Some(ref manifest) = args.ab_manifest {
+        let _ = fs::create_dir_all(&ab_out_dir);
         let g4 = run_gate(
             &exe,
             "4_ab_run",
             &[
                 "ab".into(),
                 "run".into(),
+                "--allow-exec".into(),
+                "--repo-dir".into(),
+                repo.display().to_string(),
+                "--out-dir".into(),
+                ab_out_dir.display().to_string(),
                 manifest.display().to_string(),
             ],
         );
         if g4.status == "FAIL" {
             any_failed = true;
+        } else if effective_ab_report.is_none() {
+            let candidate_report = ab_out_dir.join("ab_report.json");
+            if candidate_report.is_file() {
+                effective_ab_report = Some(candidate_report);
+            }
         }
         gates.push(g4);
     } else {
@@ -321,7 +340,7 @@ pub fn run_prove(mut args: ProveArgs) -> ExitCode {
     }
 
     // Gate 5: Cryptographic attestation verification (`riffty ab verify-report`)
-    if let Some(ref ab_rep) = args.ab_report {
+    if let Some(ref ab_rep) = effective_ab_report {
         let g5 = run_gate(
             &exe,
             "5_ab_attest",
@@ -343,7 +362,67 @@ pub fn run_prove(mut args: ProveArgs) -> ExitCode {
     }
 
     // Gate 6: FinOps workload efficiency & projected savings (`riffty efficiency analyze`)
-    if let (Some(base_t), Some(opt_t)) = (&args.baseline_telemetry, &args.optimized_telemetry) {
+    let mut base_t_opt = args.baseline_telemetry.clone();
+    let mut opt_t_opt = args.optimized_telemetry.clone();
+    if (base_t_opt.is_none() || opt_t_opt.is_none())
+        && let Some(ref ab_rep) = effective_ab_report
+        && let Ok(raw) = fs::read_to_string(ab_rep)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        let base_ms = v
+            .pointer("/perf/baseline_median")
+            .and_then(|x| x.as_f64())
+            .or_else(|| v.pointer("/baseline_test/duration_ms").and_then(|x| x.as_f64()))
+            .unwrap_or(1.0);
+        let opt_ms = v
+            .pointer("/perf/treatment_median")
+            .and_then(|x| x.as_f64())
+            .or_else(|| v.pointer("/treatment_test/duration_ms").and_then(|x| x.as_f64()))
+            .unwrap_or(base_ms);
+        let base_total = v
+            .pointer("/baseline_test/total")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(1)
+            .max(1);
+        let base_fail = v
+            .pointer("/baseline_test/failed")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let opt_total = v
+            .pointer("/treatment_test/total")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(base_total)
+            .max(1);
+        let opt_fail = v
+            .pointer("/treatment_test/failed")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let b_path = ab_out_dir.join("baseline_telemetry.json");
+        let o_path = ab_out_dir.join("optimized_telemetry.json");
+        let _ = fs::create_dir_all(&ab_out_dir);
+        let b_json = json!({
+            "p50_ms": base_ms,
+            "p95_ms": base_ms,
+            "p99_ms": base_ms,
+            "requests_total": base_total,
+            "errors_total": base_fail
+        });
+        let o_json = json!({
+            "p50_ms": opt_ms,
+            "p95_ms": opt_ms,
+            "p99_ms": opt_ms,
+            "requests_total": opt_total,
+            "errors_total": opt_fail
+        });
+        if fs::write(&b_path, serde_json::to_string_pretty(&b_json).unwrap()).is_ok()
+            && fs::write(&o_path, serde_json::to_string_pretty(&o_json).unwrap()).is_ok()
+        {
+            base_t_opt = Some(b_path);
+            opt_t_opt = Some(o_path);
+        }
+    }
+
+    if let (Some(base_t), Some(opt_t)) = (base_t_opt, opt_t_opt) {
         let g6 = run_gate(
             &exe,
             "6_finops_efficiency",
@@ -354,6 +433,7 @@ pub fn run_prove(mut args: ProveArgs) -> ExitCode {
                 base_t.display().to_string(),
                 "--optimized".into(),
                 opt_t.display().to_string(),
+                "--verified-only".into(),
             ],
         );
         if g6.status == "FAIL" {
