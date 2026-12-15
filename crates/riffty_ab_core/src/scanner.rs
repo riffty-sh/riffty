@@ -177,10 +177,13 @@ pub fn build_manifest_from_scan(
         target_paths.push(".".to_string());
     }
 
+    let inferred_tier = crate::infer_target_tier(&target_paths);
+    let detected_oracle = crate::detect_oracle_mode(&scan.detected_runner.command);
     AbManifest {
         schema_version: CURRENT_SCHEMA_VERSION,
         case_id: case_id.to_string(),
         case_kind: CaseKind::FinopsOrCleanup,
+        target_tier: Some(inferred_tier),
         description: Some(format!(
             "Auto-discovered by riffty-ab scan at {} ({} candidate finding(s))",
             &scan.commit_sha[..8.min(scan.commit_sha.len())],
@@ -203,6 +206,8 @@ pub fn build_manifest_from_scan(
         test: TestConfig {
             setup_cmd: None,
             command: scan.detected_runner.command.clone(),
+            oracle_mode: Some(detected_oracle),
+            strict_oracle: true,
             parser: scan.detected_runner.parser,
             report_path: scan.detected_runner.report_path.clone(),
             timeout_secs: 300,

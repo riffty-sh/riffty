@@ -26,6 +26,107 @@ impl fmt::Display for CaseKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum TargetTier {
+    #[default]
+    Production,
+    Sample,
+    Test,
+}
+
+impl fmt::Display for TargetTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Production => write!(f, "production"),
+            Self::Sample => write!(f, "sample"),
+            Self::Test => write!(f, "test"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OracleMode {
+    #[default]
+    NativeSuite,
+    Testcontainers,
+    SyntheticMock,
+}
+
+impl fmt::Display for OracleMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NativeSuite => write!(f, "native_suite"),
+            Self::Testcontainers => write!(f, "testcontainers"),
+            Self::SyntheticMock => write!(f, "synthetic_mock"),
+        }
+    }
+}
+
+/// Deterministically classify target paths into `Production`, `Sample`, or `Test`.
+/// If any target path is production code, returns `Production`; otherwise `Sample` or `Test`.
+pub fn infer_target_tier(paths: &[String]) -> TargetTier {
+    if paths.is_empty() {
+        return TargetTier::Production;
+    }
+    let mut saw_sample = false;
+    let mut saw_test = false;
+    for raw in paths {
+        let norm = raw.replace('\\', "/").to_ascii_lowercase();
+        let trimmed = norm.trim_start_matches("./");
+        let segments: Vec<&str> = trimmed.split('/').collect();
+        let file_name = segments.last().copied().unwrap_or("");
+        let is_sample = segments
+            .iter()
+            .enumerate()
+            .any(|(i, s)| {
+                matches!(*s, "samples" | "examples" | "docs" | "demos")
+                    || (i == 0 && matches!(*s, "sample" | "example" | "demo"))
+            });
+        let is_test = segments
+            .iter()
+            .any(|s| matches!(*s, "tests" | "test" | "__tests__" | "spec"))
+            || file_name.starts_with("test_")
+            || file_name.ends_with("_test.py")
+            || file_name.ends_with("test.java")
+            || file_name.ends_with(".spec.ts")
+            || file_name.ends_with(".test.ts");
+        if is_sample {
+            saw_sample = true;
+        } else if is_test {
+            saw_test = true;
+        } else {
+            return TargetTier::Production;
+        }
+    }
+    if saw_sample {
+        TargetTier::Sample
+    } else if saw_test {
+        TargetTier::Test
+    } else {
+        TargetTier::Production
+    }
+}
+
+/// Deterministically detect whether a test command uses `Testcontainers`, `SyntheticMock`, or `NativeSuite`.
+pub fn detect_oracle_mode(command: &str) -> OracleMode {
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("testcontainers")
+        || lower.contains("gvenzl/oracle-free")
+        || lower.contains("docker run")
+        || lower.contains("docker compose")
+    {
+        return OracleMode::Testcontainers;
+    }
+    let has_ast_exec = lower.contains("exec(compile(");
+    let has_fake_class = lower.contains("class fake") || lower.contains("class mock");
+    if has_ast_exec || has_fake_class {
+        return OracleMode::SyntheticMock;
+    }
+    OracleMode::NativeSuite
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum TestParserKind {
     JunitXml,
     Tap,
@@ -50,6 +151,8 @@ pub struct AbManifest {
     pub case_id: String,
     #[serde(default)]
     pub case_kind: CaseKind,
+    #[serde(default)]
+    pub target_tier: Option<TargetTier>,
     #[serde(default)]
     pub description: Option<String>,
     pub repo: RepoConfig,
@@ -120,6 +223,10 @@ pub struct TestConfig {
     pub setup_cmd: Option<String>,
     /// Test command run in both Variant A and Variant B
     pub command: String,
+    #[serde(default)]
+    pub oracle_mode: Option<OracleMode>,
+    #[serde(default)]
+    pub strict_oracle: bool,
     #[serde(default)]
     pub parser: TestParserKind,
     /// Relative path (or glob) to JUnit XML report(s) when `parser = "junit_xml"`
@@ -326,6 +433,7 @@ impl AbManifest {
             schema_version: CURRENT_SCHEMA_VERSION,
             case_id: case_id.to_string(),
             case_kind: CaseKind::UpstreamBugVerification,
+            target_tier: Some(TargetTier::Production),
             description: Some("Empirical A/B verification case for riffty".to_string()),
             repo: RepoConfig {
                 url: repo_url.to_string(),
@@ -338,6 +446,8 @@ impl AbManifest {
             test: TestConfig {
                 setup_cmd: None,
                 command: "pytest -q --junitxml=junit.xml".to_string(),
+                oracle_mode: Some(OracleMode::NativeSuite),
+                strict_oracle: false,
                 parser: TestParserKind::JunitXml,
                 report_path: Some("junit.xml".to_string()),
                 timeout_secs: 300,
@@ -482,5 +592,44 @@ command = "pytest"
         );
         let err = AbManifest::from_toml_str(&toml_str).unwrap_err();
         assert!(err.contains("without '..'"), "got: {err}");
+    }
+
+    #[test]
+    fn test_target_tier_inference() {
+        assert_eq!(
+            infer_target_tier(&["samples/cqn_pool.py".to_string()]),
+            TargetTier::Sample
+        );
+        assert_eq!(
+            infer_target_tier(&["tests/ext/test_ext_3100_deep_data_security_async.py".to_string()]),
+            TargetTier::Test
+        );
+        assert_eq!(
+            infer_target_tier(&[
+                "services/object_storage/src/oci_cli_object_storage/object_storage_transfer_manager/work_pool.py"
+                    .to_string()
+            ]),
+            TargetTier::Production
+        );
+    }
+
+    #[test]
+    fn test_oracle_mode_detection() {
+        assert_eq!(
+            detect_oracle_mode("python3 - <<'PY'\nclass FakeConn:\n  pass\nexec(compile(mod, 'x', 'exec'), ns)\nPY"),
+            OracleMode::SyntheticMock
+        );
+        assert_eq!(
+            detect_oracle_mode("pytest services/data_integration/tests/unit/"),
+            OracleMode::NativeSuite
+        );
+        assert_eq!(
+            detect_oracle_mode("mvn -pl operator test -Dtest=ReadHealthStepTest"),
+            OracleMode::NativeSuite
+        );
+        assert_eq!(
+            detect_oracle_mode("docker run gvenzl/oracle-free && pytest tests/cqn"),
+            OracleMode::Testcontainers
+        );
     }
 }

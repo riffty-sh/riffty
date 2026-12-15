@@ -3,8 +3,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::CaseKind;
 use crate::parsers::{TestOutcome, TestRunSummary};
+use crate::{CaseKind, OracleMode, TargetTier};
 
 /// Machine-verifiable A/B empirical outcome verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,10 +16,14 @@ pub enum Verdict {
     VerifiedFinopsOrCleanup,
     /// Synthetic/probe case (`case_kind = feature_or_security_probe`) succeeded — explicitly distinct from `VERIFIED_BUG_FIX`.
     VerifiedProbe,
+    /// Non-production (`sample` or `test`) fix passed without regressions — explicitly distinct from `VERIFIED_BUG_FIX`.
+    VerifiedSampleOrTestCleanup,
     /// Variant B introduced a test regression, failed to fix a failing baseline, or failed 2nd-run idempotency.
     RejectedRegression,
     /// Baseline working tree was dirty, mismatched `HEAD^{tree}`, or contained unauthorized edits when `allow_dirty_baseline = false`.
     RejectedTampered,
+    /// Test oracle was a synthetic mock (`exec(compile(...))` / `class Fake*`) under `strict_oracle = true`.
+    RejectedSyntheticOracle,
     /// `riffty check --fix` produced 0 edits (empty diff).
     NoOp,
 }
@@ -30,9 +34,11 @@ impl Verdict {
             Self::VerifiedBugFix
             | Self::VerifiedFinopsOrCleanup
             | Self::VerifiedProbe
+            | Self::VerifiedSampleOrTestCleanup
             | Self::NoOp => 0,
             Self::RejectedRegression => 1,
             Self::RejectedTampered => 3,
+            Self::RejectedSyntheticOracle => 4,
         }
     }
 }
@@ -43,8 +49,10 @@ impl fmt::Display for Verdict {
             Self::VerifiedBugFix => "VERIFIED_BUG_FIX",
             Self::VerifiedFinopsOrCleanup => "VERIFIED_FINOPS_OR_CLEANUP",
             Self::VerifiedProbe => "VERIFIED_PROBE",
+            Self::VerifiedSampleOrTestCleanup => "VERIFIED_SAMPLE_OR_TEST_CLEANUP",
             Self::RejectedRegression => "REJECTED_REGRESSION",
             Self::RejectedTampered => "REJECTED_TAMPERED",
+            Self::RejectedSyntheticOracle => "REJECTED_SYNTHETIC_ORACLE",
             Self::NoOp => "NO_OP",
         };
         write!(f, "{s}")
@@ -188,6 +196,44 @@ pub fn compare_test_runs(variant_a: &TestRunSummary, variant_b: &TestRunSummary)
         fixed_tests,
         regressed_tests,
     }
+}
+
+/// Strict deterministic verdict state machine enforcing `TargetTier` and Anti-Potemkin `OracleMode`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_verdict_strict(
+    case_kind: CaseKind,
+    target_tier: TargetTier,
+    oracle_mode: OracleMode,
+    strict_oracle: bool,
+    attestation: &BaselineAttestation,
+    treatment: Option<&TreatmentSummary>,
+    variant_a: Option<&TestRunSummary>,
+    variant_b: Option<&TestRunSummary>,
+) -> (Verdict, Option<TestComparison>, String) {
+    if strict_oracle && oracle_mode == OracleMode::SyntheticMock {
+        return (
+            Verdict::RejectedSyntheticOracle,
+            None,
+            "strict_oracle rejected synthetic mock oracle (native_suite or testcontainers required)".to_string(),
+        );
+    }
+
+    let (verdict, cmp, reason) = evaluate_verdict(case_kind, attestation, treatment, variant_a, variant_b);
+
+    if strict_oracle
+        && verdict == Verdict::VerifiedBugFix
+        && target_tier != TargetTier::Production
+    {
+        return (
+            Verdict::VerifiedSampleOrTestCleanup,
+            cmp,
+            format!(
+                "target_tier={target_tier} is non-production; capped at VERIFIED_SAMPLE_OR_TEST_CLEANUP instead of VERIFIED_BUG_FIX"
+            ),
+        );
+    }
+
+    (verdict, cmp, reason)
 }
 
 /// Pure, deterministic verdict state machine.
@@ -513,5 +559,46 @@ mod tests {
             Some(&b),
         );
         assert_eq!(v, Verdict::VerifiedProbe);
+    }
+
+    #[test]
+    fn test_strict_oracle_rejects_synthetic_mock() {
+        let att = clean_attestation();
+        let treat = sample_treatment("--- a/samples/cqn_pool.py\n+++ b/samples/cqn_pool.py\n-a\n+b\n", true);
+        let a = summary_from_cases(&[("cqn", TestOutcome::Fail)], 1);
+        let b = summary_from_cases(&[("cqn", TestOutcome::Pass)], 0);
+        let (v, _, reason) = evaluate_verdict_strict(
+            CaseKind::UpstreamBugVerification,
+            TargetTier::Production,
+            OracleMode::SyntheticMock,
+            true,
+            &att,
+            Some(&treat),
+            Some(&a),
+            Some(&b),
+        );
+        assert_eq!(v, Verdict::RejectedSyntheticOracle);
+        assert_eq!(v.exit_code(), 4);
+        assert!(reason.contains("synthetic mock"));
+    }
+
+    #[test]
+    fn test_sample_target_never_verified_prod_bug() {
+        let att = clean_attestation();
+        let treat = sample_treatment("--- a/samples/cqn_pool.py\n+++ b/samples/cqn_pool.py\n-a\n+b\n", true);
+        let a = summary_from_cases(&[("cqn", TestOutcome::Fail)], 1);
+        let b = summary_from_cases(&[("cqn", TestOutcome::Pass)], 0);
+        let (v, _, reason) = evaluate_verdict_strict(
+            CaseKind::UpstreamBugVerification,
+            TargetTier::Sample,
+            OracleMode::Testcontainers,
+            true,
+            &att,
+            Some(&treat),
+            Some(&a),
+            Some(&b),
+        );
+        assert_eq!(v, Verdict::VerifiedSampleOrTestCleanup);
+        assert!(reason.contains("non-production"));
     }
 }

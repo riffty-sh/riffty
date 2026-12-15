@@ -7,8 +7,8 @@ pub mod vendored;
 pub mod verdict;
 
 pub use manifest::{
-    AbManifest, CURRENT_SCHEMA_VERSION, CaseKind, PerfConfig, RepoConfig, RifftyConfig, TestConfig,
-    TestParserKind,
+    AbManifest, CURRENT_SCHEMA_VERSION, CaseKind, OracleMode, PerfConfig, RepoConfig,
+    RifftyConfig, TargetTier, TestConfig, TestParserKind, detect_oracle_mode, infer_target_tier,
 };
 pub use parsers::{TestOutcome, TestRunSummary};
 pub use report::{AbReport, render_ab_report_md, render_pr_for_review_md, verify_report_integrity};
@@ -25,5 +25,5 @@ pub use stats::{
 pub use vendored::{VendoredMatch, classify_vendored_or_generated};
 pub use verdict::{
     BaselineAttestation, TestComparison, TreatmentSummary, Verdict, compare_test_runs,
-    compute_sha256_hex, evaluate_verdict,
+    compute_sha256_hex, evaluate_verdict, evaluate_verdict_strict,
 };
