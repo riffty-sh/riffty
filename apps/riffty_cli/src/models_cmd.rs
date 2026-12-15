@@ -72,14 +72,34 @@ pub struct ConfigArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigSubcommand {
-    /// Write starter `~/.riffty/cli.json` (or `<repo>/.riffty/cli.json`) with per-command defaults
+    /// Write starter `~/.riffty/cli.yml` (or `<repo>/.riffty/cli.yml`) with per-command defaults
     Init {
-        /// Optional repository directory to write `<repo>/.riffty/cli.json`
+        /// Optional repository directory to write `<repo>/.riffty/cli.yml`
         #[arg(long)]
         repo: Option<PathBuf>,
         /// Overwrite existing config file
         #[arg(long)]
         force: bool,
+    },
+    /// Set a default path or preference in `~/.riffty/cli.yml` (or `<repo>/.riffty/cli.yml`)
+    /// Examples: `riffty config set check.rules ./rules`, `riffty config set prove.repo ./app`, `riffty config set defaults.offline true`
+    Set {
+        /// Dotted key (`defaults.<k>`, `<subcommand>.<k>` e.g. `check.rules`, `verify.repo`, `prove.repro_cmd`, or full `riffty-rsi.discover.max_candidates`)
+        key: String,
+        /// Value to store (booleans `true`/`false` and integers are auto-typed)
+        value: String,
+        /// Optional repository directory to update `<repo>/.riffty/cli.yml` instead of global `~/.riffty/cli.yml`
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Show the effective merged `cli.yml` configuration (global + repo-local)
+    Show {
+        /// Optional repository directory to include `<repo>/.riffty/cli.yml`
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Emit JSON instead of YAML
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -206,8 +226,127 @@ fn secrets_path(home: &Path) -> PathBuf {
     home.join(".riffty").join("secrets.json")
 }
 
-fn cli_json_path(home: &Path) -> PathBuf {
-    home.join(".riffty").join("cli.json")
+fn cli_yml_path(home: &Path) -> PathBuf {
+    home.join(".riffty").join("cli.yml")
+}
+
+fn find_cli_config_in_dir(dir: &Path) -> Option<PathBuf> {
+    for name in ["cli.yml", "cli.yaml", "cli.json"] {
+        let p = dir.join(".riffty").join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn load_cli_config_file(path: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "yml" || ext == "yaml" {
+        serde_yaml_ng::from_str::<Value>(&raw).ok()
+    } else {
+        serde_json::from_str::<Value>(&raw).ok()
+    }
+}
+
+fn save_cli_config_yml(path: &Path, val: &Value) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let yaml = serde_yaml_ng::to_string(val)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    fs::write(path, yaml)
+}
+
+pub fn load_cli_command_defaults(
+    cmd_key: &str,
+    repo_root: Option<&Path>,
+) -> serde_json::Map<String, Value> {
+    load_cli_command_defaults_with_home(cmd_key, repo_root, &default_home())
+}
+
+pub fn load_cli_command_defaults_with_home(
+    cmd_key: &str,
+    repo_root: Option<&Path>,
+    home: &Path,
+) -> serde_json::Map<String, Value> {
+    let mut merged = serde_json::Map::new();
+    let mut layers: Vec<Value> = Vec::new();
+    if let Some(global_path) = find_cli_config_in_dir(home)
+        && let Some(v) = load_cli_config_file(&global_path)
+    {
+        layers.push(v);
+    }
+    let repo_dir = repo_root
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    if let Some(rd) = repo_dir
+        && let Some(local_path) = find_cli_config_in_dir(&rd)
+        && let Some(v) = load_cli_config_file(&local_path)
+    {
+        layers.push(v);
+    }
+    for layer in layers {
+        if let Some(defs) = layer.get("defaults").and_then(|v| v.as_object()) {
+            for (k, v) in defs {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(cmd_obj) = layer
+            .get("commands")
+            .and_then(|c| c.get(cmd_key))
+            .and_then(|v| v.as_object())
+        {
+            for (k, v) in cmd_obj {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    merged
+}
+
+pub fn cfg_string(map: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key).and_then(|v| match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    })
+}
+
+pub fn cfg_path(map: &serde_json::Map<String, Value>, key: &str) -> Option<PathBuf> {
+    cfg_string(map, key).map(PathBuf::from)
+}
+
+pub fn cfg_bool(map: &serde_json::Map<String, Value>, key: &str) -> Option<bool> {
+    map.get(key).and_then(|v| match v {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+pub fn cfg_path_list(map: &serde_json::Map<String, Value>, key: &str) -> Vec<PathBuf> {
+    match map.get(key) {
+        Some(Value::String(s)) if !s.trim().is_empty() => vec![PathBuf::from(s.trim())],
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn load_registry(home: &Path) -> SecretsRegistry {
@@ -243,18 +382,33 @@ fn save_registry(reg: &SecretsRegistry, home: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn default_cli_json_value() -> Value {
+fn default_cli_yml_value() -> Value {
     json!({
         "schema_version": "riffty-cli-config.v1",
         "defaults": {
             "provider": "openrouter",
-            "model": "nvidia/llama-3.3-nemotron-super-49b-v1",
-            "api_key_env": "OPENROUTER_API_KEY"
+            "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "api_key_env": "OPENROUTER_API_KEY",
+            "offline": true
         },
         "commands": {
+            "riffty.check": {
+                "offline": true,
+                "format": "json"
+            },
+            "riffty.verify": {
+                "strict": true
+            },
+            "riffty.rules": {
+                "strict_unique": true
+            },
+            "riffty.prove": {
+                "offline": true,
+                "strict": true
+            },
             "riffty-rsi.discover": {
-                "model": "nvidia/llama-3.3-nemotron-super-49b-v1",
-                "fallback_models": ["google/gemini-2.5-flash"],
+                "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "fallback_models": [],
                 "api_key_env": "OPENROUTER_API_KEY",
                 "max_candidates": 10
             },
@@ -262,7 +416,7 @@ fn default_cli_json_value() -> Value {
             "riffty-spec.run": { "provider": "mock", "silent": true },
             "riffty-orchestrator.solve": {
                 "provider": "openrouter",
-                "model": "nvidia/llama-3.3-nemotron-super-49b-v1",
+                "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
                 "api_key_env": "OPENROUTER_API_KEY",
                 "max_turns": 3
             }
@@ -271,11 +425,10 @@ fn default_cli_json_value() -> Value {
 }
 
 fn sync_active_to_cli_json(home: &Path, provider: &str, model: &str, api_key_env: &str) -> io::Result<()> {
-    let path = cli_json_path(home);
-    let mut cfg: Value = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(default_cli_json_value);
+    let yml_path = cli_yml_path(home);
+    let mut cfg: Value = find_cli_config_in_dir(home)
+        .and_then(|p| load_cli_config_file(&p))
+        .unwrap_or_else(default_cli_yml_value);
 
     if let Some(obj) = cfg.as_object_mut() {
         let defs = obj
@@ -312,10 +465,7 @@ fn sync_active_to_cli_json(home: &Path, provider: &str, model: &str, api_key_env
         }
     }
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&cfg).unwrap()))
+    save_cli_config_yml(&yml_path, &cfg)
 }
 
 fn list_model_views(home: &Path, query: Option<&str>, ready_only: bool) -> Vec<ModelView> {
@@ -608,13 +758,83 @@ pub fn run_models(args: ModelsArgs) -> ExitCode {
     }
 }
 
+fn coerce_config_value(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        "null" => Value::Null,
+        _ => {
+            if let Ok(i) = trimmed.parse::<i64>() {
+                Value::Number(i.into())
+            } else {
+                Value::String(trimmed.to_string())
+            }
+        }
+    }
+}
+
+pub fn set_cli_config_key(
+    target_path: &Path,
+    dotted_key: &str,
+    raw_value: &str,
+) -> io::Result<Value> {
+    let mut cfg = load_cli_config_file(target_path).unwrap_or_else(default_cli_yml_value);
+    let val = coerce_config_value(raw_value);
+
+    let key = dotted_key.trim();
+    let root = cfg
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "config root must be an object"))?;
+
+    if let Some(rest) = key.strip_prefix("defaults.") {
+        let defs = root
+            .entry("defaults")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .unwrap();
+        defs.insert(rest.to_string(), val.clone());
+    } else if let Some((cmd_part, field)) = key.rsplit_once('.') {
+        let cmd_key = if cmd_part.contains('.') || cmd_part.starts_with("riffty") {
+            cmd_part.to_string()
+        } else {
+            format!("riffty.{cmd_part}")
+        };
+        let cmds = root
+            .entry("commands")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .unwrap();
+        let entry = cmds
+            .entry(cmd_key.clone())
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .unwrap();
+        entry.insert(field.to_string(), val.clone());
+    } else {
+        let defs = root
+            .entry("defaults")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .unwrap();
+        defs.insert(key.to_string(), val.clone());
+    }
+
+    save_cli_config_yml(target_path, &cfg)?;
+    Ok(json!({
+        "config": target_path.display().to_string(),
+        "key": key,
+        "value": val,
+    }))
+}
+
 pub fn run_config(args: ConfigArgs) -> ExitCode {
     let home = default_home();
     match args.command {
         ConfigSubcommand::Init { repo, force } => {
             let target = match repo {
-                Some(r) => r.join(".riffty").join("cli.json"),
-                None => cli_json_path(&home),
+                Some(r) => r.join(".riffty").join("cli.yml"),
+                None => cli_yml_path(&home),
             };
             if target.exists() && !force {
                 eprintln!(
@@ -623,21 +843,90 @@ pub fn run_config(args: ConfigArgs) -> ExitCode {
                 );
                 return ExitCode::from(1);
             }
-            if let Some(parent) = target.parent()
-                && let Err(e) = fs::create_dir_all(parent)
-            {
-                eprintln!("ERROR: {e}");
-                return ExitCode::from(1);
-            }
-            let body = format!(
-                "{}\n",
-                serde_json::to_string_pretty(&default_cli_json_value()).unwrap()
-            );
-            if let Err(e) = fs::write(&target, body) {
+            if let Err(e) = save_cli_config_yml(&target, &default_cli_yml_value()) {
                 eprintln!("ERROR: {e}");
                 return ExitCode::from(1);
             }
             println!("{}", json!({"written": target.display().to_string()}));
+            ExitCode::SUCCESS
+        }
+        ConfigSubcommand::Set { key, value, repo } => {
+            let target = match repo {
+                Some(r) => r.join(".riffty").join("cli.yml"),
+                None => cli_yml_path(&home),
+            };
+            match set_cli_config_key(&target, &key, &value) {
+                Ok(res) => {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ConfigSubcommand::Show { repo, json: as_json } => {
+            let mut sources: Vec<String> = Vec::new();
+            let mut merged = default_cli_yml_value();
+            let repo_dir = repo.or_else(|| std::env::current_dir().ok());
+            for dir_opt in [Some(home), repo_dir] {
+                if let Some(dir) = dir_opt
+                    && let Some(path) = find_cli_config_in_dir(&dir)
+                    && let Some(layer) = load_cli_config_file(&path)
+                {
+                    sources.push(path.display().to_string());
+                    if let (Some(dst), Some(src)) = (merged.as_object_mut(), layer.as_object()) {
+                        if let Some(sv) = src.get("schema_version") {
+                            dst.insert("schema_version".to_string(), sv.clone());
+                        }
+                        if let (Some(dd), Some(sd)) = (
+                            dst.entry("defaults").or_insert_with(|| json!({})).as_object_mut(),
+                            src.get("defaults").and_then(|v| v.as_object()),
+                        ) {
+                            for (k, v) in sd {
+                                dd.insert(k.clone(), v.clone());
+                            }
+                        }
+                        if let (Some(dc), Some(sc)) = (
+                            dst.entry("commands").or_insert_with(|| json!({})).as_object_mut(),
+                            src.get("commands").and_then(|v| v.as_object()),
+                        ) {
+                            for (cmd, vals) in sc {
+                                if let Some(sv) = vals.as_object() {
+                                    let entry = dc
+                                        .entry(cmd.clone())
+                                        .or_insert_with(|| json!({}))
+                                        .as_object_mut()
+                                        .unwrap();
+                                    for (k, v) in sv {
+                                        entry.insert(k.clone(), v.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "sources": sources,
+                        "config": merged,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                if sources.is_empty() {
+                    println!("# Built-in defaults (no ~/.riffty/cli.yml found yet; run `riffty config init`)");
+                } else {
+                    for s in &sources {
+                        println!("# Loaded: {s}");
+                    }
+                }
+                print!("{}", serde_yaml_ng::to_string(&merged).unwrap());
+            }
             ExitCode::SUCCESS
         }
     }
@@ -709,6 +998,37 @@ mod tests {
 
         let switched = use_model_entry(&tmp, "openrouter-gemini-flash").unwrap();
         assert_eq!(switched["active_model"], "google/gemini-2.5-flash");
+        assert!(cli_yml_path(&tmp).is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_yml_set_and_global_repo_precedence() {
+        let tmp = std::env::temp_dir().join(format!("riffty_cli_yml_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = tmp.join("home");
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        let global_yml = cli_yml_path(&home);
+        set_cli_config_key(&global_yml, "defaults.offline", "true").unwrap();
+        set_cli_config_key(&global_yml, "check.rules", "/global/rules").unwrap();
+        set_cli_config_key(&global_yml, "prove.strict", "true").unwrap();
+
+        let repo_yml = repo.join(".riffty").join("cli.yml");
+        set_cli_config_key(&repo_yml, "check.rules", "./repo-rules").unwrap();
+
+        let merged_check = load_cli_command_defaults_with_home("riffty.check", Some(&repo), &home);
+        assert_eq!(cfg_bool(&merged_check, "offline"), Some(true));
+        assert_eq!(
+            cfg_path(&merged_check, "rules"),
+            Some(PathBuf::from("./repo-rules"))
+        );
+
+        let merged_prove = load_cli_command_defaults_with_home("riffty.prove", Some(&repo), &home);
+        assert_eq!(cfg_bool(&merged_prove, "strict"), Some(true));
 
         let _ = fs::remove_dir_all(&tmp);
     }

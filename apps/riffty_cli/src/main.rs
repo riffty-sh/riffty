@@ -12,6 +12,7 @@ mod infra_cmd;
 mod liturgy_report;
 mod models_cmd;
 mod plugin_cmd;
+mod prove_cmd;
 mod sarif;
 mod verify_cmd;
 
@@ -49,7 +50,7 @@ use serde::Serialize;
     name = "riffty",
     version,
     about = "Deterministic polyglot (Python, JS/TS & Java) bug detector, verification engine & surgical byte-offset remediator",
-    after_help = "Secondary Modules (run `riffty <module> --help` for details):\n  OSS (Apache-2.0): models, config, runtime, rules, verify, contract, explain, spec, e2e, govern, review (craft|board), ab, efficiency, infra, report\n  External Drivers (handover.v1 / optional Commercial): ledger, replay (riffty-orchestrator), rsi (riffty-cloud)"
+    after_help = "Secondary Modules (run `riffty <module> --help` for details):\n  OSS (Apache-2.0): prove, models, config, runtime, rules, verify, contract, explain, spec, e2e, govern, review (craft|board), ab, efficiency, infra, report\n  External Drivers (handover.v1 / optional Commercial): ledger, replay (riffty-orchestrator), rsi (riffty-cloud)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -133,9 +134,12 @@ enum Commands {
     /// Manage per-model API keys (`0600 ~/.riffty/secrets.json`), search ready models, and switch the active model
     #[command(hide = true)]
     Models(models_cmd::ModelsArgs),
-    /// Initialize per-command CLI defaults (`~/.riffty/cli.json` or `<repo>/.riffty/cli.json`)
+    /// Manage per-command CLI defaults (`~/.riffty/cli.yml` or `<repo>/.riffty/cli.yml`): `init`, `set`, `show`
     #[command(hide = true)]
     Config(models_cmd::ConfigArgs),
+    /// Unified end-to-end proof pipeline (rules validate/test -> 5-gate verify -> AB/BA -> attest -> FinOps efficiency)
+    #[command(hide = true)]
+    Prove(prove_cmd::ProveArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -295,8 +299,7 @@ impl From<RuleLangArg> for Language {
 enum RulesCommand {
     /// Validate one or more Refaster YAML files or directories for duplicate IDs and overlapping patterns
     Validate {
-        /// YAML rule files or directories to validate
-        #[arg(required = true)]
+        /// YAML rule files or directories to validate (defaults to `commands.riffty.rules.paths` in `cli.yml`)
         paths: Vec<PathBuf>,
         /// Fail closed on any duplicate rule ID, duplicate pattern, or conflicting replacement across all validated files
         #[arg(long)]
@@ -315,8 +318,7 @@ enum RulesCommand {
     },
     /// Run conflict validation, inline must_match/must_fix/must_not_match tests, and idempotency checks
     Test {
-        /// YAML rule files or directories to test
-        #[arg(required = true)]
+        /// YAML rule files or directories to test (defaults to `commands.riffty.rules.paths` in `cli.yml`)
         paths: Vec<PathBuf>,
     },
     /// Validate, test, and compile YAML rule packs into an indexed SQLite runtime DB (`riffty-rules.db`)
@@ -973,13 +975,29 @@ async fn main() -> ExitCode {
         Commands::Report(args) => liturgy_report::run_report(args),
         Commands::Models(args) => models_cmd::run_models(args),
         Commands::Config(args) => models_cmd::run_config(args),
+        Commands::Prove(args) => prove_cmd::run_prove(args),
         Commands::Verify(args) => verify_cmd::run_verify(args),
         Commands::Contract(args) => contract_cmd::run_contract(args),
         Commands::Rules(args) => match args.command {
             RulesCommand::Validate {
-                paths,
-                strict_unique,
-            } => match validate_yaml_paths(&paths) {
+                mut paths,
+                mut strict_unique,
+            } => {
+                let rcfg = models_cmd::load_cli_command_defaults("riffty.rules", None);
+                if paths.is_empty() {
+                    paths = models_cmd::cfg_path_list(&rcfg, "paths");
+                    if paths.is_empty() {
+                        paths = models_cmd::cfg_path_list(&rcfg, "rules");
+                    }
+                }
+                if !strict_unique && models_cmd::cfg_bool(&rcfg, "strict_unique").unwrap_or(false) {
+                    strict_unique = true;
+                }
+                if paths.is_empty() {
+                    eprintln!("riffty rules validate error: pass one or more YAML paths or set `rules.paths` in ~/.riffty/cli.yml");
+                    return ExitCode::from(2);
+                }
+                match validate_yaml_paths(&paths) {
                 Ok((count, issues)) => {
                     if issues.is_empty() {
                         if strict_unique {
@@ -1038,7 +1056,8 @@ async fn main() -> ExitCode {
                     eprintln!("riffty rules validate error: {err}");
                     ExitCode::from(2)
                 }
-            },
+            }
+            }
             RulesCommand::New {
                 slug,
                 lang,
@@ -1071,7 +1090,19 @@ async fn main() -> ExitCode {
                     }
                 }
             }
-            RulesCommand::Test { paths } => match test_yaml_paths(&paths) {
+            RulesCommand::Test { mut paths } => {
+                if paths.is_empty() {
+                    let rcfg = models_cmd::load_cli_command_defaults("riffty.rules", None);
+                    paths = models_cmd::cfg_path_list(&rcfg, "paths");
+                    if paths.is_empty() {
+                        paths = models_cmd::cfg_path_list(&rcfg, "rules");
+                    }
+                }
+                if paths.is_empty() {
+                    eprintln!("riffty rules test error: pass one or more YAML paths or set `rules.paths` in ~/.riffty/cli.yml");
+                    return ExitCode::from(2);
+                }
+                match test_yaml_paths(&paths) {
                 Ok(summary) => {
                     if summary.failures.is_empty() {
                         println!(
@@ -1096,7 +1127,8 @@ async fn main() -> ExitCode {
                     eprintln!("riffty rules test error: {err}");
                     ExitCode::from(2)
                 }
-            },
+            }
+            }
             RulesCommand::Compile { paths, out } => match compile_yaml_to_sqlite(&paths, &out) {
                 Ok(summary) => {
                     println!(
@@ -1156,11 +1188,19 @@ async fn main() -> ExitCode {
     }
 }
 
-fn run_check(args: CheckArgs) -> Result<bool, String> {
-    let effective_paths: Vec<PathBuf> = if args.paths.is_empty() {
-        vec![PathBuf::from(".")]
-    } else {
+fn run_check(mut args: CheckArgs) -> Result<bool, String> {
+    let pre_cli_cfg = models_cmd::load_cli_command_defaults("riffty.check", None);
+    let effective_paths: Vec<PathBuf> = if !args.paths.is_empty() {
         args.paths.clone()
+    } else {
+        let cfg_paths = models_cmd::cfg_path_list(&pre_cli_cfg, "paths");
+        if !cfg_paths.is_empty() {
+            cfg_paths
+        } else if let Some(repo) = models_cmd::cfg_path(&pre_cli_cfg, "repo") {
+            vec![repo]
+        } else {
+            vec![PathBuf::from(".")]
+        }
     };
     if args.test_metrics {
         return run_test_metrics_ast(&effective_paths);
@@ -1168,6 +1208,10 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
     let started_at = Instant::now();
     let resolved_ws = WorkspaceResolver::resolve(&effective_paths[0]);
     let workspace_root_dir: &Path = &resolved_ws.root;
+    let cli_cfg = models_cmd::load_cli_command_defaults("riffty.check", Some(workspace_root_dir));
+    if !args.offline && models_cmd::cfg_bool(&cli_cfg, "offline").unwrap_or(false) {
+        args.offline = true;
+    }
     let toml_cfg = RifftyTomlConfig::discover(workspace_root_dir)?;
     let effective_python_venv = args.python_venv.or_else(|| toml_cfg.python_venv.clone());
     let effective_rules: Vec<PathBuf> = if !args.rules.is_empty() {
@@ -1175,7 +1219,7 @@ fn run_check(args: CheckArgs) -> Result<bool, String> {
     } else if let Some(ref cfg_rules) = toml_cfg.rules {
         vec![cfg_rules.clone()]
     } else {
-        Vec::new()
+        models_cmd::cfg_path_list(&cli_cfg, "rules")
     };
     let effective_baseline: Option<PathBuf> = args
         .baseline

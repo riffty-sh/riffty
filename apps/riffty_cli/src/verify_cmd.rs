@@ -5,6 +5,10 @@ use std::process::ExitCode;
 use clap::{Args, ValueEnum};
 use riffty_verify::{PriorityTier, VerifyRequest, format_text_report, run_verification};
 
+use crate::models_cmd::{
+    cfg_bool, cfg_path, cfg_path_list, cfg_string, load_cli_command_defaults,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum VerifyFormat {
     Text,
@@ -70,16 +74,65 @@ pub struct VerifyArgs {
     pub output: Option<PathBuf>,
 }
 
-pub fn run_verify(args: VerifyArgs) -> ExitCode {
+pub fn run_verify(mut args: VerifyArgs) -> ExitCode {
+    let initial_repo = if args.repo != PathBuf::from(".") {
+        Some(args.repo.as_path())
+    } else {
+        None
+    };
+    let cfg = load_cli_command_defaults("riffty.verify", initial_repo);
+
+    if args.repo == PathBuf::from(".")
+        && let Some(r) = cfg_path(&cfg, "repo")
+    {
+        args.repo = r;
+    }
+    let cfg = load_cli_command_defaults("riffty.verify", Some(args.repo.as_path()));
+
     let mut combined_targets = Vec::with_capacity(args.targets.len() + args.paths.len());
     for t in args.targets.into_iter().chain(args.paths) {
         if !combined_targets.contains(&t) {
             combined_targets.push(t);
         }
     }
+    if combined_targets.is_empty() {
+        for t in cfg_path_list(&cfg, "targets")
+            .into_iter()
+            .chain(cfg_path_list(&cfg, "target"))
+        {
+            if !combined_targets.contains(&t) {
+                combined_targets.push(t);
+            }
+        }
+    }
+    if args.symbol.is_none() {
+        args.symbol = cfg_string(&cfg, "symbol");
+    }
+    if args.rule_id.is_none() {
+        args.rule_id = cfg_string(&cfg, "rule_id");
+    }
+    if args.rules.is_none() {
+        args.rules = cfg_path(&cfg, "rules");
+    }
+    if args.repro_cmd.is_none() {
+        args.repro_cmd = cfg_string(&cfg, "repro_cmd");
+    }
+    if args.upstream_test_cmd.is_none() {
+        args.upstream_test_cmd = cfg_string(&cfg, "upstream_test_cmd");
+    }
+    if !args.strict && cfg_bool(&cfg, "strict").unwrap_or(false) {
+        args.strict = true;
+    }
+    if !args.restore && cfg_bool(&cfg, "restore").unwrap_or(false) {
+        args.restore = true;
+    }
+    if args.output.is_none() {
+        args.output = cfg_path(&cfg, "output");
+    }
+
     if combined_targets.is_empty() && args.patch.is_none() {
         eprintln!(
-            "riffty verify error: at least one target path, --target, or --patch is required"
+            "riffty verify error: at least one target path, --target, or --patch is required (or set `verify.target` in ~/.riffty/cli.yml)"
         );
         return ExitCode::from(2);
     }
