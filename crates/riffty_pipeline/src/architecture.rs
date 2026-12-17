@@ -36,6 +36,7 @@ pub fn evaluate_workspace_architecture(
             Language::Python => extract_python_edges(wf, &mut all_edges),
             Language::JsTs => extract_jsts_edges(wf, &mut all_edges),
             Language::Java => extract_java_fallback_edges(wf, &mut all_edges),
+            Language::Rust => extract_rust_edges(wf, &mut all_edges),
         }
     }
 
@@ -289,6 +290,86 @@ fn extract_java_fallback_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>
             edge_kind: kind.to_string(),
             range,
         });
+    }
+}
+
+fn rust_module_from_rel_path(rel_path: &str) -> String {
+    let norm = rel_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string();
+    let stripped = norm
+        .strip_suffix("/mod.rs")
+        .or_else(|| norm.strip_suffix("/lib.rs"))
+        .or_else(|| norm.strip_suffix("/main.rs"))
+        .or_else(|| norm.strip_suffix(".rs"))
+        .unwrap_or(&norm);
+    stripped.replace('/', "::")
+}
+
+/// Extracts Rust `use ...;` and `extern crate ...;` dependency edges for `[rust.architecture]`.
+fn extract_rust_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>) {
+    let from_module = rust_module_from_rel_path(&wf.relative_path);
+    let mut offset = 0usize;
+    let mut in_block_comment = false;
+
+    for raw_line in wf.source.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        let leading = line.len() - trimmed.len();
+
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            offset += line_len;
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            offset += line_len;
+            continue;
+        }
+        if trimmed.starts_with("//") {
+            offset += line_len;
+            continue;
+        }
+
+        let after_vis = trimmed
+            .strip_prefix("pub(crate) ")
+            .or_else(|| trimmed.strip_prefix("pub(super) "))
+            .or_else(|| trimmed.strip_prefix("pub "))
+            .unwrap_or(trimmed);
+
+        if let Some(rest) = after_vis.strip_prefix("use ") {
+            let target_raw = rest
+                .split([';', '{'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches("::")
+                .split(" as ")
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !target_raw.is_empty() {
+                let start = (offset + leading) as u32;
+                let end = (offset + line.len()) as u32;
+                out.push(DependencyEdge {
+                    file_id: wf.file_id,
+                    language: Language::Rust,
+                    from_module: from_module.clone(),
+                    to_target: target_raw.to_string(),
+                    edge_kind: "use".to_string(),
+                    range: TextRange::new(start, end),
+                });
+            }
+        }
+        offset += line_len;
     }
 }
 

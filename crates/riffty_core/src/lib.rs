@@ -26,6 +26,8 @@ pub enum Language {
         alias = "typescript"
     )]
     JsTs,
+    #[serde(rename = "rust", alias = "rs")]
+    Rust,
 }
 
 impl Language {
@@ -37,6 +39,7 @@ impl Language {
             Language::Python => "python",
             Language::Java => "java",
             Language::JsTs => "jsts",
+            Language::Rust => "rust",
         }
     }
 
@@ -45,6 +48,7 @@ impl Language {
             "py" | "pyi" => Some(Language::Python),
             "java" => Some(Language::Java),
             "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(Language::JsTs),
+            "rs" => Some(Language::Rust),
             _ => None,
         }
     }
@@ -2243,7 +2247,8 @@ mod tests {
         }
         assert_eq!(Language::from_extension("py"), Some(Language::Python));
         assert_eq!(Language::from_extension("java"), Some(Language::Java));
-        assert_eq!(Language::from_extension("rs"), None);
+        assert_eq!(Language::from_extension("rs"), Some(Language::Rust));
+        assert_eq!(Language::from_extension("RS"), Some(Language::Rust));
         assert_eq!(Language::from_extension("json"), None);
     }
 }

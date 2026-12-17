@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ast_grep_core::Pattern;
-use ast_grep_language::{Java, JavaScript, LanguageExt, Python, Tsx, TypeScript};
+use ast_grep_language::{Java, JavaScript, LanguageExt, Python, Rust, Tsx, TypeScript};
 use riffty_core::{CapturedMetavar, PatternMatch, PatternMatcherPort, TextRange};
 
 /// Primary `PatternMatcherPort` adapter powered by `ast-grep-core` + `ast-grep-language::Python`.
@@ -16,6 +16,16 @@ pub struct AstGrepJavaAdapter;
 impl PatternMatcherPort for AstGrepJavaAdapter {
     fn find_matches(&self, source: &str, pattern: &str) -> Result<Vec<PatternMatch>, String> {
         find_matches_with_lang(Java, source, pattern)
+    }
+}
+
+/// `PatternMatcherPort` adapter for Rust powered by `ast-grep-core` + `ast-grep-language::Rust`.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct AstGrepRustAdapter;
+
+impl PatternMatcherPort for AstGrepRustAdapter {
+    fn find_matches(&self, source: &str, pattern: &str) -> Result<Vec<PatternMatch>, String> {
+        find_matches_with_lang(Rust, source, pattern)
     }
 }
 
@@ -286,6 +296,7 @@ pub fn count_test_integrity_ast(path: &Path, source: &str) -> TestIntegrityCount
         "ts" => count_jsts_ast(TypeScript, source),
         "tsx" | "jsx" => count_jsts_ast(Tsx, source),
         "js" | "mjs" | "cjs" => count_jsts_ast(JavaScript, source),
+        "rs" => count_rust_ast(source),
         _ => TestIntegrityCounts::default(),
     }
 }
@@ -386,6 +397,47 @@ fn count_java_ast(source: &str) -> TestIntegrityCounts {
                 counts.tests += 1;
             } else if simple == "Disabled" || simple == "Ignore" {
                 counts.skips += 1;
+            }
+        }
+    }
+    counts
+}
+
+fn count_rust_ast(source: &str) -> TestIntegrityCounts {
+    let grep = Rust.ast_grep(source);
+    let mut counts = TestIntegrityCounts::default();
+    for node in grep.root().dfs() {
+        let kind = node.kind();
+        if kind == "attribute_item" {
+            let text = node.text();
+            let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact == "#[test]"
+                || compact.ends_with("::test]")
+                || compact.contains("::test(")
+                || compact.starts_with("#[test(")
+                || compact == "#[rstest]"
+                || compact.starts_with("#[rstest(")
+            {
+                counts.tests += 1;
+            } else if compact == "#[ignore]" || compact.starts_with("#[ignore=") || compact.starts_with("#[ignore(") {
+                counts.skips += 1;
+            }
+        } else if kind == "macro_invocation"
+            && let Some(mac) = node.field("macro")
+        {
+            let name = mac.text();
+            let tail = name.rsplit("::").next().unwrap_or(name.as_ref());
+            if matches!(
+                tail,
+                "assert"
+                    | "assert_eq"
+                    | "assert_ne"
+                    | "debug_assert"
+                    | "debug_assert_eq"
+                    | "debug_assert_ne"
+                    | "assert_matches"
+            ) {
+                counts.assertions += 1;
             }
         }
     }
@@ -580,5 +632,41 @@ describe("parser", function () {
         let js_matches = js_adapter.find_matches(js_src, "$X !== NaN").unwrap();
         assert_eq!(js_matches.len(), 1);
         assert_eq!(js_matches[0].captures["X"].range.slice(js_src), Some("v"));
+    }
+
+    #[test]
+    fn rust_ast_grep_and_test_metrics_work_deterministically() {
+        let rs_src = r#"
+fn make_dir() {
+    // assert!(false);
+    let _msg = "assert_eq!(1, 2)";
+    let _p = std::env::temp_dir().join("fixed-dir");
+}
+
+#[test]
+fn real_test() {
+    assert!(true);
+    assert_eq!(1 + 1, 2);
+}
+
+#[tokio::test]
+#[ignore]
+async fn skipped_async_test() {
+    assert_ne!(1, 2);
+}
+"#;
+        let matches = AstGrepRustAdapter
+            .find_matches(rs_src, "std::env::temp_dir().join($NAME)")
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            matches[0].captures["NAME"].range.slice(rs_src),
+            Some("\"fixed-dir\"")
+        );
+
+        let counts = count_test_integrity_ast(Path::new("sample_test.rs"), rs_src);
+        assert_eq!(counts.tests, 2);
+        assert_eq!(counts.assertions, 3);
+        assert_eq!(counts.skips, 1);
     }
 }

@@ -5,15 +5,15 @@ pub use rule_store::{
     CompiledDbSummary, InlineFixCase, InlineRuleTests, PackRequires, RuleTestFailure,
     RuleTestSummary, SqliteQueryResult, WorkspaceManifest, compile_yaml_to_sqlite,
     detect_workspace_dependencies, discover_local_workspace_rule_files,
-    load_rules_from_sqlite_for_workspace, query_sqlite_for_workspace, scaffold_rule_yaml,
-    test_yaml_paths,
+    load_rules_from_sqlite_for_workspace, query_sqlite_for_workspace, rust_rules_from_query,
+    scaffold_rule_yaml, test_yaml_paths,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-use riffty_adapter_ast_grep::{AstGrepJavaAdapter, AstGrepJsTsAdapter};
+use riffty_adapter_ast_grep::{AstGrepJavaAdapter, AstGrepJsTsAdapter, AstGrepRustAdapter};
 use riffty_core::{
     AnalysisProvenance, AnalysisTier, AnalysisView, AnalyzePassRequest, AnalyzePassResponse,
     Applicability, CanonicalNode, CanonicalSyntaxTree, CanonicalType, CapturedMetavar, Diagnostic,
@@ -65,6 +65,12 @@ pub struct PackDefaults {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CompanionEditSpec {
+    pub pattern: String,
+    pub replace: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 struct RawRefasterRuleSpec {
     pub id: String,
     pub name: String,
@@ -80,6 +86,8 @@ struct RawRefasterRuleSpec {
     pub guards: Vec<RefasterGuard>,
     #[serde(default)]
     pub replace: Option<String>,
+    #[serde(default)]
+    pub companion_edits: Vec<CompanionEditSpec>,
     #[serde(default)]
     pub fix_title: Option<String>,
     #[serde(default)]
@@ -191,6 +199,8 @@ pub struct RefasterRuleSpec {
     pub reference_url: Option<String>,
     #[serde(default, alias = "lexical_strip")]
     pub strip_comments_and_strings: bool,
+    #[serde(default)]
+    pub companion_edits: Vec<CompanionEditSpec>,
     #[serde(default)]
     pub tests: InlineRuleTests,
 }
@@ -461,6 +471,7 @@ impl RefasterYamlRule {
                 checklist: Vec::new(),
                 reference_url: None,
                 strip_comments_and_strings: false,
+                companion_edits: Vec::new(),
                 tests: InlineRuleTests::default(),
             });
         }
@@ -491,6 +502,7 @@ impl RefasterYamlRule {
                     format!("import $$$BINDINGS from '{old_m}'"),
                     format!("import $$$BINDINGS from '{new_m}'"),
                 ),
+                Language::Rust => (format!("use {old_m};"), format!("use {new_m};")),
             };
             specs.push(RefasterRuleSpec {
                 id,
@@ -513,6 +525,7 @@ impl RefasterYamlRule {
                 checklist: Vec::new(),
                 reference_url: None,
                 strip_comments_and_strings: false,
+                companion_edits: Vec::new(),
                 tests: InlineRuleTests::default(),
             });
         }
@@ -540,6 +553,7 @@ impl RefasterYamlRule {
                 checklist: raw.checklist,
                 reference_url: raw.reference_url,
                 strip_comments_and_strings: raw.strip_comments_and_strings,
+                companion_edits: raw.companion_edits,
                 tests: raw.tests,
             });
         }
@@ -667,6 +681,24 @@ impl RefasterYamlRule {
         Ok(specs
             .into_iter()
             .filter(|spec| spec.language == Language::Java)
+            .map(Self::new)
+            .collect())
+    }
+
+    pub fn rust_rules_from_file(path: &Path) -> Result<Vec<Self>, String> {
+        let specs = Self::load_specs_from_file(path)?;
+        Ok(specs
+            .into_iter()
+            .filter(|spec| spec.language == Language::Rust)
+            .map(Self::new)
+            .collect())
+    }
+
+    pub fn rust_rules_from_str(yaml: &str) -> Result<Vec<Self>, String> {
+        let specs = Self::load_specs_from_str(yaml)?;
+        Ok(specs
+            .into_iter()
+            .filter(|spec| spec.language == Language::Rust)
             .map(Self::new)
             .collect())
     }
@@ -938,6 +970,122 @@ impl LanguageAnalyzerPort for JavaRefasterAnalyzer {
                 files_analyzed,
                 runtime_detail: Some(format!(
                     "tree-sitter-java refaster ({} custom YAML rule(s))",
+                    self.rules.len()
+                )),
+                degraded_reason: None,
+                remediation_hint: None,
+            },
+        })
+    }
+}
+
+/// Evaluates `language: rust` Refaster YAML rules against a single Rust source file
+/// using `AstGrepRustAdapter` (`tree-sitter-rust`).
+pub fn evaluate_rust_refaster_rules(
+    file_id: FileId,
+    relative_path: &str,
+    source: &str,
+    rules: &[RefasterYamlRule],
+) -> Vec<Diagnostic> {
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let oracle = NoOpTypeOracle;
+    let matcher = AstGrepRustAdapter;
+    let stored_root = StoredNode {
+        id: NodeId(0),
+        kind: NodeKind::Module,
+        range: TextRange::new(0, source.len() as u32),
+        parent: None,
+        children: Vec::new(),
+        meta: NodeMeta::None,
+    };
+    let root_node = CanonicalNode {
+        id: NodeId(0),
+        kind: NodeKind::Module,
+        range: TextRange::new(0, source.len() as u32),
+        parent: None,
+        raw_text: source,
+    };
+    let tree = CanonicalSyntaxTree::new(file_id, source.to_string(), vec![stored_root], Vec::new());
+    let view = AnalysisView {
+        file_id,
+        file_path: relative_path,
+        tree: &tree,
+        oracle: &oracle,
+        pattern_matcher: Some(&matcher),
+    };
+    let line_index = LineIndex::new(source);
+    let mut out = Vec::new();
+    for rule in rules {
+        if rule.language() != Language::Rust {
+            continue;
+        }
+        for d in rule.evaluate(&root_node, &view) {
+            let line = line_index.line_of(d.range.start);
+            let line_text = line_index.line_slice(source, line);
+            let prev_suppressed = if line > 1 {
+                is_jsts_line_suppressed(line_index.line_slice(source, line - 1), &d.rule_id)
+            } else {
+                false
+            };
+            if is_jsts_line_suppressed(line_text, &d.rule_id) || prev_suppressed {
+                continue;
+            }
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// `LanguageAnalyzerPort` executing custom `language: rust` Refaster YAML rule packs.
+pub struct RustRefasterAnalyzer {
+    pub rules: Vec<RefasterYamlRule>,
+}
+
+impl LanguageAnalyzerPort for RustRefasterAnalyzer {
+    fn language(&self) -> Language {
+        Language::Rust
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["rs"]
+    }
+
+    fn max_fixpoint_passes(&self) -> usize {
+        3
+    }
+
+    fn analyze_pass(&self, req: &AnalyzePassRequest<'_>) -> Result<AnalyzePassResponse, String> {
+        let mut diagnostics = Vec::new();
+        let mut files_analyzed = 0usize;
+        for wf in req.files {
+            if let Some(scopes) = req.scoped_ranges
+                && !scopes.contains_key(&wf.file_id)
+            {
+                continue;
+            }
+            files_analyzed += 1;
+            let mut diags = evaluate_rust_refaster_rules(
+                wf.file_id,
+                &wf.relative_path,
+                &wf.source,
+                &self.rules,
+            );
+            if let Some(scopes) = req.scoped_ranges {
+                let allowed = scopes.get(&wf.file_id).map(Vec::as_slice).unwrap_or(&[]);
+                diags.retain(|d| allowed.iter().any(|sp| sp.intersects(d.range)));
+            }
+            diagnostics.extend(diags);
+        }
+        Ok(AnalyzePassResponse {
+            diagnostics,
+            provenance: AnalysisProvenance {
+                language: Language::Rust,
+                tier: AnalysisTier::Tier1Syntactic,
+                files_analyzed,
+                runtime_detail: Some(format!(
+                    "tree-sitter-rust refaster ({} custom YAML rule(s))",
                     self.rules.len()
                 )),
                 degraded_reason: None,
@@ -1628,6 +1776,47 @@ fn query_fqname_on_or_callee(view: &AnalysisView<'_>, span: TextRange) -> Option
     view.oracle.resolve_fqname(view.file_id, callee_range)
 }
 
+fn min_subsequent_line_indent(s: &str) -> Option<usize> {
+    s.split('\n')
+        .skip(1)
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start_matches([' ', '\t']).len())
+        .min()
+}
+
+/// Auto-reindents multi-line Refaster replacement templates to match the matched
+/// site's leading indentation whenever `indent` is non-empty, the template does not
+/// manage indentation manually via `$INDENT`, and the template is not already
+/// pre-indented relative to `pattern` (backward compatibility with legacy rules).
+fn reindent_multiline_replacement(
+    rendered: &str,
+    template: &str,
+    pattern: &str,
+    indent: &str,
+) -> String {
+    if indent.is_empty() || !rendered.contains('\n') || template.contains("$INDENT") {
+        return rendered.to_string();
+    }
+    if let (Some(pat_min), Some(rep_min)) = (
+        min_subsequent_line_indent(pattern),
+        min_subsequent_line_indent(template),
+    ) && rep_min >= pat_min + indent.len()
+    {
+        return rendered.to_string();
+    }
+    let mut out = String::with_capacity(rendered.len() + indent.len() * 8);
+    for (idx, line) in rendered.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+            if !line.trim().is_empty() {
+                out.push_str(indent);
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// Enforces `R05` (Purity-Guarded Metavariable Duplication):
 /// If any captured metavariable (`$VAR` or `$$$ARGS`) is referenced 2 or more times in `template`,
 /// its `expression_purity` MUST equal `Purity::Pure`; otherwise no `Fix` is emitted so impure
@@ -1655,24 +1844,84 @@ fn build_purity_guarded_fix(
     }
 
     let indent = view.tree.line_indent_at(m.range.start);
-    let rendered = interpolate_replacement(
+    let raw_rendered = interpolate_replacement(
         template,
         &m.captures,
         &view.tree.source,
         indent,
         &walrus_vars,
     );
+    let rendered = reindent_multiline_replacement(&raw_rendered, template, &spec.pattern, indent);
     let title = spec
         .fix_title
         .clone()
         .unwrap_or_else(|| format!("Apply Refaster rewrite `{}`", spec.id));
 
+    let mut edits = vec![Edit {
+        range: m.range,
+        replacement: rendered,
+    }];
+
+    // Multi-Span Class Recipes: emit coordinated non-overlapping companion edits in the same Fix.
+    if !spec.companion_edits.is_empty()
+        && let Some(matcher) = view.pattern_matcher
+    {
+        let empty_walrus = std::collections::HashSet::new();
+        for comp in &spec.companion_edits {
+            let mut comp_matches = matcher
+                .find_matches(&comp.pattern, &view.tree.source)
+                .unwrap_or_default();
+            // Fallback for class-member declarations (e.g. TS `#buffer: Uint8Array;`)
+            // that are not valid standalone top-level statements in tree-sitter.
+            if comp_matches.is_empty() && !comp.pattern.contains('$') && !comp.pattern.is_empty() {
+                let mut search_from = 0usize;
+                while let Some(rel) = view.tree.source[search_from..].find(&comp.pattern) {
+                    let start = search_from + rel;
+                    let end = start + comp.pattern.len();
+                    comp_matches.push(PatternMatch {
+                        range: TextRange::new(start as u32, end as u32),
+                        captures: HashMap::new(),
+                    });
+                    search_from = end;
+                }
+            }
+            for cm in comp_matches {
+                let overlaps = edits
+                    .iter()
+                    .any(|e| cm.range.start < e.range.end && e.range.start < cm.range.end);
+                if overlaps {
+                    continue;
+                }
+                let mut merged_captures = m.captures.clone();
+                for (k, v) in cm.captures {
+                    merged_captures.insert(k, v);
+                }
+                let comp_indent = view.tree.line_indent_at(cm.range.start);
+                let comp_raw = interpolate_replacement(
+                    &comp.replace,
+                    &merged_captures,
+                    &view.tree.source,
+                    comp_indent,
+                    &empty_walrus,
+                );
+                let comp_rendered = reindent_multiline_replacement(
+                    &comp_raw,
+                    &comp.replace,
+                    &comp.pattern,
+                    comp_indent,
+                );
+                edits.push(Edit {
+                    range: cm.range,
+                    replacement: comp_rendered,
+                });
+            }
+        }
+        edits.sort_by_key(|e| (e.range.start, e.range.end));
+    }
+
     Some(Fix {
         title,
-        edits: vec![Edit {
-            range: m.range,
-            replacement: rendered,
-        }],
+        edits,
         required_imports: spec.imports.clone(),
         applicability: spec.applicability.into(),
     })
@@ -2883,6 +3132,125 @@ rules:
             &[java_rule],
         );
         assert_eq!(java_diags.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiline_replacement_preserves_python_block_indentation() {
+        let yaml = r#"
+rules:
+  - id: PY-INDENT-TEST
+    name: py-indent-test
+    language: python
+    severity: warning
+    message: "Replace quadratic loop"
+    pattern: |
+      for chunk in $SRC:
+          data += chunk
+    replace: |
+      chunks = []
+      for chunk in $SRC:
+          chunks.append(chunk)
+      data = b"".join(chunks)
+"#;
+        let dir = std::env::temp_dir().join(format!(
+            "riffty_indent_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml_path = dir.join("indent.yml");
+        std::fs::write(&yaml_path, yaml).unwrap();
+
+        let specs = RefasterYamlRule::load_specs_from_file(&yaml_path).unwrap();
+        let rule = RefasterYamlRule::new(specs[0].clone());
+
+        let src = "class Stream:\n    def read(self, items):\n        data = b\"\"\n        for chunk in items:\n            data += chunk\n        return data\n";
+        let stored_root = StoredNode {
+            id: NodeId(0),
+            kind: NodeKind::Module,
+            range: TextRange::new(0, src.len() as u32),
+            parent: None,
+            children: Vec::new(),
+            meta: NodeMeta::None,
+        };
+        let root_node = CanonicalNode {
+            id: NodeId(0),
+            kind: NodeKind::Module,
+            range: TextRange::new(0, src.len() as u32),
+            parent: None,
+            raw_text: src,
+        };
+        let tree = CanonicalSyntaxTree::new(FileId(1), src.to_string(), vec![stored_root], Vec::new());
+        let matcher = riffty_adapter_ast_grep::AstGrepAdapter;
+        let oracle = NoOpTypeOracle;
+        let view = AnalysisView {
+            file_id: FileId(1),
+            file_path: "stream.py",
+            tree: &tree,
+            oracle: &oracle,
+            pattern_matcher: Some(&matcher),
+        };
+        let diags = rule.evaluate(&root_node, &view);
+        assert_eq!(diags.len(), 1);
+        let fix = diags[0].fix.as_ref().expect("expected fix");
+        let rep = &fix.edits[0].replacement;
+        assert!(
+            rep.contains("chunks = []\n        for chunk in items:\n            chunks.append(chunk)\n        data = b\"\".join(chunks)"),
+            "expected 8-space preserved indentation, got:\n{rep}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn companion_edits_emit_coordinated_multispan_class_recipe() {
+        let yaml = r#"
+rules:
+  - id: TS-MULTISPAN-DECODER
+    name: ts-multispan-decoder
+    language: jsts
+    severity: warning
+    message: "Refactor LineDecoder buffer field and decode() together"
+    pattern: "this.buffer = concatBytes([this.buffer, $CHUNK]);"
+    replace: "this.chunks.push($CHUNK);"
+    companion_edits:
+      - pattern: "buffer: Uint8Array;"
+        replace: "chunks: Uint8Array[];"
+"#;
+        let dir = std::env::temp_dir().join(format!(
+            "riffty_companion_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml_path = dir.join("multispan.yml");
+        std::fs::write(&yaml_path, yaml).unwrap();
+
+        let specs = RefasterYamlRule::load_specs_from_file(&yaml_path).unwrap();
+        let rule = RefasterYamlRule::new(specs[0].clone());
+
+        let src = "class LineDecoder {\n  buffer: Uint8Array;\n  decode(chunk: Uint8Array) {\n    this.buffer = concatBytes([this.buffer, chunk]);\n  }\n}\n";
+        let diags = evaluate_jsts_refaster_rules(
+            FileId(1),
+            Path::new("decoder.ts"),
+            "decoder.ts",
+            src,
+            &[rule],
+        );
+        assert_eq!(diags.len(), 1);
+        let fix = diags[0].fix.as_ref().expect("expected multi-span fix");
+        assert_eq!(fix.edits.len(), 2, "expected primary + companion edit");
+        assert_eq!(fix.edits[0].replacement, "chunks: Uint8Array[];");
+        assert_eq!(fix.edits[1].replacement, "this.chunks.push(chunk);");
+        assert!(fix.edits[0].range.end <= fix.edits[1].range.start);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

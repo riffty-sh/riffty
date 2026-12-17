@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use riffty_adapter_ast_grep::{AstGrepAdapter, AstGrepJavaAdapter, AstGrepJsTsAdapter};
+use riffty_adapter_ast_grep::{
+    AstGrepAdapter, AstGrepJavaAdapter, AstGrepJsTsAdapter, AstGrepRustAdapter,
+};
 use riffty_core::{Language, PatternMatcherPort, RulePlugin};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -22,11 +24,16 @@ pub struct PackRequires {
     pub npm: Vec<String>,
     #[serde(default)]
     pub pypi: Vec<String>,
+    #[serde(default)]
+    pub cargo: Vec<String>,
 }
 
 impl PackRequires {
     pub fn is_empty(&self) -> bool {
-        self.maven.is_empty() && self.npm.is_empty() && self.pypi.is_empty()
+        self.maven.is_empty()
+            && self.npm.is_empty()
+            && self.pypi.is_empty()
+            && self.cargo.is_empty()
     }
 }
 
@@ -65,6 +72,7 @@ pub struct WorkspaceManifest {
     pub maven_deps: BTreeSet<String>,
     pub npm_deps: BTreeSet<String>,
     pub pypi_deps: BTreeSet<String>,
+    pub cargo_deps: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +196,32 @@ rules:
         - 'const copy = structuredClone(payload);'
 "#
         ),
+        Language::Rust => format!(
+            r#"pack: {clean_slug}
+requires:
+  cargo:
+    - "*"
+
+rules:
+  - id: {rule_id}
+    language: rust
+    name: {clean_slug}
+    severity: warning
+    applicability: safe
+    message: "Avoid predictable std::env::temp_dir().join(...) paths; use tempfile::tempdir()."
+    pattern: 'std::env::temp_dir().join($NAME)'
+    replace: 'tempfile::tempdir()'
+    fix_title: "Use tempfile::tempdir()"
+    tests:
+      must_match:
+        - 'let d = std::env::temp_dir().join("app-tmp");'
+      must_fix:
+        - input: 'let d = std::env::temp_dir().join("app-tmp");'
+          expected: 'let d = tempfile::tempdir();'
+      must_not_match:
+        - 'let d = tempfile::tempdir();'
+"#
+        ),
     }
 }
 
@@ -229,9 +263,42 @@ pub fn detect_workspace_dependencies(workspace_root: &Path) -> WorkspaceManifest
         {
             parse_pyproject_deps(&content, &mut manifest.pypi_deps);
         }
+        let cargo_toml = dir.join("Cargo.toml");
+        if cargo_toml.is_file()
+            && let Ok(content) = fs::read_to_string(&cargo_toml)
+        {
+            parse_cargo_toml_deps(&content, &mut manifest.cargo_deps);
+        }
     }
 
     manifest
+}
+
+fn parse_cargo_toml_deps(toml_src: &str, out: &mut BTreeSet<String>) {
+    let mut in_deps = false;
+    for raw_line in toml_src.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line.trim_matches(|c| c == '[' || c == ']').trim();
+            in_deps = matches!(
+                section,
+                "dependencies"
+                    | "dev-dependencies"
+                    | "build-dependencies"
+                    | "workspace.dependencies"
+            ) || section.ends_with(".dependencies");
+            continue;
+        }
+        if in_deps && let Some((key, _)) = line.split_once('=') {
+            let dep = key.trim().trim_matches('"').trim_matches('\'');
+            if !dep.is_empty() {
+                out.insert(dep.to_ascii_lowercase());
+            }
+        }
+    }
 }
 
 fn parse_maven_pom_deps(xml: &str, out: &mut BTreeSet<String>) {
@@ -362,6 +429,9 @@ fn match_pattern_for_lang(
             .find_matches(source, pattern)
             .unwrap_or_default(),
         Language::JsTs => AstGrepJsTsAdapter::for_path(Path::new("sample.ts"))
+            .find_matches(source, pattern)
+            .unwrap_or_default(),
+        Language::Rust => AstGrepRustAdapter
             .find_matches(source, pattern)
             .unwrap_or_default(),
     }
@@ -633,6 +703,15 @@ pub fn compile_yaml_to_sqlite(
             .map_err(|e| format!("SQLite insert pypi dep failed: {e}"))?;
             dep_count += 1;
         }
+        for dep in &meta.requires.cargo {
+            let pkg = dep.split_whitespace().next().unwrap_or(dep).trim();
+            conn.execute(
+                "INSERT INTO pack_dependencies (pack_id, ecosystem, package_name) VALUES (?1, 'cargo', ?2)",
+                params![pack_id, pkg.to_ascii_lowercase()],
+            )
+            .map_err(|e| format!("SQLite insert cargo dep failed: {e}"))?;
+            dep_count += 1;
+        }
 
         for spec in &specs {
             let spec_json = serde_json::to_string(spec)
@@ -754,6 +833,13 @@ pub fn query_sqlite_for_workspace(
                     manifest.pypi_deps.iter().any(|d| dep_matches(d, pkg))
                 }
             }
+            "cargo" => {
+                if pkg == "*" {
+                    !manifest.cargo_deps.is_empty()
+                } else {
+                    manifest.cargo_deps.iter().any(|d| dep_matches(d, pkg))
+                }
+            }
             _ => false,
         });
         if matches {
@@ -813,9 +899,21 @@ pub fn load_rules_from_sqlite_for_workspace(
             Language::Python => py_rules.push(Box::new(RefasterYamlRule::new(spec.clone()))),
             Language::JsTs => jsts_rules.push(RefasterYamlRule::new(spec.clone())),
             Language::Java => java_rules.push(RefasterYamlRule::new(spec.clone())),
+            Language::Rust => {}
         }
     }
     Ok((py_rules, jsts_rules, java_rules, query))
+}
+
+/// Extracts `Language::Rust` Refaster rules from an already-queried SQLite result.
+pub fn rust_rules_from_query(query: &SqliteQueryResult) -> Vec<RefasterYamlRule> {
+    query
+        .activated_rules
+        .iter()
+        .filter(|spec| spec.language == Language::Rust)
+        .cloned()
+        .map(RefasterYamlRule::new)
+        .collect()
 }
 
 /// Auto-discovers local `.riffty/rules/*.yml` files in a workspace root.
@@ -843,6 +941,7 @@ fn lang_str(lang: Language) -> &'static str {
         Language::Python => "python",
         Language::Java => "java",
         Language::JsTs => "jsts",
+        Language::Rust => "rust",
     }
 }
 
@@ -980,6 +1079,45 @@ rules:
         assert_eq!(q_npm.matched_packs, vec!["npm-openai".to_string()]);
         assert_eq!(q_npm.activated_rules.len(), 1);
         assert_eq!(q_npm.activated_rules[0].id, "JSTS-OPENAI-TEST-001");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rust_scaffold_inline_tests_and_cargo_sqlite_activation_work() {
+        let root = std::env::temp_dir().join(format!("riffty_rs_store_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let rules_dir = root.join("rules");
+        fs::create_dir_all(&rules_dir).unwrap();
+
+        let yaml = scaffold_rule_yaml("tmp-guard", Language::Rust);
+        fs::write(rules_dir.join("rust_tmp.yml"), &yaml).unwrap();
+
+        let summary = test_yaml_paths(&[rules_dir.clone()]).unwrap();
+        assert!(
+            summary.failures.is_empty(),
+            "Rust scaffold inline tests failed: {:?}",
+            summary.failures
+        );
+        assert_eq!(summary.rules_checked, 1);
+
+        let db_path = root.join("rust-rules.db");
+        let compiled = compile_yaml_to_sqlite(&[rules_dir], &db_path).unwrap();
+        assert_eq!(compiled.packs, 1);
+        assert_eq!(compiled.rules, 1);
+
+        let cargo_ws = root.join("cargo_app");
+        fs::create_dir_all(&cargo_ws).unwrap();
+        fs::write(
+            cargo_ws.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1\"\n",
+        )
+        .unwrap();
+
+        let q = query_sqlite_for_workspace(&db_path, &cargo_ws).unwrap();
+        assert_eq!(q.matched_packs, vec!["tmp-guard".to_string()]);
+        let rust_rules = rust_rules_from_query(&q);
+        assert_eq!(rust_rules.len(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }

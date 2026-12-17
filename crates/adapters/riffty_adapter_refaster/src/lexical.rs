@@ -8,11 +8,13 @@ use riffty_core::Language;
 /// - Python: `# ...`, `'''...'''`, `"""..."""`, `'...'`, `"..."`
 /// - JS/TS: `// ...`, `/* ... */`, `'...'`, `"..."`, `` `...` ``
 /// - Java: `// ...`, `/* ... */`, `"""..."""` (text blocks), `'...'`, `"..."`
+/// - Rust: `// ...`, nested `/* ... */`, `r#"..."#`, `b"..."`, `br#"..."#`, `c"..."`, `cr#"..."#`, `"..."`, `'x'` (preserving lifetimes `'a`)
 pub fn strip_comments_and_strings(source: &str, language: Language) -> String {
     match language {
         Language::Python => strip_python(source),
         Language::JsTs => strip_c_like(source, true, false),
         Language::Java => strip_c_like(source, false, true),
+        Language::Rust => strip_rust(source),
     }
 }
 
@@ -207,6 +209,238 @@ fn strip_c_like(source: &str, allow_backticks: bool, allow_text_blocks: bool) ->
     out
 }
 
+/// Strips Rust comments (including nested `/* /* */ */`), normal/byte/C/raw strings
+/// (`"..."`, `b"..."`, `c"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`), and char literals
+/// (`'a'`, `'\n'`, `b'x'`) while preserving Rust lifetimes (`'a`, `'static`) and newlines.
+fn strip_rust(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Line comment: // ...
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                let (_, len) = next_char(source, i);
+                out.push(' ');
+                i += len;
+            }
+            continue;
+        }
+
+        // Nested block comment: /* ... /* ... */ ... */
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            out.push_str("  ");
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                } else {
+                    let (_, len) = next_char(source, i);
+                    out.push(' ');
+                    i += len;
+                }
+            }
+            continue;
+        }
+
+        // Raw string: r#"..."#, br#"..."#, cr#"..."#
+        let raw_prefix_len = if bytes[i] == b'r' {
+            Some(1)
+        } else if i + 1 < bytes.len()
+            && (bytes[i] == b'b' || bytes[i] == b'c')
+            && bytes[i + 1] == b'r'
+        {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(plen) = raw_prefix_len {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                let mut j = i + plen;
+                let mut hashes = 0usize;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    // Consume prefix + hashes + opening quote
+                    for _ in i..=j {
+                        out.push(' ');
+                    }
+                    i = j + 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'"' {
+                            let mut k = i + 1;
+                            let mut matched = 0usize;
+                            while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                                matched += 1;
+                                k += 1;
+                            }
+                            if matched == hashes {
+                                for _ in i..k {
+                                    out.push(' ');
+                                }
+                                i = k;
+                                break;
+                            }
+                            out.push(' ');
+                            i += 1;
+                        } else if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                            out.push(bytes[i] as char);
+                            i += 1;
+                        } else {
+                            let (_, len) = next_char(source, i);
+                            out.push(' ');
+                            i += len;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Byte or C string: b"..." or c"..."
+        if i + 1 < bytes.len()
+            && (bytes[i] == b'b' || bytes[i] == b'c')
+            && bytes[i + 1] == b'"'
+            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            out.push(' ');
+            i = strip_rust_double_quoted(source, i + 1, &mut out);
+            continue;
+        }
+
+        // Normal double-quoted string (may span multiple lines in Rust)
+        if bytes[i] == b'"' {
+            i = strip_rust_double_quoted(source, i, &mut out);
+            continue;
+        }
+
+        // Byte char literal: b'x' or b'\n'
+        if i + 1 < bytes.len()
+            && bytes[i] == b'b'
+            && bytes[i + 1] == b'\''
+            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && let Some(end) = rust_char_literal_end(source, i + 1)
+        {
+            for _ in i..end {
+                out.push(' ');
+            }
+            i = end;
+            continue;
+        }
+
+        // Char literal: 'x', '\n', '\x7f', '\u{1F600}' — preserve lifetimes like 'a / 'static
+        if bytes[i] == b'\''
+            && let Some(end) = rust_char_literal_end(source, i)
+        {
+            for _ in i..end {
+                out.push(' ');
+            }
+            i = end;
+            continue;
+        }
+
+        let (ch, len) = next_char(source, i);
+        out.push(ch);
+        i += len;
+    }
+
+    out
+}
+
+fn strip_rust_double_quoted(source: &str, mut i: usize, out: &mut String) -> usize {
+    let bytes = source.as_bytes();
+    out.push(' ');
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            out.push(' ');
+            i += 1;
+            if i < bytes.len() {
+                if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                } else {
+                    let (_, len) = next_char(source, i);
+                    out.push(' ');
+                    i += len;
+                }
+            }
+        } else if bytes[i] == b'"' {
+            out.push(' ');
+            i += 1;
+            break;
+        } else if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            out.push(bytes[i] as char);
+            i += 1;
+        } else {
+            let (_, len) = next_char(source, i);
+            out.push(' ');
+            i += len;
+        }
+    }
+    i
+}
+
+/// If `source[start..]` begins a valid Rust char literal (`'a'`, `'\n'`, `'\x41'`, `'\u{...}'`),
+/// returns the byte index immediately after the closing `'`. Returns `None` for lifetimes (`'a`).
+fn rust_char_literal_end(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if start + 2 >= bytes.len() || bytes[start] != b'\'' {
+        return None;
+    }
+    let mut idx = start + 1;
+    if bytes[idx] == b'\\' {
+        idx += 1;
+        if idx >= bytes.len() {
+            return None;
+        }
+        match bytes[idx] {
+            b'u' if idx + 1 < bytes.len() && bytes[idx + 1] == b'{' => {
+                idx += 2;
+                while idx < bytes.len() && bytes[idx] != b'}' && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+                if idx >= bytes.len() || bytes[idx] != b'}' {
+                    return None;
+                }
+                idx += 1;
+            }
+            b'x' => {
+                idx += 3;
+            }
+            _ => {
+                let (_, len) = next_char(source, idx);
+                idx += len;
+            }
+        }
+    } else if bytes[idx] == b'\'' || bytes[idx] == b'\n' || bytes[idx] == b'\r' {
+        return None;
+    } else {
+        let (_, len) = next_char(source, idx);
+        idx += len;
+    }
+    if idx < bytes.len() && bytes[idx] == b'\'' {
+        Some(idx + 1)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +514,28 @@ int real = file.getSize();
         assert!(!stripped.contains("MAX_BYTES"));
         assert!(!stripped.contains("max_body_size"));
         assert!(stripped.contains("int real = file.getSize();"));
+    }
+
+    #[test]
+    fn rust_strips_nested_comments_raw_byte_c_strings_and_preserves_lifetimes() {
+        let src = r###"// secret_token
+/* outer /* nested secret_token */ still outer */
+fn keep<'a, 'static>(x: &'a str) -> &'a str {
+    let a = "secret_token";
+    let b = r#"raw "secret_token" literal"#;
+    let c = br##"byte #raw secret_token"##;
+    let d = c"c_string secret_token";
+    let e = cr#"c_raw secret_token"#;
+    let ch = 'x';
+    let esc = '\n';
+    x
+}
+"###;
+        let stripped = strip_comments_and_strings(src, Language::Rust);
+        assert_eq!(stripped.lines().count(), src.lines().count());
+        assert!(!stripped.contains("secret_token"));
+        assert!(!stripped.contains("c_string"));
+        assert!(!stripped.contains("'x'"));
+        assert!(stripped.contains("fn keep<'a, 'static>(x: &'a str) -> &'a str"));
     }
 }
