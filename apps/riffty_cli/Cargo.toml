@@ -15,6 +15,7 @@ riffty_adapter_fs.workspace = true
 riffty_adapter_infra.workspace = true
 riffty_adapter_java_fast.workspace = true
 riffty_adapter_jsts_fast.workspace = true
+riffty_adapter_rust_fast.workspace = true
 riffty_adapter_tsrs.workspace = true
 riffty_adapter_plugin.workspace = true
 riffty_adapter_refaster.workspace = true

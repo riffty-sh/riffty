@@ -3,6 +3,7 @@ use std::process::Command;
 
 use riffty_adapter_fs::WorkspaceResolver;
 use riffty_adapter_java_fast::{RuleDoc, java_fast_rule_catalog};
+use riffty_adapter_rust_fast::rust_fast_rule_catalog;
 use riffty_adapter_jsts_fast::jsts_fast_rule_catalog;
 use riffty_adapter_plugin::{discover_java_sidecar_bundle, verify_jar_sha256};
 use riffty_adapter_tsrs::jsts_tier2_rule_catalog;
@@ -103,6 +104,20 @@ fn all_rule_docs() -> Vec<RuleDoc> {
             reference_url: d.reference_url,
         });
     }
+    for d in rust_fast_rule_catalog() {
+        docs.push(RuleDoc {
+            id: d.id,
+            name: d.name,
+            language: d.language,
+            severity: d.severity,
+            default_applicability: d.default_applicability,
+            summary: d.summary,
+            rationale: d.rationale,
+            bad_example: d.bad_example,
+            good_example: d.good_example,
+            reference_url: d.reference_url,
+        });
+    }
     docs
 }
 
@@ -183,6 +198,8 @@ pub struct DoctorReport {
     pub system_java: String,
     pub system_javac: String,
     pub jsts: JsTsDoctorInfo,
+    pub rust_tier1: String,
+    pub system_rustc: String,
     pub mcp_server: String,
 }
 
@@ -253,6 +270,7 @@ pub fn build_doctor_report(target_path: &Path) -> DoctorReport {
 
     let java_version = detect_command_first_line("java", &["-version"]);
     let javac_version = detect_command_first_line("javac", &["-version"]);
+    let rustc_version = detect_command_first_line("rustc", &["--version"]);
 
     let tier2_status = match discover_java_sidecar_bundle() {
         Some(bundle) => match verify_jar_sha256(&bundle.runner_jar, &bundle.expected_sha256) {
@@ -308,6 +326,12 @@ pub fn build_doctor_report(target_path: &Path) -> DoctorReport {
                 jsts_tier2_rule_catalog().len()
             ),
         },
+        rust_tier1: format!(
+            "Active — tree-sitter-rust (in-process, zero-rustc, {} built-in rules + Refaster YAML)",
+            rust_fast_rule_catalog().len()
+        ),
+        system_rustc: rustc_version
+            .unwrap_or_else(|| "not found on PATH (not required for Tier 1)".to_string()),
         mcp_server:
             "Hardened (workspace containment + git ref validation + atomic patch + zero-Node.js)"
                 .to_string(),
@@ -349,7 +373,146 @@ pub fn run_doctor(target_path: &Path, json_output: bool) -> Result<(), String> {
             "absent"
         }
     );
+    println!("Rust Tier 1:      {}", report.rust_tier1);
+    println!("System rustc:     {}", report.system_rustc);
     println!("MCP server:       {}", report.mcp_server);
+    Ok(())
+}
+
+const RIFFTY_AI_SNIPPET_MARKER: &str = "<!-- riffty:ai-start -->";
+const RIFFTY_AI_SNIPPET: &str = r#"<!-- riffty:ai-start -->
+## Riffty Deterministic Verification & Remediation
+
+This repository uses [`riffty`](https://github.com/riffty-sh/riffty) as a fail-closed verification and surgical remediation engine for Python, JS/TS, and Java.
+
+1. **Diagnose first (read-only):** Run `riffty doctor` (or MCP `riffty_doctor`) and `riffty check --fix --dry-run --summary .` (or MCP `riffty_check`) before manually editing code.
+2. **Deterministic before generative:** Run `riffty check --fix <path>` in the terminal to apply all provably `Safe` byte-offset fixes automatically. Only use the AI to fix `ManualOnly` diagnostics or complex logic bugs.
+3. **Gate every edit:** After editing Python, JS/TS, or Java files, call MCP `riffty_review_changes` (or run `riffty check <path>`) to catch regressions deterministically.
+4. **Prove bug fixes:** When fixing a reproducible bug, verify `FAIL -> fix -> PASS` with `riffty verify` and the repository test suite.
+<!-- riffty:ai-end -->
+"#;
+
+/// Initializes repository-level AI agent configuration for `riffty`:
+/// - Creates or merges `.mcp.json` with the `riffty mcp` stdio server entry (without clobbering existing servers).
+/// - Creates `AGENTS.md` (or appends a delimited `riffty` section if `AGENTS.md` already exists).
+/// - If `CLAUDE.md` already exists, appends the same delimited section there too.
+pub fn run_init_ai(target_dir: &Path, force: bool) -> Result<Vec<String>, String> {
+    if !target_dir.exists() {
+        return Err(format!(
+            "target directory `{}` does not exist",
+            target_dir.display()
+        ));
+    }
+    let dir = if target_dir.is_file() {
+        target_dir.parent().unwrap_or(target_dir)
+    } else {
+        target_dir
+    };
+
+    let mut actions = Vec::new();
+
+    // 1. `.mcp.json` (merge-safe)
+    let mcp_path = dir.join(".mcp.json");
+    let riffty_entry = serde_json::json!({
+        "command": "riffty",
+        "args": ["mcp"]
+    });
+    if mcp_path.is_file() && !force {
+        let raw = std::fs::read_to_string(&mcp_path)
+            .map_err(|e| format!("failed to read `{}`: {e}", mcp_path.display()))?;
+        let mut root_val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "existing `{}` is not valid JSON ({e}); re-run with `--force` to overwrite",
+                mcp_path.display()
+            )
+        })?;
+        let obj = root_val.as_object_mut().ok_or_else(|| {
+            format!(
+                "existing `{}` root must be a JSON object",
+                mcp_path.display()
+            )
+        })?;
+        let servers = obj
+            .entry("mcpServers")
+            .or_insert_with(|| serde_json::json!({}));
+        let servers_obj = servers.as_object_mut().ok_or_else(|| {
+            format!(
+                "`mcpServers` in `{}` must be a JSON object",
+                mcp_path.display()
+            )
+        })?;
+        if servers_obj.contains_key("riffty") {
+            actions.push(format!(
+                "unchanged {} (`mcpServers.riffty` already configured)",
+                mcp_path.display()
+            ));
+        } else {
+            servers_obj.insert("riffty".to_string(), riffty_entry);
+            let formatted = serde_json::to_string_pretty(&root_val)
+                .map_err(|e| format!("failed to serialize `.mcp.json`: {e}"))?;
+            std::fs::write(&mcp_path, format!("{formatted}\n"))
+                .map_err(|e| format!("failed to write `{}`: {e}", mcp_path.display()))?;
+            actions.push(format!(
+                "updated {} (added `mcpServers.riffty`)",
+                mcp_path.display()
+            ));
+        }
+    } else {
+        let doc = serde_json::json!({
+            "mcpServers": {
+                "riffty": riffty_entry
+            }
+        });
+        let formatted = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("failed to serialize `.mcp.json`: {e}"))?;
+        std::fs::write(&mcp_path, format!("{formatted}\n"))
+            .map_err(|e| format!("failed to write `{}`: {e}", mcp_path.display()))?;
+        actions.push(format!("wrote {}", mcp_path.display()));
+    }
+
+    // 2. `AGENTS.md` (create or append idempotently)
+    let agents_path = dir.join("AGENTS.md");
+    upsert_ai_snippet(&agents_path, true, &mut actions)?;
+
+    // 3. `CLAUDE.md` (append idempotently only if already present)
+    let claude_path = dir.join("CLAUDE.md");
+    upsert_ai_snippet(&claude_path, false, &mut actions)?;
+
+    Ok(actions)
+}
+
+fn upsert_ai_snippet(
+    path: &Path,
+    create_if_missing: bool,
+    actions: &mut Vec<String>,
+) -> Result<(), String> {
+    if path.is_file() {
+        let existing = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        if existing.contains(RIFFTY_AI_SNIPPET_MARKER) {
+            actions.push(format!(
+                "unchanged {} (riffty AI section already present)",
+                path.display()
+            ));
+            return Ok(());
+        }
+        let separator = if existing.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let updated = format!("{existing}{separator}{RIFFTY_AI_SNIPPET}");
+        std::fs::write(path, updated)
+            .map_err(|e| format!("failed to update `{}`: {e}", path.display()))?;
+        actions.push(format!(
+            "updated {} (appended riffty AI section)",
+            path.display()
+        ));
+    } else if create_if_missing {
+        std::fs::write(path, RIFFTY_AI_SNIPPET)
+            .map_err(|e| format!("failed to create `{}`: {e}", path.display()))?;
+        actions.push(format!("created {}", path.display()));
+    }
     Ok(())
 }
 
@@ -417,6 +580,50 @@ mod tests {
         // Text + JSON run_doctor both succeed
         run_doctor(&target, false).expect("text doctor ok");
         run_doctor(&target, true).expect("json doctor ok");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_ai_creates_and_merges_mcp_json_and_agents_md_idempotently() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("riffty_init_ai_{nanos}"));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Pre-existing `.mcp.json` with another server and `CLAUDE.md`
+        std::fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers":{"other":{"command":"other-mcp","args":[]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "# Existing Claude Rules\n").unwrap();
+
+        let actions = run_init_ai(&root, false).expect("first init_ai ok");
+        assert_eq!(actions.len(), 3);
+
+        // Existing MCP server preserved alongside riffty
+        let mcp_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(".mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(mcp_json["mcpServers"]["other"]["command"], "other-mcp");
+        assert_eq!(mcp_json["mcpServers"]["riffty"]["command"], "riffty");
+        assert_eq!(
+            mcp_json["mcpServers"]["riffty"]["args"],
+            serde_json::json!(["mcp"])
+        );
+
+        let agents = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
+        assert!(agents.contains(RIFFTY_AI_SNIPPET_MARKER));
+        let claude = std::fs::read_to_string(root.join("CLAUDE.md")).unwrap();
+        assert!(claude.contains("# Existing Claude Rules"));
+        assert!(claude.contains(RIFFTY_AI_SNIPPET_MARKER));
+
+        // Second run is strictly idempotent
+        let second = run_init_ai(&root, false).expect("second init_ai ok");
+        assert!(second.iter().all(|a| a.starts_with("unchanged ")));
 
         let _ = std::fs::remove_dir_all(&root);
     }

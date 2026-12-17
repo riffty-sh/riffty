@@ -18,6 +18,7 @@ pub enum WorkspaceMarker {
     RifftyToml,
     JavaBuildRoot,
     JsTsWorkspaceRoot,
+    CargoWorkspaceRoot,
     GitRoot,
     TargetFallback,
 }
@@ -73,6 +74,7 @@ impl WorkspaceResolver {
         let mut best_java_root: Option<PathBuf> = None;
         let mut best_jsts_monorepo_root: Option<PathBuf> = None;
         let mut best_jsts_config_root: Option<PathBuf> = None;
+        let mut best_cargo_root: Option<PathBuf> = None;
         let mut best_git_root: Option<PathBuf> = None;
 
         for ancestor in start_dir.ancestors() {
@@ -104,6 +106,10 @@ impl WorkspaceResolver {
                 best_jsts_config_root = Some(ancestor.to_path_buf());
             }
 
+            if ancestor.join("Cargo.toml").is_file() {
+                best_cargo_root = Some(ancestor.to_path_buf());
+            }
+
             if best_git_root.is_none() && ancestor.join(".git").exists() {
                 best_git_root = Some(ancestor.to_path_buf());
                 // Do not walk past the git repository root for build markers.
@@ -124,6 +130,14 @@ impl WorkspaceResolver {
                 root: jsts_root,
                 target: abs_target,
                 marker: WorkspaceMarker::JsTsWorkspaceRoot,
+            };
+        }
+
+        if let Some(cargo_root) = best_cargo_root {
+            return ResolvedWorkspace {
+                root: cargo_root,
+                target: abs_target,
+                marker: WorkspaceMarker::CargoWorkspaceRoot,
             };
         }
 

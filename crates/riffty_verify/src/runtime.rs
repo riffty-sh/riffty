@@ -121,9 +121,58 @@ fn detect_node_runtime(repo_root: &Path) -> Option<(String, String)> {
     None
 }
 
+fn detect_rust_runtime(repo_root: &Path) -> Option<(String, String)> {
+    let cargo = repo_root.join("Cargo.toml");
+    if !cargo.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&cargo).ok()?;
+    let mut rust_version: Option<String> = None;
+    let mut edition: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if rust_version.is_none()
+            && let Some(rest) = trimmed.strip_prefix("rust-version")
+            && let Some((_, val)) = rest.split_once('=')
+        {
+            let v = val.trim().trim_matches('"').trim_matches('\'');
+            if !v.is_empty() && !v.contains("workspace") {
+                rust_version = Some(v.to_string());
+            }
+        }
+        if edition.is_none()
+            && let Some(rest) = trimmed.strip_prefix("edition")
+            && let Some((_, val)) = rest.split_once('=')
+        {
+            let v = val.trim().trim_matches('"').trim_matches('\'');
+            if !v.is_empty() && !v.contains("workspace") {
+                edition = Some(v.to_string());
+            }
+        }
+    }
+    let label = match (rust_version, edition) {
+        (Some(rv), Some(ed)) => format!("Rust {rv} (edition {ed})"),
+        (Some(rv), None) => format!("Rust {rv}"),
+        (None, Some(ed)) => format!("Rust (edition {ed})"),
+        (None, None) => "Rust (unspecified in Cargo.toml)".to_string(),
+    };
+    Some((label, "Cargo.toml".to_string()))
+}
+
 /// Gate 2: Deterministic target-runtime applicability check against project manifests.
 pub fn check_target_runtime(repo_root: &Path, rule_id: Option<&str>) -> RuntimeReport {
     let rule_upper = rule_id.unwrap_or("").to_ascii_uppercase();
+
+    if let Some((declared, manifest)) = detect_rust_runtime(repo_root) {
+        return RuntimeReport {
+            status: GateStatus::Pass,
+            applicability: RuntimeApplicability::ActiveOnTargetRuntime,
+            detected_ecosystem: Some("rust".to_string()),
+            declared_runtime: Some(declared.clone()),
+            manifest_path: Some(manifest),
+            detail: format!("Target Rust runtime `{declared}` detected via Cargo.toml."),
+        };
+    }
 
     if let Some((declared, major_jdk, manifest)) = detect_java_runtime(repo_root) {
         // JEP 400 made UTF-8 the default charset starting in JDK 18.

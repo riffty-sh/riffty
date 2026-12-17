@@ -21,6 +21,7 @@ use config::{RifftyTomlConfig, is_excluded};
 use riffty_adapter_ast_grep::{AstGrepAdapter, count_test_integrity_ast};
 use riffty_adapter_fs::{FsWorkspaceAdapter, WorkspaceResolver};
 use riffty_adapter_java_fast::JavaFastAnalyzer;
+use riffty_adapter_rust_fast::RustFastAnalyzer;
 use riffty_adapter_plugin::{
     JavaPluginAdapter, discover_java_sidecar_bundle, hydrate_java_sidecar,
 };
@@ -49,7 +50,7 @@ use serde::Serialize;
 #[command(
     name = "riffty",
     version,
-    about = "Deterministic polyglot (Python, JS/TS & Java) bug detector, verification engine & surgical byte-offset remediator",
+    about = "Deterministic polyglot (Python, JS/TS, Java & Rust) bug detector, verification engine & surgical byte-offset remediator",
     after_help = "Secondary Modules (run `riffty <module> --help` for details):\n  OSS (Apache-2.0): prove, models, config, runtime, rules, verify, contract, explain, spec, e2e, govern, review (craft|board), ab, efficiency, infra, report\n  External Drivers (handover.v1 / optional Commercial): ledger, replay (riffty-orchestrator), rsi (riffty-cloud)"
 )]
 struct Cli {
@@ -60,7 +61,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     // === 7 Primary Task Verbs (visible in root `--help`) ===
-    /// Analyze Python, JS/TS, and Java files and optionally apply deterministic byte-offset fixes
+    /// Analyze Python, JS/TS, Java, and Rust files and optionally apply deterministic byte-offset fixes
     Check(CheckArgs),
     /// [handover.v1 driver: riffty-orchestrator (Commercial)] Run bounded autonomous solve loop via `~/.riffty/plugins.lock`
     Solve(SolveArgs),
@@ -283,6 +284,7 @@ enum RuleLangArg {
     Java,
     Python,
     Jsts,
+    Rust,
 }
 
 impl From<RuleLangArg> for Language {
@@ -291,6 +293,7 @@ impl From<RuleLangArg> for Language {
             RuleLangArg::Java => Language::Java,
             RuleLangArg::Python => Language::Python,
             RuleLangArg::Jsts => Language::JsTs,
+            RuleLangArg::Rust => Language::Rust,
         }
     }
 }
@@ -1267,6 +1270,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
     }
     let mut jsts_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut java_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
+    let mut rust_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rules_paths: Vec<PathBuf> = Vec::new();
     load_rules_from_inputs(
         &effective_rules,
@@ -1274,6 +1278,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
         &mut rules,
         &mut jsts_rules,
         &mut java_yaml_rules,
+        &mut rust_yaml_rules,
         &mut rules_paths,
     )?;
 
@@ -1295,7 +1300,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
         runtime_detail: py_detail,
     });
 
-    let mut all_extensions: Vec<&'static str> = vec!["py", "java"];
+    let mut all_extensions: Vec<&'static str> = vec!["py", "java", "rs"];
     all_extensions.extend_from_slice(Language::JSTS_EXTENSIONS);
 
     // RSI-P0-01: In `--diff` mode, resolve changed + untracked files BEFORE walking the workspace
@@ -1454,6 +1459,8 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
         tier1_only: args.no_type_oracle,
         architecture_forbid: toml_cfg.jsts.architecture.forbid.clone(),
     });
+
+    registry.register(RustFastAnalyzer::with_refaster_rules(rust_yaml_rules));
 
     let scoped_ranges = if let Some(diff_entries) = precomputed_diff_entries {
         let path_to_id: HashMap<String, FileId> = workspace_files
@@ -1871,6 +1878,12 @@ fn is_test_file_path(path: &Path) -> bool {
             Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
         );
     }
+    let in_rust_tests = path
+        .parent()
+        .is_some_and(|p| p.components().any(|c| c.as_os_str() == "tests"));
+    if in_rust_tests && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        return true;
+    }
     false
 }
 
@@ -1896,6 +1909,8 @@ fn is_test_filename(name: &str) -> bool {
         || name.ends_with(".test.mjs")
         || name.ends_with(".spec.cjs")
         || name.ends_with(".test.cjs")
+        || name.ends_with("_test.rs")
+        || name.ends_with("_tests.rs")
 }
 
 fn run_test_metrics_ast(roots: &[PathBuf]) -> Result<bool, String> {
@@ -2583,6 +2598,7 @@ fn load_rules_from_inputs(
     py_rules: &mut Vec<Box<dyn RulePlugin>>,
     jsts_rules: &mut Vec<RefasterYamlRule>,
     java_yaml_rules: &mut Vec<RefasterYamlRule>,
+    rust_yaml_rules: &mut Vec<RefasterYamlRule>,
     loaded_paths: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let expanded = expand_rule_inputs(inputs)?;
@@ -2603,11 +2619,12 @@ fn load_rules_from_inputs(
             Some("db" | "sqlite" | "sqlite3")
         );
         if is_sqlite {
-            let (py_db, jsts_db, java_db, _query) =
+            let (py_db, jsts_db, java_db, query) =
                 load_rules_from_sqlite_for_workspace(&rules_path, workspace_root_dir)?;
             py_rules.extend(py_db);
             jsts_rules.extend(jsts_db);
             java_yaml_rules.extend(java_db);
+            rust_yaml_rules.extend(riffty_adapter_refaster::rust_rules_from_query(&query));
             loaded_paths.push(rules_path);
         } else {
             let yaml_rules =
@@ -2615,6 +2632,7 @@ fn load_rules_from_inputs(
             py_rules.extend(yaml_rules);
             jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(&rules_path)?);
             java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(&rules_path)?);
+            rust_yaml_rules.extend(RefasterYamlRule::rust_rules_from_file(&rules_path)?);
             loaded_paths.push(rules_path);
         }
     }
@@ -2631,6 +2649,7 @@ fn load_rules_from_inputs(
             )?);
             jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(&local_rule_file)?);
             java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(&local_rule_file)?);
+            rust_yaml_rules.extend(RefasterYamlRule::rust_rules_from_file(&local_rule_file)?);
             loaded_paths.push(local_rule_file);
         }
     }
@@ -3364,6 +3383,7 @@ mod approve_tests {
         let mut py_single: Vec<Box<dyn RulePlugin>> = Vec::new();
         let mut jsts_single = Vec::new();
         let mut java_single = Vec::new();
+        let mut rust_single = Vec::new();
         let mut loaded_single = Vec::new();
         load_rules_from_inputs(
             std::slice::from_ref(&single_file),
@@ -3371,6 +3391,7 @@ mod approve_tests {
             &mut py_single,
             &mut jsts_single,
             &mut java_single,
+            &mut rust_single,
             &mut loaded_single,
         )
         .expect("single file should load");
@@ -3391,6 +3412,7 @@ mod approve_tests {
         let mut py_dir: Vec<Box<dyn RulePlugin>> = Vec::new();
         let mut jsts_dir = Vec::new();
         let mut java_dir = Vec::new();
+        let mut rust_dir = Vec::new();
         let mut loaded_dir = Vec::new();
         load_rules_from_inputs(
             std::slice::from_ref(&rules_dir),
@@ -3398,6 +3420,7 @@ mod approve_tests {
             &mut py_dir,
             &mut jsts_dir,
             &mut java_dir,
+            &mut rust_dir,
             &mut loaded_dir,
         )
         .expect("directory should load");
@@ -3434,6 +3457,7 @@ mod approve_tests {
         let mut py_merged: Vec<Box<dyn RulePlugin>> = Vec::new();
         let mut jsts_merged = Vec::new();
         let mut java_merged = Vec::new();
+        let mut rust_merged = Vec::new();
         let mut loaded_merged = Vec::new();
         load_rules_from_inputs(
             &repeated_inputs,
@@ -3441,6 +3465,7 @@ mod approve_tests {
             &mut py_merged,
             &mut jsts_merged,
             &mut java_merged,
+            &mut rust_merged,
             &mut loaded_merged,
         )
         .expect("repeated --rules should merge cleanly");
@@ -3477,6 +3502,7 @@ mod approve_tests {
         let mut py_err: Vec<Box<dyn RulePlugin>> = Vec::new();
         let mut jsts_err = Vec::new();
         let mut java_err = Vec::new();
+        let mut rust_err = Vec::new();
         let mut loaded_err = Vec::new();
         let parse_err = load_rules_from_inputs(
             std::slice::from_ref(&broken_yaml),
@@ -3484,6 +3510,7 @@ mod approve_tests {
             &mut py_err,
             &mut jsts_err,
             &mut java_err,
+            &mut rust_err,
             &mut loaded_err,
         )
         .expect_err("malformed YAML must return parse error");

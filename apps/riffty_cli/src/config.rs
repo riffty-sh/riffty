@@ -54,6 +54,13 @@ pub struct RifftyTomlConfig {
     pub java: JavaTomlConfig,
     pub jsts: JsTsTomlConfig,
     pub python: PythonTomlConfig,
+    pub rust: RustTomlConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RustTomlConfig {
+    pub architecture: ArchitectureConfig,
 }
 
 impl RifftyTomlConfig {
@@ -70,21 +77,27 @@ impl RifftyTomlConfig {
             .forbid
             .extend(self.python.architecture.forbid.clone());
         merged
+            .forbid
+            .extend(self.rust.architecture.forbid.clone());
+        merged
             .layers
             .extend(self.python.architecture.layers.clone());
         merged.layers.extend(self.java.architecture.layers.clone());
         merged.layers.extend(self.jsts.architecture.layers.clone());
+        merged.layers.extend(self.rust.architecture.layers.clone());
         merged.forbid_cycles = merged.forbid_cycles
             || self.python.architecture.forbid_cycles
             || self.java.architecture.forbid_cycles
-            || self.jsts.architecture.forbid_cycles;
+            || self.jsts.architecture.forbid_cycles
+            || self.rust.architecture.forbid_cycles;
         if merged.cycle_slice_depth.is_none() {
             merged.cycle_slice_depth = self
                 .python
                 .architecture
                 .cycle_slice_depth
                 .or(self.java.architecture.cycle_slice_depth)
-                .or(self.jsts.architecture.cycle_slice_depth);
+                .or(self.jsts.architecture.cycle_slice_depth)
+                .or(self.rust.architecture.cycle_slice_depth);
         }
         // Also mirror java forbid rules when running in Java Tier 1 fallback mode
         // (deduplicated against Tier 2 diagnostics by file_id + range + rule_id).
