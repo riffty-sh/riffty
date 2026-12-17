@@ -1924,6 +1924,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "riffty_adapter_rust_fast"
+version = "0.4.2"
+dependencies = [
+ "ast-grep-core",
+ "ast-grep-language",
+ "riffty_adapter_refaster",
+ "riffty_core",
+ "serde_json",
+]
+
+[[package]]
 name = "riffty_adapter_tsrs"
 version = "0.4.2"
 dependencies = [
