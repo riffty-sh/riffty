@@ -536,3 +536,59 @@ fn fixture_17_license_mismatch_and_embedded_secret_fail_closed() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fixture_18_invalid_license_distribution_fails_l1_without_aborting_parse() {
+    let dir = temp_fixture_dir("invalid_license_distribution");
+    write_base_files(&dir);
+    let mut c = valid_contract_json();
+    c["license"]["distribution"] = json!("closed-source-commercial");
+    write_contract(&dir, &c);
+
+    let r = run_contract_check(&ContractCheckRequest {
+        component_root: dir.clone(),
+        max_level: 1,
+        ..Default::default()
+    });
+    assert_eq!(r.verdict, ContractVerdict::Fail);
+    assert!(r.checks.iter().any(|k| {
+        k.check_id == "L1-LICENSE-DISTRIBUTION"
+            && k.status == CheckStatus::Fail
+            && k.message.contains("closed-source-commercial")
+    }));
+    // Other L1 checks still ran (parsing did not abort early)
+    assert!(
+        r.checks
+            .iter()
+            .any(|k| k.check_id == "L1-LICENSE-CONSISTENCY" && k.status == CheckStatus::Pass)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fixture_19_proprietary_spdx_with_proprietary_distribution_passes_l1() {
+    let dir = temp_fixture_dir("proprietary_valid");
+    write_base_files(&dir);
+    fs::write(
+        dir.join("LICENSE"),
+        "PROPRIETARY SOFTWARE LICENSE\nAll Rights Reserved.\n",
+    )
+    .expect("write proprietary LICENSE");
+    let mut c = valid_contract_json();
+    c["license"]["spdx"] = json!("PROPRIETARY");
+    c["license"]["distribution"] = json!("proprietary");
+    write_contract(&dir, &c);
+
+    let r = run_contract_check(&ContractCheckRequest {
+        component_root: dir.clone(),
+        max_level: 1,
+        ..Default::default()
+    });
+    assert_eq!(r.verdict, ContractVerdict::Pass);
+    assert!(
+        r.checks
+            .iter()
+            .any(|k| k.check_id == "L1-LICENSE-DISTRIBUTION" && k.status == CheckStatus::Pass)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

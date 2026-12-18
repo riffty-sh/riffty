@@ -9,6 +9,7 @@
     "remediation.python",
     "remediation.java",
     "remediation.jsts",
+    "remediation.rust",
     "verification.5gate",
     "verification.contract_check",
     "benchmarking.ab",

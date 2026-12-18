@@ -5,6 +5,21 @@ All notable changes to `riffty` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Rust Tier 1 Analyzer (`riffty_adapter_rust_fast`, `RS-001`..`RS-010`)**:
+  - Pure-Rust `tree-sitter-rust` Tier 1 analysis covering `RS-001` through `RS-010`, `Language::Rust` core support, `ast-grep` / Refaster YAML rules for Rust, `[[rust.architecture.forbid]]` architecture edges, and 2-pass idempotency / UTF-8 multibyte conformance tests.
+- **AI Coding Agent Bootstrap & Expanded MCP Surface (`riffty init --ai`, `riffty_mcp`)**:
+  - Added `riffty init --ai` to bootstrap `.mcp.json` and delimited `AGENTS.md` / `CLAUDE.md` guidance plus bundled portable Agent Skill (`skills/riffty-fix/SKILL.md`).
+  - Added read-only `riffty_doctor` and `riffty_check` MCP tools alongside `riffty_review_changes` and `riffty_review_capabilities`.
+- **Composable Rule Facet Filtering & Strict Validation (`riffty rules query`, `riffty rules validate --strict-unique`)**:
+  - Added `--language`, `--intent`, `--effect`, `--confidence`, `--severity`, `--applicability`, `--cwe`, and repeatable `--tag` facet filters to `riffty rules query`, and facet attribute enforcement to `riffty rules validate --strict-unique`.
+- **JS/TS Security Built-in Rules (`riffty_adapter_jsts_fast`)**:
+  - Added `JSTS-SEC-CFG-GUARD-DOMINANCE-001`, `JSTS-SEC-SANDBOX-SECRET-FILE-001`, and `JSTS-SEC-SPAWN-ENV-SCRUB-001`.
+- **Typed `LicenseDistribution` Enum & `L1-LICENSE-DISTRIBUTION` Contract Gate (`riffty_contract`)**:
+  - Replaced free-form `String` with `LicenseDistribution` (`open-source` | `proprietary` | `Unknown(String)`) and added structured `L1-LICENSE-DISTRIBUTION` enum + SPDX cross-consistency validation.
+
 ## [0.4.2](https://github.com/riffty-sh/riffty/compare/v0.4.1...v0.4.2) (2026-12-05)
 
 ### Added

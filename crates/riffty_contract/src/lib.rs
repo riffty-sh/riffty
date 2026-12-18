@@ -10,5 +10,5 @@ pub use engine::{
 pub use model::{
     CheckResult, CheckStatus, CompatibilityFinding, ComponentContract, ContractBaselineSnapshot,
     ContractCheckReport, ContractVerdict, DEFAULT_CONTRACT_FILENAME, LevelSummary,
-    SUPPORTED_CONTRACT_VERSION,
+    LicenseDistribution, SUPPORTED_CONTRACT_VERSION,
 };

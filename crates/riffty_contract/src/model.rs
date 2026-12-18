@@ -191,10 +191,58 @@ pub struct EvidenceFormatSpec {
     pub schema_ref: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LicenseDistribution {
+    OpenSource,
+    Proprietary,
+    /// Unrecognized value preserved so Level 1 validation can emit a structured
+    /// `L1-LICENSE-DISTRIBUTION` failure instead of aborting JSON deserialization.
+    Unknown(String),
+}
+
+impl LicenseDistribution {
+    pub const VALID_VALUES: &'static [&'static str] = &["open-source", "proprietary"];
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::OpenSource => "open-source",
+            Self::Proprietary => "proprietary",
+            Self::Unknown(raw) => raw.as_str(),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !matches!(self, Self::Unknown(_))
+    }
+}
+
+impl std::fmt::Display for LicenseDistribution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for LicenseDistribution {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for LicenseDistribution {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "open-source" => Self::OpenSource,
+            "proprietary" => Self::Proprietary,
+            _ => Self::Unknown(raw),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LicenseSpec {
     pub spdx: String,
-    pub distribution: String,
+    pub distribution: LicenseDistribution,
     #[serde(default)]
     pub license_file: Option<String>,
 }

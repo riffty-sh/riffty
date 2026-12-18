@@ -887,6 +887,61 @@ fn verify_license_consistency(
     contract: &ComponentContract,
     checks: &mut Vec<CheckResult>,
 ) {
+    match &contract.license.distribution {
+        crate::model::LicenseDistribution::Unknown(raw) => {
+            push_fail(
+                checks,
+                1,
+                "security_license",
+                "L1-LICENSE-DISTRIBUTION",
+                format!(
+                    "Invalid license.distribution `{raw}`; expected one of {:?}",
+                    crate::model::LicenseDistribution::VALID_VALUES
+                ),
+            );
+        }
+        crate::model::LicenseDistribution::OpenSource
+            if contract.license.spdx.eq_ignore_ascii_case("PROPRIETARY") =>
+        {
+            push_fail(
+                checks,
+                1,
+                "security_license",
+                "L1-LICENSE-DISTRIBUTION",
+                "License distribution mismatch: SPDX `PROPRIETARY` cannot declare distribution `open-source` (expected `proprietary`)",
+            );
+        }
+        crate::model::LicenseDistribution::Proprietary
+            if matches!(
+                contract.license.spdx.as_str(),
+                "MIT" | "Apache-2.0" | "BSD-2-Clause" | "BSD-3-Clause" | "ISC" | "0BSD"
+            ) =>
+        {
+            push_fail(
+                checks,
+                1,
+                "security_license",
+                "L1-LICENSE-DISTRIBUTION",
+                format!(
+                    "License distribution mismatch: permissive SPDX `{}` cannot declare distribution `proprietary` (expected `open-source`)",
+                    contract.license.spdx
+                ),
+            );
+        }
+        dist => {
+            push_pass(
+                checks,
+                1,
+                "security_license",
+                "L1-LICENSE-DISTRIBUTION",
+                format!(
+                    "Valid license.distribution `{dist}` (consistent with SPDX `{}`)",
+                    contract.license.spdx
+                ),
+            );
+        }
+    }
+
     let license_rel = contract
         .license
         .license_file

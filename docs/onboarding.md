@@ -1,17 +1,18 @@
-# `riffty` (v0.3) — Developer & Stakeholder Living Onboarding Guide
+# `riffty` (v0.4+) — Developer & Stakeholder Living Onboarding Guide
 
 ## 1. Mission & Strategic Scope
-`riffty` is a deterministic, hexagonal (Ports & Adapters) multi-language software remediation and engineering-efficiency engine written in Rust, supporting **Python, Java, and JavaScript/TypeScript**, empirical A/B verification (`riffty-ab`), and infrastructure cost intelligence (`riffty_infra_core`).
+`riffty` is a deterministic, hexagonal (Ports & Adapters) multi-language software remediation and engineering-efficiency engine written in Rust, supporting **Python, Java, JavaScript/TypeScript, and Rust**, empirical A/B verification (`riffty-ab`), and infrastructure cost intelligence (`riffty_infra_core`).
 
 ### What `riffty` Solves
 1. **Multi-Language Type-Aware Bug Detection & Fail-Closed Auto-Remediation**:
    - **Python (`riffty_rules_builtin`, `riffty_adapter_ruff_ast`, `riffty_adapter_ty`, `riffty_adapter_refaster`):** Catches high-confidence Python defects (`RFT-004`, `RFT-015`, `RFT-118`, `RFT-119`, `RFT-202`/`RFT-301`, `RFT-302`) and YAML Refaster rules guarded by Astral `ty` Salsa semantic queries.
    - **Java (`riffty_adapter_java_fast`, `riffty_adapter_plugin`, `plugins/riffty-java`):** Zero-JVM Tier 1 (`tree-sitter-java`) + Tier 2 semantic sidecar (JDK 25 `javac` `Trees`, Error Prone, Picnic, warm daemon, `[[java.architecture.forbid]]`).
    - **JS/TS (`riffty_adapter_jsts_fast`, `riffty_adapter_tsrs`):** Pure-Rust Tier 1 (`oxc`) + Tier 2 (`tsrs`) with zero Node.js runtime dependency and `[[jsts.architecture.forbid]]`.
+   - **Rust (`riffty_adapter_rust_fast`):** Pure-Rust Tier 1 (`tree-sitter-rust`, `RS-001`..`RS-010`), Refaster YAML / `ast-grep` rules, and `[[rust.architecture.forbid]]`.
 2. **Surgical UTF-8 Byte-Offset Auto-Fixes & Lexical-Scope Import Healing**: Rewrites idioms via exact `TextRange` byte edits without AST pretty-printing, preserving 100% of surrounding and inline comments.
 3. **Empirical A/B Verification (`riffty-ab`)**: Alternating `AB/BA` comparative benchmarking with exact Student-t 95% CI, p95/p99/max statistics, tamper guard, and SHA-256 evidence attestation.
 4. **Infrastructure Efficiency & Cost Intelligence (`riffty infra`, `riffty efficiency`)**: Pure hexagonal core (`riffty_infra_core`) with offline `CoreOnly` and live `Connected` modes (native Rust HTTP adapters for Prometheus & OpenCost, Kubernetes HPA, public pricing).
-5. **Zero-Token AI Diff Review (`riffty mcp`)**: Exposes `riffty_review_changes` over stdio JSON-RPC (`rmcp`), scoping analysis to `git diff` hunks plus cross-file `reverse_dependents` callers, healing `Safe` issues on disk, and returning a compact `APPROVED` / `REQUEST_CHANGES` verdict.
+5. **Zero-Token AI Diff Review (`riffty mcp` & `riffty init --ai`)**: Exposes `riffty_doctor`, `riffty_check`, `riffty_review_changes`, and `riffty_review_capabilities` over stdio JSON-RPC (`rmcp`), scoping analysis to `git diff` hunks plus cross-file `reverse_dependents` callers, healing `Safe` issues on disk, and returning a compact `APPROVED` / `REQUEST_CHANGES` verdict.
 
 ---
 
