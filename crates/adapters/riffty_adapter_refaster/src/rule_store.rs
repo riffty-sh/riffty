@@ -131,6 +131,12 @@ rules:
     name: {clean_slug}
     severity: warning
     applicability: manual_only
+    intent: performance
+    effect: memory
+    confidence: high
+    tags:
+      - allocation
+      - jackson
     cwe: CWE-400
     finops_impact: allocation
     message: "Describe why this pattern is unsafe or costly."
@@ -156,6 +162,12 @@ rules:
     name: {clean_slug}
     severity: warning
     applicability: safe
+    intent: migration
+    effect: compatibility
+    confidence: high
+    tags:
+      - datetime
+      - deprecation
     message: "Prefer timezone-aware UTC datetime over deprecated utcnow()."
     pattern: 'datetime.utcnow()'
     replace: 'datetime.now(timezone.utc)'
@@ -182,6 +194,12 @@ rules:
     name: {clean_slug}
     severity: warning
     applicability: safe
+    intent: performance
+    effect: cpu
+    confidence: medium
+    tags:
+      - cloning
+      - json
     message: "Avoid JSON.parse(JSON.stringify($OBJ)); prefer structuredClone($OBJ) when semantic equivalence holds."
     pattern: 'JSON.parse(JSON.stringify($OBJ))'
     replace: 'structuredClone($OBJ)'
@@ -208,6 +226,12 @@ rules:
     name: {clean_slug}
     severity: warning
     applicability: safe
+    intent: security
+    effect: injection
+    confidence: high
+    tags:
+      - tempdir
+      - filesystem
     message: "Avoid predictable std::env::temp_dir().join(...) paths; use tempfile::tempdir()."
     pattern: 'std::env::temp_dir().join($NAME)'
     replace: 'tempfile::tempdir()'
@@ -444,6 +468,27 @@ fn match_spec_for_lang(spec: &RefasterRuleSpec, source: &str) -> Vec<riffty_core
         .collect()
 }
 
+fn render_template_with_captures(
+    template: &str,
+    captures: &std::collections::HashMap<String, riffty_core::CapturedMetavar>,
+    source: &str,
+) -> String {
+    let mut rendered = template.to_string();
+    // Substitute longest metavars first to avoid prefix collision
+    let mut entries: Vec<_> = captures.iter().collect();
+    entries.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    for (name, cap) in entries {
+        let cap_text = &source[cap.range.start.0 as usize..cap.range.end.0 as usize];
+        let placeholder = if cap.is_variadic {
+            format!("$$${name}")
+        } else {
+            format!("${name}")
+        };
+        rendered = rendered.replace(&placeholder, cap_text);
+    }
+    rendered
+}
+
 fn apply_spec_once(spec: &RefasterRuleSpec, source: &str) -> (usize, String) {
     let matches = match_spec_for_lang(spec, source);
     let count = matches.len();
@@ -453,33 +498,64 @@ fn apply_spec_once(spec: &RefasterRuleSpec, source: &str) -> (usize, String) {
     if matches.is_empty() {
         return (0, source.to_string());
     }
-    // Apply non-overlapping replacements from right to left
+    // Collect non-overlapping primary replacements
     let mut sorted = matches;
     sorted.sort_by_key(|m| m.range.start.0);
-    let mut non_overlapping = Vec::new();
+    let mut edits: Vec<(riffty_core::TextRange, String)> = Vec::new();
+    let mut primary_non_overlapping = Vec::new();
     let mut last_end = 0u32;
     for m in sorted {
         if m.range.start.0 >= last_end {
             last_end = m.range.end.0;
-            non_overlapping.push(m);
+            let rendered = render_template_with_captures(template, &m.captures, source);
+            edits.push((m.range, rendered));
+            primary_non_overlapping.push(m);
         }
     }
-    let mut out = source.to_string();
-    for m in non_overlapping.into_iter().rev() {
-        let mut rendered = template.clone();
-        // Substitute longest metavars first to avoid prefix collision
-        let mut entries: Vec<_> = m.captures.iter().collect();
-        entries.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-        for (name, cap) in entries {
-            let cap_text = &source[cap.range.start.0 as usize..cap.range.end.0 as usize];
-            let placeholder = if cap.is_variadic {
-                format!("$$${name}")
-            } else {
-                format!("${name}")
-            };
-            rendered = rendered.replace(&placeholder, cap_text);
+
+    // Multi-Span Class Recipes: also apply non-overlapping companion_edits in `riffty rules test`
+    if !spec.companion_edits.is_empty() {
+        for m in &primary_non_overlapping {
+            for comp in &spec.companion_edits {
+                let mut comp_matches = match_pattern_for_lang(spec.language, source, &comp.pattern);
+                if comp_matches.is_empty()
+                    && !comp.pattern.contains('$')
+                    && !comp.pattern.is_empty()
+                {
+                    let mut search_from = 0usize;
+                    while let Some(rel) = source[search_from..].find(&comp.pattern) {
+                        let start = search_from + rel;
+                        let end = start + comp.pattern.len();
+                        comp_matches.push(riffty_core::PatternMatch {
+                            range: riffty_core::TextRange::new(start as u32, end as u32),
+                            captures: std::collections::HashMap::new(),
+                        });
+                        search_from = end;
+                    }
+                }
+                for cm in comp_matches {
+                    let overlaps = edits
+                        .iter()
+                        .any(|(r, _)| cm.range.start < r.end && r.start < cm.range.end);
+                    if overlaps {
+                        continue;
+                    }
+                    let mut merged = m.captures.clone();
+                    for (k, v) in cm.captures {
+                        merged.insert(k, v);
+                    }
+                    let rendered = render_template_with_captures(&comp.replace, &merged, source);
+                    edits.push((cm.range, rendered));
+                }
+            }
         }
-        out.replace_range(m.range.start.0 as usize..m.range.end.0 as usize, &rendered);
+    }
+
+    // Apply all edits from right to left
+    edits.sort_by_key(|(r, _)| (r.start.0, r.end.0));
+    let mut out = source.to_string();
+    for (range, rendered) in edits.into_iter().rev() {
+        out.replace_range(range.start.0 as usize..range.end.0 as usize, &rendered);
     }
     (count, out)
 }
@@ -627,6 +703,9 @@ pub fn compile_yaml_to_sqlite(
             language       TEXT NOT NULL,
             severity       TEXT NOT NULL,
             applicability  TEXT NOT NULL,
+            intent         TEXT,
+            effect         TEXT,
+            confidence     TEXT,
             cwe_id         TEXT,
             finops_impact  TEXT,
             priority       INTEGER NOT NULL,
@@ -634,8 +713,15 @@ pub fn compile_yaml_to_sqlite(
             pattern        TEXT NOT NULL,
             spec_json      TEXT NOT NULL
         );
+        CREATE TABLE rule_tags (
+            rule_id        TEXT NOT NULL REFERENCES rules(rule_id),
+            tag            TEXT NOT NULL,
+            PRIMARY KEY (rule_id, tag)
+        );
         CREATE INDEX idx_pack_deps ON pack_dependencies(ecosystem, package_name);
         CREATE INDEX idx_rules_pack ON rules(pack_id, language);
+        CREATE INDEX idx_rules_facets ON rules(language, intent, effect, confidence, applicability, severity);
+        CREATE INDEX idx_rule_tags_tag ON rule_tags(tag, rule_id);
         "#,
     )
     .map_err(|e| format!("failed to initialize SQLite schema: {e}"))?;
@@ -717,14 +803,17 @@ pub fn compile_yaml_to_sqlite(
             let spec_json = serde_json::to_string(spec)
                 .map_err(|e| format!("failed to serialize spec `{}`: {e}", spec.id))?;
             conn.execute(
-                "INSERT INTO rules (rule_id, pack_id, language, severity, applicability, cwe_id, finops_impact, priority, conflict_group, pattern, spec_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO rules (rule_id, pack_id, language, severity, applicability, intent, effect, confidence, cwe_id, finops_impact, priority, conflict_group, pattern, spec_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     spec.id,
                     pack_id,
                     lang_str(spec.language),
                     sev_str(spec.severity),
                     app_str(spec.applicability),
+                    spec.intent.map(|v| v.as_str()),
+                    spec.effect.map(|v| v.as_str()),
+                    spec.confidence.map(|v| v.as_str()),
                     spec.cwe,
                     spec.finops_impact,
                     spec.priority,
@@ -734,6 +823,21 @@ pub fn compile_yaml_to_sqlite(
                 ],
             )
             .map_err(|e| format!("SQLite insert rule `{}` failed: {e}", spec.id))?;
+            for tag in &spec.tags {
+                let norm_tag = tag.trim().to_ascii_lowercase();
+                if !norm_tag.is_empty() {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO rule_tags (rule_id, tag) VALUES (?1, ?2)",
+                        params![spec.id, norm_tag],
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "SQLite insert tag `{norm_tag}` for rule `{}` failed: {e}",
+                            spec.id
+                        )
+                    })?;
+                }
+            }
             rule_count += 1;
         }
     }
@@ -752,6 +856,93 @@ pub fn compile_yaml_to_sqlite(
         db_sha256: digest,
         output_path: out_db.to_path_buf(),
     })
+}
+
+/// Composable facet filter for querying rules directly from a compiled SQLite rule DB.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuleFacetFilter {
+    pub language: Option<String>,
+    pub intent: Option<String>,
+    pub effect: Option<String>,
+    pub confidence: Option<String>,
+    pub severity: Option<String>,
+    pub applicability: Option<String>,
+    pub cwe: Option<String>,
+    pub tags: Vec<String>,
+}
+
+impl RuleFacetFilter {
+    pub fn is_empty(&self) -> bool {
+        self.language.is_none()
+            && self.intent.is_none()
+            && self.effect.is_none()
+            && self.confidence.is_none()
+            && self.severity.is_none()
+            && self.applicability.is_none()
+            && self.cwe.is_none()
+            && self.tags.is_empty()
+    }
+}
+
+/// Queries a compiled SQLite rule DB by any combination of indexed rule attributes and tags.
+pub fn query_sqlite_rules_by_facets(
+    db_path: &Path,
+    filter: &RuleFacetFilter,
+) -> Result<Vec<RefasterRuleSpec>, String> {
+    let conn = Connection::open(db_path)
+        .map_err(|e| format!("failed to open SQLite rule DB `{}`: {e}", db_path.display()))?;
+
+    let mut sql = String::from("SELECT r.spec_json FROM rules r WHERE 1=1");
+    let mut bind_values: Vec<String> = Vec::new();
+
+    let mut push_eq = |col: &str, val: &Option<String>| {
+        if let Some(v) = val {
+            let norm = v.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                bind_values.push(norm);
+                sql.push_str(&format!(" AND LOWER(r.{col}) = ?{}", bind_values.len()));
+            }
+        }
+    };
+
+    push_eq("language", &filter.language);
+    push_eq("intent", &filter.intent);
+    push_eq("effect", &filter.effect);
+    push_eq("confidence", &filter.confidence);
+    push_eq("severity", &filter.severity);
+    push_eq("applicability", &filter.applicability);
+    push_eq("cwe_id", &filter.cwe);
+
+    for tag in &filter.tags {
+        let norm = tag.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            bind_values.push(norm);
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM rule_tags t WHERE t.rule_id = r.rule_id AND t.tag = ?{})",
+                bind_values.len()
+            ));
+        }
+    }
+
+    sql.push_str(" ORDER BY r.priority DESC, r.rule_id ASC");
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("SQLite prepare facet query failed: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(bind_values.iter()), |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(|e| format!("SQLite facet query failed: {e}"))?;
+
+    let mut matched = Vec::new();
+    for row in rows {
+        let json = row.map_err(|e| format!("SQLite row decode failed: {e}"))?;
+        let spec: RefasterRuleSpec = serde_json::from_str(&json)
+            .map_err(|e| format!("corrupt rule spec JSON in SQLite DB: {e}"))?;
+        matched.push(spec);
+    }
+    Ok(matched)
 }
 
 /// Queries a compiled SQLite rule DB for all rule packs matching the workspace's
@@ -1118,6 +1309,41 @@ rules:
         assert_eq!(q.matched_packs, vec!["tmp-guard".to_string()]);
         let rust_rules = rust_rules_from_query(&q);
         assert_eq!(rust_rules.len(), 1);
+        assert_eq!(rust_rules[0].spec().intent, Some(crate::RuleIntent::Security));
+        assert_eq!(rust_rules[0].spec().effect, Some(crate::RuleEffect::Injection));
+        assert_eq!(
+            rust_rules[0].spec().confidence,
+            Some(crate::RuleConfidence::High)
+        );
+        assert_eq!(
+            rust_rules[0].spec().tags,
+            vec!["tempdir".to_string(), "filesystem".to_string()]
+        );
+
+        let facet_match = query_sqlite_rules_by_facets(
+            &db_path,
+            &RuleFacetFilter {
+                language: Some("rust".to_string()),
+                intent: Some("security".to_string()),
+                effect: Some("injection".to_string()),
+                confidence: Some("high".to_string()),
+                tags: vec!["tempdir".to_string(), "filesystem".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(facet_match.len(), 1);
+        assert_eq!(facet_match[0].id, "CUSTOM-TMP_GUARD-001");
+
+        let facet_miss = query_sqlite_rules_by_facets(
+            &db_path,
+            &RuleFacetFilter {
+                intent: Some("performance".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(facet_miss.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -2,11 +2,11 @@ pub mod lexical;
 pub mod rule_store;
 pub use lexical::strip_comments_and_strings;
 pub use rule_store::{
-    CompiledDbSummary, InlineFixCase, InlineRuleTests, PackRequires, RuleTestFailure,
-    RuleTestSummary, SqliteQueryResult, WorkspaceManifest, compile_yaml_to_sqlite,
-    detect_workspace_dependencies, discover_local_workspace_rule_files,
-    load_rules_from_sqlite_for_workspace, query_sqlite_for_workspace, rust_rules_from_query,
-    scaffold_rule_yaml, test_yaml_paths,
+    CompiledDbSummary, InlineFixCase, InlineRuleTests, PackRequires, RuleFacetFilter,
+    RuleTestFailure, RuleTestSummary, SqliteQueryResult, WorkspaceManifest,
+    compile_yaml_to_sqlite, detect_workspace_dependencies, discover_local_workspace_rule_files,
+    load_rules_from_sqlite_for_workspace, query_sqlite_for_workspace,
+    query_sqlite_rules_by_facets, rust_rules_from_query, scaffold_rule_yaml, test_yaml_paths,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -59,6 +59,14 @@ pub struct PackDefaults {
     #[serde(default)]
     pub applicability: Option<YamlApplicability>,
     #[serde(default)]
+    pub intent: Option<RuleIntent>,
+    #[serde(default)]
+    pub effect: Option<RuleEffect>,
+    #[serde(default)]
+    pub confidence: Option<RuleConfidence>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
     pub target_type: Option<String>,
     #[serde(default)]
     pub id_prefix: Option<String>,
@@ -80,6 +88,14 @@ struct RawRefasterRuleSpec {
     pub severity: Option<YamlSeverity>,
     #[serde(default)]
     pub applicability: Option<YamlApplicability>,
+    #[serde(default)]
+    pub intent: Option<RuleIntent>,
+    #[serde(default)]
+    pub effect: Option<RuleEffect>,
+    #[serde(default)]
+    pub confidence: Option<RuleConfidence>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub message: String,
     pub pattern: String,
     #[serde(default)]
@@ -147,6 +163,7 @@ pub enum RuleValidationKind {
     DuplicateId,
     DuplicatePattern,
     ConflictingReplacement,
+    MissingMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +188,14 @@ pub struct RefasterRuleSpec {
     pub severity: YamlSeverity,
     #[serde(default = "default_applicability")]
     pub applicability: YamlApplicability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<RuleIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<RuleEffect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<RuleConfidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     pub message: String,
     pub pattern: String,
     #[serde(default)]
@@ -257,6 +282,96 @@ impl From<YamlApplicability> for Applicability {
             YamlApplicability::ManualOnly => Applicability::ManualOnly,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleIntent {
+    Bug,
+    Security,
+    Performance,
+    Migration,
+    Reliability,
+    Architecture,
+    Style,
+}
+
+impl RuleIntent {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bug => "bug",
+            Self::Security => "security",
+            Self::Performance => "performance",
+            Self::Migration => "migration",
+            Self::Reliability => "reliability",
+            Self::Architecture => "architecture",
+            Self::Style => "style",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleEffect {
+    Memory,
+    Cpu,
+    EventLoop,
+    ResourceLeak,
+    Authz,
+    Injection,
+    DataLoss,
+    BundleSize,
+    Compatibility,
+    Correctness,
+    Maintainability,
+}
+
+impl RuleEffect {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Cpu => "cpu",
+            Self::EventLoop => "event_loop",
+            Self::ResourceLeak => "resource_leak",
+            Self::Authz => "authz",
+            Self::Injection => "injection",
+            Self::DataLoss => "data_loss",
+            Self::BundleSize => "bundle_size",
+            Self::Compatibility => "compatibility",
+            Self::Correctness => "correctness",
+            Self::Maintainability => "maintainability",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl RuleConfidence {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+fn merge_normalized_tags(default_tags: &[String], rule_tags: &[String]) -> Vec<String> {
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    for tag in default_tags.iter().chain(rule_tags.iter()) {
+        let norm = tag.trim().to_ascii_lowercase();
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            merged.push(norm);
+        }
+    }
+    merged
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -450,12 +565,21 @@ impl RefasterYamlRule {
             } else {
                 String::new()
             };
+            let method_tags = if defaults.tags.is_empty() {
+                vec!["migration".to_string(), "rename-method".to_string()]
+            } else {
+                merge_normalized_tags(&defaults.tags, &[])
+            };
             specs.push(RefasterRuleSpec {
                 id,
                 name: format!("rename-method-{slug}"),
                 language: default_lang,
                 severity: default_sev,
                 applicability: default_app,
+                intent: defaults.intent.or(Some(RuleIntent::Migration)),
+                effect: defaults.effect.or(Some(RuleEffect::Compatibility)),
+                confidence: defaults.confidence.or(Some(RuleConfidence::High)),
+                tags: method_tags,
                 message: format!("Deprecated method `.{old_m}()`{target_desc}; use `.{new_m}()`."),
                 pattern: format!("$TARGET.{old_m}($$$ARGS)"),
                 guards,
@@ -504,12 +628,21 @@ impl RefasterYamlRule {
                 ),
                 Language::Rust => (format!("use {old_m};"), format!("use {new_m};")),
             };
+            let import_tags = if defaults.tags.is_empty() {
+                vec!["migration".to_string(), "rename-import".to_string()]
+            } else {
+                merge_normalized_tags(&defaults.tags, &[])
+            };
             specs.push(RefasterRuleSpec {
                 id,
                 name: format!("rename-import-{slug}"),
                 language: default_lang,
                 severity: default_sev,
                 applicability: default_app,
+                intent: defaults.intent.or(Some(RuleIntent::Migration)),
+                effect: defaults.effect.or(Some(RuleEffect::Compatibility)),
+                confidence: defaults.confidence.or(Some(RuleConfidence::High)),
+                tags: import_tags,
                 message: format!("Deprecated import `{old_m}`; migrate to `{new_m}`."),
                 pattern,
                 guards: Vec::new(),
@@ -532,12 +665,17 @@ impl RefasterYamlRule {
 
         // 3. Materialize explicit `rules` applying pack-level `defaults`
         for raw in raw_rules {
+            let tags = merge_normalized_tags(&defaults.tags, &raw.tags);
             specs.push(RefasterRuleSpec {
                 id: raw.id,
                 name: raw.name,
                 language: raw.language.unwrap_or(default_lang),
                 severity: raw.severity.unwrap_or(default_sev),
                 applicability: raw.applicability.unwrap_or(default_app),
+                intent: raw.intent.or(defaults.intent),
+                effect: raw.effect.or(defaults.effect),
+                confidence: raw.confidence.or(defaults.confidence),
+                tags,
                 message: raw.message,
                 pattern: raw.pattern,
                 guards: raw.guards,
@@ -725,6 +863,15 @@ pub fn validate_rule_specs(specs: &[RefasterRuleSpec]) -> Vec<RuleValidationIssu
 pub fn validate_rule_specs_with_sources(
     specs: &[(Option<PathBuf>, RefasterRuleSpec)],
 ) -> Vec<RuleValidationIssue> {
+    validate_rule_specs_with_sources_opts(specs, false)
+}
+
+/// Validates Refaster rule specs with optional strict enforcement of facet metadata
+/// (`intent`, `effect`, `confidence`, and non-empty `tags`).
+pub fn validate_rule_specs_with_sources_opts(
+    specs: &[(Option<PathBuf>, RefasterRuleSpec)],
+    require_facets: bool,
+) -> Vec<RuleValidationIssue> {
     type RuleSigKey = (Language, String, String);
     type RuleSigEntry = (String, Option<String>, Option<PathBuf>);
 
@@ -733,6 +880,44 @@ pub fn validate_rule_specs_with_sources(
     let mut seen_sigs: HashMap<RuleSigKey, RuleSigEntry> = HashMap::new();
 
     for (idx, (src, spec)) in specs.iter().enumerate() {
+        if require_facets {
+            let mut missing = Vec::new();
+            if spec.intent.is_none() {
+                missing.push("intent");
+            }
+            if spec.effect.is_none() {
+                missing.push("effect");
+            }
+            if spec.confidence.is_none() {
+                missing.push("confidence");
+            }
+            if spec.tags.is_empty() {
+                missing.push("tags");
+            }
+            if !missing.is_empty() {
+                let detail = match src {
+                    Some(p) => format!(
+                        "Rule `{}` in `{}` is missing required facet attribute(s): {}",
+                        spec.id,
+                        p.display(),
+                        missing.join(", ")
+                    ),
+                    None => format!(
+                        "Rule `{}` is missing required facet attribute(s): {}",
+                        spec.id,
+                        missing.join(", ")
+                    ),
+                };
+                issues.push(RuleValidationIssue {
+                    kind: RuleValidationKind::MissingMetadata,
+                    rule_id: spec.id.clone(),
+                    other_rule_id: None,
+                    source_path: src.clone(),
+                    other_source_path: None,
+                    detail,
+                });
+            }
+        }
         if let Some((first_idx, first_src)) = seen_ids.get(&spec.id) {
             let detail = match (first_src, src) {
                 (Some(first_p), Some(cur_p)) => format!(
@@ -828,6 +1013,13 @@ pub fn validate_rule_specs_with_sources(
 
 /// Loads all `.yml`/`.yaml` files from the provided file/directory paths and validates them.
 pub fn validate_yaml_paths(paths: &[PathBuf]) -> Result<(usize, Vec<RuleValidationIssue>), String> {
+    validate_yaml_paths_strict(paths, false)
+}
+
+pub fn validate_yaml_paths_strict(
+    paths: &[PathBuf],
+    require_facets: bool,
+) -> Result<(usize, Vec<RuleValidationIssue>), String> {
     let mut yaml_files: Vec<PathBuf> = Vec::new();
     for p in paths {
         collect_yaml_files(p, &mut yaml_files)?;
@@ -840,7 +1032,7 @@ pub fn validate_yaml_paths(paths: &[PathBuf]) -> Result<(usize, Vec<RuleValidati
             all_specs.push((Some(file.clone()), spec));
         }
     }
-    let issues = validate_rule_specs_with_sources(&all_specs);
+    let issues = validate_rule_specs_with_sources_opts(&all_specs, require_facets);
     Ok((all_specs.len(), issues))
 }
 
@@ -1869,7 +2061,7 @@ fn build_purity_guarded_fix(
         let empty_walrus = std::collections::HashSet::new();
         for comp in &spec.companion_edits {
             let mut comp_matches = matcher
-                .find_matches(&comp.pattern, &view.tree.source)
+                .find_matches(&view.tree.source, &comp.pattern)
                 .unwrap_or_default();
             // Fallback for class-member declarations (e.g. TS `#buffer: Uint8Array;`)
             // that are not valid standalone top-level statements in tree-sitter.
@@ -2725,6 +2917,54 @@ rules:
     }
 
     #[test]
+    fn validate_yaml_paths_strict_enforces_required_facet_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "riffty_strict_facets_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("facets.yml");
+        std::fs::write(
+            &file,
+            r#"
+rules:
+  - id: FACET-MISS-001
+    name: missing-facets
+    language: python
+    message: "Missing facet attributes"
+    pattern: "old_fn($X)"
+  - id: FACET-OK-001
+    name: complete-facets
+    language: python
+    intent: migration
+    effect: compatibility
+    confidence: high
+    tags: [migration, deprecation]
+    message: "Has all required facet attributes"
+    pattern: "other_fn($X)"
+"#,
+        )
+        .unwrap();
+
+        let (count, non_strict_issues) = validate_yaml_paths(&[file.clone()]).unwrap();
+        assert_eq!(count, 2);
+        assert!(non_strict_issues.is_empty());
+
+        let (strict_count, strict_issues) = validate_yaml_paths_strict(&[file], true).unwrap();
+        assert_eq!(strict_count, 2);
+        assert_eq!(strict_issues.len(), 1);
+        assert_eq!(strict_issues[0].kind, RuleValidationKind::MissingMetadata);
+        assert_eq!(strict_issues[0].rule_id, "FACET-MISS-001");
+        assert!(strict_issues[0].detail.contains("intent, effect, confidence, tags"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn validate_yaml_paths_strict_unique_reports_source_paths_and_passes_on_unique_sets() {
         let unique_dir =
             std::env::temp_dir().join(format!("riffty_strict_unique_ok_{}", std::process::id()));
@@ -3251,6 +3491,72 @@ rules:
         assert_eq!(fix.edits[0].replacement, "chunks: Uint8Array[];");
         assert_eq!(fix.edits[1].replacement, "this.chunks.push(chunk);");
         assert!(fix.edits[0].range.end <= fix.edits[1].range.start);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn companion_edits_support_metavariables_in_java_multispan_class_recipe() {
+        let yaml = r#"
+rules:
+  - id: JAVA-MULTISPAN-SDF-TEST
+    name: java-multispan-sdf-test
+    language: java
+    severity: error
+    message: "Migrate UTC SimpleDateFormat field to DateTimeFormatter"
+    pattern: 'this.dateFormat.setTimeZone(TimeZone.getTimeZone("UTC"));'
+    replace: '// UTC zone applied via immutable DateTimeFormatter'
+    companion_edits:
+      - pattern: "private final SimpleDateFormat dateFormat;"
+        replace: "private final java.time.format.DateTimeFormatter dateFormat;"
+      - pattern: "new SimpleDateFormat($FMT)"
+        replace: "java.time.format.DateTimeFormatter.ofPattern($FMT).withZone(java.time.ZoneOffset.UTC)"
+      - pattern: "this.dateFormat.format($DATE)"
+        replace: "this.dateFormat.format($DATE.toInstant())"
+"#;
+        let dir = std::env::temp_dir().join(format!(
+            "riffty_companion_java_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml_path = dir.join("multispan_java.yml");
+        std::fs::write(&yaml_path, yaml).unwrap();
+
+        let specs = RefasterYamlRule::load_specs_from_file(&yaml_path).unwrap();
+        let rule = RefasterYamlRule::new(specs[0].clone());
+
+        let src = r#"class Converter {
+  private final SimpleDateFormat dateFormat;
+  public Converter() {
+    this.dateFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'");
+    this.dateFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
+  }
+  String fmt(Date d) {
+    return this.dateFormat.format(d);
+  }
+}
+"#;
+        let diags = evaluate_java_refaster_rules(FileId(1), "Converter.java", src, &[rule]);
+        assert_eq!(diags.len(), 1);
+        let fix = diags[0].fix.as_ref().expect("expected 4-span fix");
+        assert_eq!(fix.edits.len(), 4, "expected primary + 3 companion edits: {:?}", fix.edits);
+        assert_eq!(
+            fix.edits[0].replacement,
+            "private final java.time.format.DateTimeFormatter dateFormat;"
+        );
+        assert_eq!(
+            fix.edits[1].replacement,
+            "java.time.format.DateTimeFormatter.ofPattern(\"yyyy-MM-dd'T'HH:mm:ss'Z'\").withZone(java.time.ZoneOffset.UTC)"
+        );
+        assert_eq!(
+            fix.edits[2].replacement,
+            "// UTC zone applied via immutable DateTimeFormatter"
+        );
+        assert_eq!(fix.edits[3].replacement, "this.dateFormat.format(d.toInstant())");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
