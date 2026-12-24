@@ -1849,6 +1849,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "riffty_adapter_csharp_semantic"
+version = "0.4.2"
+dependencies = [
+ "riffty_adapter_csharp_fast",
+ "riffty_adapter_refaster",
+ "riffty_core",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "riffty_adapter_fs"
 version = "0.4.2"
 dependencies = [
@@ -1997,6 +2009,7 @@ dependencies = [
  "clap",
  "riffty_adapter_ast_grep",
  "riffty_adapter_csharp_fast",
+ "riffty_adapter_csharp_semantic",
  "riffty_adapter_fs",
  "riffty_adapter_infra",
  "riffty_adapter_java_fast",

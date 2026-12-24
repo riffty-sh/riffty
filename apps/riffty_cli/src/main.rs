@@ -22,6 +22,7 @@ use riffty_adapter_ast_grep::{AstGrepAdapter, count_test_integrity_ast};
 use riffty_adapter_fs::{FsWorkspaceAdapter, WorkspaceResolver};
 use riffty_adapter_java_fast::JavaFastAnalyzer;
 use riffty_adapter_csharp_fast::CSharpFastAnalyzer;
+use riffty_adapter_csharp_semantic::{CSharpSemanticAnalyzer, discover_csharp_sidecar_bundle};
 use riffty_adapter_rust_fast::RustFastAnalyzer;
 use riffty_adapter_plugin::{
     JavaPluginAdapter, discover_java_sidecar_bundle, hydrate_java_sidecar,
@@ -1556,7 +1557,16 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
     });
 
     registry.register(RustFastAnalyzer::with_refaster_rules(rust_yaml_rules));
-    registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_yaml_rules));
+    if !args.no_type_oracle
+        && let Some(cs_bundle) = discover_csharp_sidecar_bundle()
+    {
+        registry.register(CSharpSemanticAnalyzer::new(
+            Some(cs_bundle),
+            csharp_yaml_rules,
+        ));
+    } else {
+        registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_yaml_rules));
+    }
 
     let scoped_ranges = if let Some(diff_entries) = precomputed_diff_entries {
         let path_to_id: HashMap<String, FileId> = workspace_files
