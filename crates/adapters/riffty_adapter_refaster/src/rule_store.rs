@@ -1227,6 +1227,17 @@ pub fn csharp_rules_from_query(query: &SqliteQueryResult) -> Vec<RefasterYamlRul
         .collect()
 }
 
+/// Extracts `Language::Zig` Refaster rules from an already-queried SQLite result.
+pub fn zig_rules_from_query(query: &SqliteQueryResult) -> Vec<RefasterYamlRule> {
+    query
+        .activated_rules
+        .iter()
+        .filter(|spec| spec.language == Language::Zig)
+        .cloned()
+        .map(RefasterYamlRule::new)
+        .collect()
+}
+
 /// Auto-discovers local `.riffty/rules/*.yml` files in a workspace root.
 pub fn discover_local_workspace_rule_files(workspace_root: &Path) -> Vec<PathBuf> {
     let dir = workspace_root.join(".riffty").join("rules");

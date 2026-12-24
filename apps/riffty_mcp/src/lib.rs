@@ -406,6 +406,7 @@ pub fn execute_review_request_with_venv(
     let mut rust_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut go_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut csharp_rules: Vec<RefasterYamlRule> = Vec::new();
+    let mut zig_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rules_paths: Vec<PathBuf> = Vec::new();
     if let Some(yaml_path) = rules_path {
         let extra = RefasterYamlRule::from_yaml_file_for_language(yaml_path, Language::Python)?;
@@ -414,6 +415,7 @@ pub fn execute_review_request_with_venv(
         rust_rules.extend(RefasterYamlRule::rust_rules_from_file(yaml_path)?);
         go_rules.extend(RefasterYamlRule::go_rules_from_file(yaml_path)?);
         csharp_rules.extend(RefasterYamlRule::csharp_rules_from_file(yaml_path)?);
+        zig_rules.extend(RefasterYamlRule::zig_rules_from_file(yaml_path)?);
         rules_paths.push(yaml_path.to_path_buf());
     }
 
@@ -457,7 +459,7 @@ pub fn execute_review_request_with_venv(
     registry.register(RustFastAnalyzer::with_refaster_rules(rust_rules));
     registry.register(GoFastAnalyzer::with_refaster_rules(go_rules));
     registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_rules));
-    registry.register(ZigFastAnalyzer::default());
+    registry.register(ZigFastAnalyzer::with_refaster_rules(zig_rules));
 
     let facade = MultiLanguageReviewFacade {
         registry: &registry,
@@ -541,6 +543,7 @@ pub fn execute_check_request_with_venv(
     let mut rust_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut go_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut csharp_rules: Vec<RefasterYamlRule> = Vec::new();
+    let mut zig_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rules_paths: Vec<PathBuf> = Vec::new();
     if let Some(yaml_path) = rules_path {
         let extra = RefasterYamlRule::from_yaml_file_for_language(yaml_path, Language::Python)?;
@@ -549,6 +552,7 @@ pub fn execute_check_request_with_venv(
         rust_rules.extend(RefasterYamlRule::rust_rules_from_file(yaml_path)?);
         go_rules.extend(RefasterYamlRule::go_rules_from_file(yaml_path)?);
         csharp_rules.extend(RefasterYamlRule::csharp_rules_from_file(yaml_path)?);
+        zig_rules.extend(RefasterYamlRule::zig_rules_from_file(yaml_path)?);
         rules_paths.push(yaml_path.to_path_buf());
     }
 
@@ -592,7 +596,7 @@ pub fn execute_check_request_with_venv(
     registry.register(RustFastAnalyzer::with_refaster_rules(rust_rules));
     registry.register(GoFastAnalyzer::with_refaster_rules(go_rules));
     registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_rules));
-    registry.register(ZigFastAnalyzer::default());
+    registry.register(ZigFastAnalyzer::with_refaster_rules(zig_rules));
 
     let exts = registry.supported_extensions();
     let files = fs_adapter.discover_files(target_path, &exts)?;

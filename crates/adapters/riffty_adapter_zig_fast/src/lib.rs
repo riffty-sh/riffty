@@ -1,5 +1,5 @@
 use ast_grep_language::{LanguageExt, Zig};
-use riffty_adapter_refaster::RefasterYamlRule;
+use riffty_adapter_refaster::{RefasterYamlRule, evaluate_zig_refaster_rules};
 use riffty_core::{
     AnalysisProvenance, AnalysisTier, AnalyzePassRequest, AnalyzePassResponse, Applicability,
     ByteOffset, Diagnostic, Edit, FileId, Fix, Language, LanguageAnalyzerPort, LineIndex, Severity,
@@ -209,6 +209,14 @@ impl LanguageAnalyzerPort for ZigFastAnalyzer {
             let mut file_diags = Vec::new();
             if !is_zig_test_path(&wf.relative_path) && !wf.relative_path.ends_with(".zon") {
                 file_diags.extend(analyze_zig_builtin(wf.file_id, &wf.source));
+            }
+            if !self.refaster_rules.is_empty() {
+                file_diags.extend(evaluate_zig_refaster_rules(
+                    wf.file_id,
+                    &wf.relative_path,
+                    &wf.source,
+                    &self.refaster_rules,
+                ));
             }
 
             if let Some(scopes) = req.scoped_ranges {
@@ -1052,5 +1060,48 @@ pub fn f() void {
         assert_eq!(r1.provenance.language, Language::Zig);
         assert_eq!(r1.diagnostics.len(), 1);
         assert_eq!(r1.diagnostics, r2.diagnostics);
+    }
+
+    #[test]
+    fn custom_zig_refaster_yaml_rule_matches_and_fixes() {
+        let yaml = r#"
+rules:
+  - id: ZIG-CUSTOM-001
+    language: zig
+    name: zig-ban-old-rand
+    severity: warning
+    applicability: safe
+    message: "Prefer std.Random over deprecated std.rand."
+    pattern: 'std.rand.DefaultPrng.init($SEED)'
+    replace: 'std.Random.DefaultPrng.init($SEED)'
+    fix_title: "Upgrade to std.Random.DefaultPrng"
+"#;
+        let rules = riffty_adapter_refaster::RefasterYamlRule::zig_rules_from_str(yaml).unwrap();
+        assert_eq!(rules.len(), 1);
+        let analyzer = ZigFastAnalyzer::with_refaster_rules(rules);
+        let src = "const std = @import(\"std\");\npub fn f(s: u64) void { _ = std.rand.DefaultPrng.init(s); }\n";
+        let files = vec![WorkspaceFile {
+            file_id: FileId(1),
+            path: Path::new("src/rng.zig").to_path_buf(),
+            relative_path: "src/rng.zig".to_string(),
+            source: src.to_string(),
+        }];
+        let req = AnalyzePassRequest {
+            workspace_root: Path::new("."),
+            files: &files,
+            rules_paths: &[],
+            scoped_ranges: None,
+            allow_unsafe: false,
+            pass_index: 0,
+        };
+        let resp = analyzer.analyze_pass(&req).unwrap();
+        let custom: Vec<_> = resp
+            .diagnostics
+            .iter()
+            .filter(|d| d.rule_id == "ZIG-CUSTOM-001")
+            .collect();
+        assert_eq!(custom.len(), 1, "got {:?}", resp.diagnostics);
+        let fixed = apply_single_edit(src, custom[0]);
+        assert!(fixed.contains("std.Random.DefaultPrng.init(s)"));
     }
 }

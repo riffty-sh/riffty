@@ -39,7 +39,7 @@ pub fn evaluate_workspace_architecture(
             Language::Rust => extract_rust_edges(wf, &mut all_edges),
             Language::Go => extract_go_edges(wf, &mut all_edges),
             Language::CSharp => extract_csharp_edges(wf, &mut all_edges),
-            Language::Zig => {}
+            Language::Zig => extract_zig_edges(wf, &mut all_edges),
         }
     }
 
@@ -492,6 +492,67 @@ fn extract_go_quoted_import(spec: &str) -> Option<String> {
     }
 }
 
+fn zig_module_from_rel_path(rel_path: &str) -> String {
+    let norm = rel_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string();
+    let stripped = norm
+        .strip_suffix(".zig")
+        .or_else(|| norm.strip_suffix(".zon"))
+        .unwrap_or(&norm);
+    stripped.replace('/', ".")
+}
+
+fn extract_zig_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>) {
+    let from_module = zig_module_from_rel_path(&wf.relative_path);
+    let mut offset = 0usize;
+
+    for raw_line in wf.source.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        let leading = line.len() - trimmed.len();
+
+        if trimmed.starts_with("//") || trimmed.starts_with("\\\\") || trimmed.is_empty() {
+            offset += line_len;
+            continue;
+        }
+        let code = trimmed.split("//").next().unwrap_or("");
+        let mut cursor = 0usize;
+        while let Some(pos) = code[cursor..].find("@import(") {
+            let after_open = cursor + pos + "@import(".len();
+            let rest = code[after_open..].trim_start();
+            if let Some(after_quote) = rest.strip_prefix('"')
+                && let Some(end_quote) = after_quote.find('"')
+            {
+                let target_raw = after_quote[..end_quote].trim();
+                if !target_raw.is_empty() {
+                    let target = target_raw
+                        .trim_start_matches("./")
+                        .strip_suffix(".zig")
+                        .unwrap_or(target_raw)
+                        .replace('/', ".");
+                    let start = (offset + leading + cursor + pos) as u32;
+                    let end = (offset + line.len()) as u32;
+                    out.push(DependencyEdge {
+                        file_id: wf.file_id,
+                        language: Language::Zig,
+                        from_module: from_module.clone(),
+                        to_target: target,
+                        edge_kind: "import".to_string(),
+                        range: TextRange::new(start, end),
+                    });
+                }
+            }
+            cursor = after_open;
+        }
+
+        offset += line_len;
+    }
+}
+
 /// Fast single-pass linear scanner extracting fully-qualified Java type references
 /// (e.g. `java.nio.file.Files` in `java.nio.file.Files.readString(...)` or `new com.acme.infra.DbClient()`)
 /// while skipping string/char literals and `//` or `/* */` comments.
@@ -908,5 +969,30 @@ public class OrderService {
         let diags = evaluate_workspace_architecture(&cfg, &files, &[]);
         assert_eq!(diags.len(), 2, "expected 2 C# arch violations, got {diags:#?}");
         assert!(diags.iter().all(|d| d.rule_id == "ARCH-CS-001"));
+    }
+
+    #[test]
+    fn enforces_zig_import_forbid_rules() {
+        let cfg = ArchitectureConfig {
+            forbid: vec![ArchForbidRule {
+                id: "ARCH-ZIG-001".to_string(),
+                from: "src.domain.**".to_string(),
+                target: vec!["infra.**".to_string(), "db_driver".to_string()],
+                message: Some("Domain Zig modules must not import infra or db_driver".to_string()),
+            }],
+            layers: Vec::new(),
+            forbid_cycles: false,
+            cycle_slice_depth: None,
+        };
+        let zig_src = r#"
+// const ignored = @import("infra/secret.zig");
+const std = @import("std");
+const db = @import("infra/postgres.zig");
+const driver = @import("db_driver");
+"#;
+        let files = vec![wf(1, "src/domain/order.zig", zig_src)];
+        let diags = evaluate_workspace_architecture(&cfg, &files, &[]);
+        assert_eq!(diags.len(), 2, "expected 2 Zig arch violations, got {diags:#?}");
+        assert!(diags.iter().all(|d| d.rule_id == "ARCH-ZIG-001"));
     }
 }

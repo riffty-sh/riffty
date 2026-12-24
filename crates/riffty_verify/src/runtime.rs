@@ -285,6 +285,36 @@ fn detect_dotnet_runtime(repo_root: &Path) -> Option<(String, String)> {
 }
 
 /// Gate 2: Deterministic target-runtime applicability check against project manifests.
+fn detect_zig_runtime(repo_root: &Path) -> Option<(String, String)> {
+    let zon = repo_root.join("build.zig.zon");
+    if zon.is_file() {
+        let text = fs::read_to_string(&zon).ok()?;
+        let mut min_ver: Option<String> = None;
+        for line in text.lines() {
+            let trimmed = line.split("//").next().unwrap_or("").trim();
+            if let Some(rest) = trimmed.strip_prefix(".minimum_zig_version")
+                && let Some((_, val)) = rest.split_once('=')
+            {
+                let v = val.trim().trim_end_matches(',').trim().trim_matches('"');
+                if !v.is_empty() {
+                    min_ver = Some(v.to_string());
+                    break;
+                }
+            }
+        }
+        let label = match min_ver {
+            Some(v) => format!("Zig >={v}"),
+            None => "Zig (unspecified in build.zig.zon)".to_string(),
+        };
+        return Some((label, "build.zig.zon".to_string()));
+    }
+    let build_zig = repo_root.join("build.zig");
+    if build_zig.is_file() {
+        return Some(("Zig (build.zig)".to_string(), "build.zig".to_string()));
+    }
+    None
+}
+
 pub fn check_target_runtime(repo_root: &Path, rule_id: Option<&str>) -> RuntimeReport {
     let rule_upper = rule_id.unwrap_or("").to_ascii_uppercase();
 
@@ -318,6 +348,17 @@ pub fn check_target_runtime(repo_root: &Path, rule_id: Option<&str>) -> RuntimeR
             declared_runtime: Some(declared.clone()),
             manifest_path: Some(manifest.clone()),
             detail: format!("Target .NET/C# runtime `{declared}` detected via {manifest}."),
+        };
+    }
+
+    if let Some((declared, manifest)) = detect_zig_runtime(repo_root) {
+        return RuntimeReport {
+            status: GateStatus::Pass,
+            applicability: RuntimeApplicability::ActiveOnTargetRuntime,
+            detected_ecosystem: Some("zig".to_string()),
+            declared_runtime: Some(declared.clone()),
+            manifest_path: Some(manifest.clone()),
+            detail: format!("Target Zig runtime `{declared}` detected via {manifest}."),
         };
     }
 
@@ -450,6 +491,33 @@ mod tests {
         assert_eq!(report.detected_ecosystem.as_deref(), Some("csharp"));
         assert_eq!(report.declared_runtime.as_deref(), Some(".NET (net11.0)"));
         assert_eq!(report.manifest_path.as_deref(), Some("App.csproj"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_zig_build_and_zon_runtimes() {
+        let dir = std::env::temp_dir().join(format!("riffty-zig-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("build.zig"), "const std = @import(\"std\");\n").unwrap();
+        let build_report = check_target_runtime(&dir, None);
+        assert_eq!(build_report.status, GateStatus::Pass);
+        assert_eq!(build_report.detected_ecosystem.as_deref(), Some("zig"));
+        assert_eq!(build_report.declared_runtime.as_deref(), Some("Zig (build.zig)"));
+        assert_eq!(build_report.manifest_path.as_deref(), Some("build.zig"));
+
+        fs::write(
+            dir.join("build.zig.zon"),
+            ".{\n    .name = .demo,\n    .version = \"0.1.0\",\n    .minimum_zig_version = \"0.14.0\",\n}\n",
+        )
+        .unwrap();
+        let zon_report = check_target_runtime(&dir, Some("ZIG-001"));
+        assert_eq!(zon_report.status, GateStatus::Pass);
+        assert_eq!(zon_report.detected_ecosystem.as_deref(), Some("zig"));
+        assert_eq!(zon_report.declared_runtime.as_deref(), Some("Zig >=0.14.0"));
+        assert_eq!(zon_report.manifest_path.as_deref(), Some("build.zig.zon"));
 
         let _ = fs::remove_dir_all(&dir);
     }

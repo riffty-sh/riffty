@@ -1374,6 +1374,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
     let mut rust_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut go_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut csharp_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
+    let mut zig_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rules_paths: Vec<PathBuf> = Vec::new();
     load_rules_from_inputs(
         &effective_rules,
@@ -1384,6 +1385,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
         &mut rust_yaml_rules,
         &mut go_yaml_rules,
         &mut csharp_yaml_rules,
+        &mut zig_yaml_rules,
         &mut rules_paths,
     )?;
 
@@ -1587,7 +1589,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
     } else {
         registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_yaml_rules));
     }
-    registry.register(ZigFastAnalyzer::default());
+    registry.register(ZigFastAnalyzer::with_refaster_rules(zig_yaml_rules));
 
     let scoped_ranges = if let Some(diff_entries) = precomputed_diff_entries {
         let path_to_id: HashMap<String, FileId> = workspace_files
@@ -2729,6 +2731,7 @@ fn load_rules_from_inputs(
     rust_yaml_rules: &mut Vec<RefasterYamlRule>,
     go_yaml_rules: &mut Vec<RefasterYamlRule>,
     csharp_yaml_rules: &mut Vec<RefasterYamlRule>,
+    zig_yaml_rules: &mut Vec<RefasterYamlRule>,
     loaded_paths: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let expanded = expand_rule_inputs(inputs)?;
@@ -2757,6 +2760,7 @@ fn load_rules_from_inputs(
             rust_yaml_rules.extend(riffty_adapter_refaster::rust_rules_from_query(&query));
             go_yaml_rules.extend(riffty_adapter_refaster::go_rules_from_query(&query));
             csharp_yaml_rules.extend(riffty_adapter_refaster::csharp_rules_from_query(&query));
+            zig_yaml_rules.extend(riffty_adapter_refaster::zig_rules_from_query(&query));
             loaded_paths.push(rules_path);
         } else {
             let yaml_rules =
@@ -2767,6 +2771,7 @@ fn load_rules_from_inputs(
             rust_yaml_rules.extend(RefasterYamlRule::rust_rules_from_file(&rules_path)?);
             go_yaml_rules.extend(RefasterYamlRule::go_rules_from_file(&rules_path)?);
             csharp_yaml_rules.extend(RefasterYamlRule::csharp_rules_from_file(&rules_path)?);
+            zig_yaml_rules.extend(RefasterYamlRule::zig_rules_from_file(&rules_path)?);
             loaded_paths.push(rules_path);
         }
     }
@@ -2786,6 +2791,7 @@ fn load_rules_from_inputs(
             rust_yaml_rules.extend(RefasterYamlRule::rust_rules_from_file(&local_rule_file)?);
             go_yaml_rules.extend(RefasterYamlRule::go_rules_from_file(&local_rule_file)?);
             csharp_yaml_rules.extend(RefasterYamlRule::csharp_rules_from_file(&local_rule_file)?);
+            zig_yaml_rules.extend(RefasterYamlRule::zig_rules_from_file(&local_rule_file)?);
             loaded_paths.push(local_rule_file);
         }
     }
@@ -3522,6 +3528,7 @@ mod approve_tests {
         let mut rust_single = Vec::new();
         let mut go_single = Vec::new();
         let mut csharp_single = Vec::new();
+        let mut zig_single = Vec::new();
         let mut loaded_single = Vec::new();
         load_rules_from_inputs(
             std::slice::from_ref(&single_file),
@@ -3532,6 +3539,7 @@ mod approve_tests {
             &mut rust_single,
             &mut go_single,
             &mut csharp_single,
+            &mut zig_single,
             &mut loaded_single,
         )
         .expect("single file should load");
@@ -3555,6 +3563,7 @@ mod approve_tests {
         let mut rust_dir = Vec::new();
         let mut go_dir = Vec::new();
         let mut csharp_dir = Vec::new();
+        let mut zig_dir = Vec::new();
         let mut loaded_dir = Vec::new();
         load_rules_from_inputs(
             std::slice::from_ref(&rules_dir),
@@ -3565,6 +3574,7 @@ mod approve_tests {
             &mut rust_dir,
             &mut go_dir,
             &mut csharp_dir,
+            &mut zig_dir,
             &mut loaded_dir,
         )
         .expect("directory should load");
@@ -3604,6 +3614,7 @@ mod approve_tests {
         let mut rust_merged = Vec::new();
         let mut go_merged = Vec::new();
         let mut csharp_merged = Vec::new();
+        let mut zig_merged = Vec::new();
         let mut loaded_merged = Vec::new();
         load_rules_from_inputs(
             &repeated_inputs,
@@ -3614,6 +3625,7 @@ mod approve_tests {
             &mut rust_merged,
             &mut go_merged,
             &mut csharp_merged,
+            &mut zig_merged,
             &mut loaded_merged,
         )
         .expect("repeated --rules should merge cleanly");
@@ -3653,6 +3665,7 @@ mod approve_tests {
         let mut rust_err = Vec::new();
         let mut go_err = Vec::new();
         let mut csharp_err = Vec::new();
+        let mut zig_err = Vec::new();
         let mut loaded_err = Vec::new();
         let parse_err = load_rules_from_inputs(
             std::slice::from_ref(&broken_yaml),
@@ -3663,6 +3676,7 @@ mod approve_tests {
             &mut rust_err,
             &mut go_err,
             &mut csharp_err,
+            &mut zig_err,
             &mut loaded_err,
         )
         .expect_err("malformed YAML must return parse error");
