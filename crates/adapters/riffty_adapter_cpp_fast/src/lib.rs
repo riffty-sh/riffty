@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use ast_grep_core::Node;
 use ast_grep_language::{Cpp, LanguageExt};
-use riffty_adapter_refaster::RefasterYamlRule;
+use riffty_adapter_refaster::{RefasterYamlRule, evaluate_cpp_refaster_rules};
 use riffty_core::{
     AnalysisProvenance, AnalysisTier, AnalyzePassRequest, AnalyzePassResponse, Applicability,
     ByteOffset, Diagnostic, Edit, FileId, Fix, Language, LanguageAnalyzerPort, LineIndex, Severity,
@@ -212,6 +212,14 @@ impl LanguageAnalyzerPort for CppFastAnalyzer {
             let mut file_diags = Vec::new();
             if !is_cpp_vendor_or_generated_path(&wf.relative_path) {
                 file_diags.extend(analyze_cpp_builtin(wf.file_id, &wf.source));
+            }
+            if !self.refaster_rules.is_empty() {
+                file_diags.extend(evaluate_cpp_refaster_rules(
+                    wf.file_id,
+                    &wf.relative_path,
+                    &wf.source,
+                    &self.refaster_rules,
+                ));
             }
 
             if let Some(scopes) = req.scoped_ranges {
@@ -1012,5 +1020,44 @@ void f(char* buf, const char* user) {
         assert_eq!(resp1.provenance.tier, AnalysisTier::Tier1Syntactic);
         assert_eq!(resp1.diagnostics.len(), 3);
         assert!(elapsed_ms < 50, "expected < 50ms, took {elapsed_ms}ms");
+    }
+
+    #[test]
+    fn evaluates_custom_cpp_refaster_yaml_rules() {
+        let yaml = r#"
+rules:
+  - id: CPP-CUSTOM-001
+    language: cpp
+    name: replace-atoi-with-stoi
+    severity: warning
+    applicability: safe
+    message: "Prefer std::stoi over atoi for error checking."
+    pattern: 'atoi($X)'
+    replace: 'std::stoi($X)'
+"#;
+        let rules = riffty_adapter_refaster::RefasterYamlRule::cpp_rules_from_str(yaml)
+            .expect("parse cpp yaml");
+        let analyzer = CppFastAnalyzer::with_refaster_rules(rules);
+        let wf = WorkspaceFile {
+            file_id: FileId(1),
+            path: PathBuf::from("src/parse.cpp"),
+            relative_path: "src/parse.cpp".to_string(),
+            source: "int parse(const char* s) { return atoi(s); }\n".to_string(),
+        };
+        let files = vec![wf];
+        let root = PathBuf::from(".");
+        let req = AnalyzePassRequest {
+            workspace_root: root.as_path(),
+            files: &files,
+            rules_paths: &[],
+            allow_unsafe: false,
+            pass_index: 0,
+            scoped_ranges: None,
+        };
+        let resp = analyzer.analyze_pass(&req).expect("analyze");
+        assert_eq!(resp.diagnostics.len(), 1);
+        assert_eq!(resp.diagnostics[0].rule_id, "CPP-CUSTOM-001");
+        let fix = resp.diagnostics[0].fix.as_ref().expect("expected fix");
+        assert_eq!(fix.edits[0].replacement, "std::stoi(s)");
     }
 }

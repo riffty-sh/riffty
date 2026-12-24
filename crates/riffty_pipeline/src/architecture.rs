@@ -39,7 +39,7 @@ pub fn evaluate_workspace_architecture(
             Language::Rust => extract_rust_edges(wf, &mut all_edges),
             Language::Go => extract_go_edges(wf, &mut all_edges),
             Language::CSharp => extract_csharp_edges(wf, &mut all_edges),
-            Language::Cpp => {}
+            Language::Cpp => extract_cpp_edges(wf, &mut all_edges),
         }
     }
 
@@ -734,6 +734,89 @@ fn extract_csharp_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>) {
     }
 }
 
+fn cpp_module_from_rel_path(rel_path: &str) -> String {
+    let norm = rel_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string();
+    let trimmed = norm
+        .strip_suffix(".cpp")
+        .or_else(|| norm.strip_suffix(".cc"))
+        .or_else(|| norm.strip_suffix(".cxx"))
+        .or_else(|| norm.strip_suffix(".hpp"))
+        .or_else(|| norm.strip_suffix(".hh"))
+        .or_else(|| norm.strip_suffix(".hxx"))
+        .unwrap_or(&norm);
+    trimmed.replace('/', ".")
+}
+
+fn extract_cpp_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>) {
+    let from_module = cpp_module_from_rel_path(&wf.relative_path);
+    let mut offset = 0usize;
+    let mut in_block_comment = false;
+
+    for raw_line in wf.source.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        let leading = line.len() - trimmed.len();
+
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            offset += line_len;
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            offset += line_len;
+            continue;
+        }
+        if trimmed.starts_with("//") {
+            offset += line_len;
+            continue;
+        }
+
+        if let Some(after_hash) = trimmed.strip_prefix('#') {
+            let after_hash = after_hash.trim_start();
+            if let Some(rest) = after_hash.strip_prefix("include") {
+                let rest = rest.trim_start();
+                let target_raw = if let Some(inner) = rest.strip_prefix('<') {
+                    inner.split('>').next()
+                } else if let Some(inner) = rest.strip_prefix('"') {
+                    inner.split('"').next()
+                } else {
+                    None
+                };
+                if let Some(header) = target_raw {
+                    let clean = header.trim().replace('\\', "/");
+                    if !clean.is_empty() {
+                        let normalized = clean
+                            .trim_start_matches("./")
+                            .trim_start_matches("../")
+                            .replace('/', ".");
+                        let start = (offset + leading) as u32;
+                        let end = (offset + line.len()) as u32;
+                        out.push(DependencyEdge {
+                            file_id: wf.file_id,
+                            language: Language::Cpp,
+                            from_module: from_module.clone(),
+                            to_target: normalized,
+                            edge_kind: "include".to_string(),
+                            range: TextRange::new(start, end),
+                        });
+                    }
+                }
+            }
+        }
+        offset += line_len;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,5 +991,31 @@ public class OrderService {
         let diags = evaluate_workspace_architecture(&cfg, &files, &[]);
         assert_eq!(diags.len(), 2, "expected 2 C# arch violations, got {diags:#?}");
         assert!(diags.iter().all(|d| d.rule_id == "ARCH-CS-001"));
+    }
+
+    #[test]
+    fn enforces_cpp_include_forbid_rules() {
+        let cfg = ArchitectureConfig {
+            forbid: vec![ArchForbidRule {
+                id: "ARCH-CPP-001".to_string(),
+                from: "src.domain.**".to_string(),
+                target: vec!["infra.**".to_string()],
+                message: Some("Domain C++ translation units must not include infra headers".to_string()),
+            }],
+            layers: Vec::new(),
+            forbid_cycles: false,
+            cycle_slice_depth: None,
+        };
+        let cpp_src = r#"
+#include <vector>
+// #include "infra/commented.hpp"
+#include "infra/db/postgres.hpp"
+#include <infra/http_client.hpp>
+int main() { return 0; }
+"#;
+        let files = vec![wf(1, "src/domain/order.cpp", cpp_src)];
+        let diags = evaluate_workspace_architecture(&cfg, &files, &[]);
+        assert_eq!(diags.len(), 2, "expected 2 C++ arch violations, got {diags:#?}");
+        assert!(diags.iter().all(|d| d.rule_id == "ARCH-CPP-001"));
     }
 }

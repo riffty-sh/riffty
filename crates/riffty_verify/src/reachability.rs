@@ -51,7 +51,24 @@ pub fn is_test_or_benchmark_path(rel_path: &Path) -> bool {
 fn is_supported_source_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("java" | "py" | "ts" | "tsx" | "js" | "jsx" | "rs" | "cs" | "go" | "kt")
+        Some(
+            "java"
+                | "py"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "rs"
+                | "cs"
+                | "go"
+                | "kt"
+                | "cpp"
+                | "cc"
+                | "cxx"
+                | "hpp"
+                | "hh"
+                | "hxx"
+        )
     )
 }
 
