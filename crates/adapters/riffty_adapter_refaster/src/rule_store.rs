@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use riffty_adapter_ast_grep::{
-    AstGrepAdapter, AstGrepCSharpAdapter, AstGrepGoAdapter, AstGrepJavaAdapter,
+    AstGrepAdapter, AstGrepCSharpAdapter, AstGrepCppAdapter, AstGrepGoAdapter, AstGrepJavaAdapter,
     AstGrepJsTsAdapter, AstGrepRustAdapter,
 };
 use riffty_core::{Language, PatternMatcherPort, RulePlugin};
@@ -307,6 +307,34 @@ rules:
         - 'var h = SHA256.Create();'
 "#
         ),
+        Language::Cpp => format!(
+            r#"pack: {clean_slug}
+rules:
+  - id: {rule_id}
+    language: cpp
+    name: {clean_slug}
+    severity: error
+    applicability: safe
+    intent: security
+    effect: correctness
+    confidence: high
+    tags:
+      - crypto
+      - hash
+    message: "Avoid weak EVP_md5() digest; use EVP_sha256() (CWE-327)."
+    pattern: 'EVP_md5()'
+    replace: 'EVP_sha256()'
+    fix_title: "Replace EVP_md5() with EVP_sha256()"
+    tests:
+      must_match:
+        - 'const EVP_MD* md = EVP_md5();'
+      must_fix:
+        - input: 'const EVP_MD* md = EVP_md5();'
+          expected: 'const EVP_MD* md = EVP_sha256();'
+      must_not_match:
+        - 'const EVP_MD* md = EVP_sha256();'
+"#
+        ),
     }
 }
 
@@ -523,6 +551,9 @@ fn match_pattern_for_lang(
             .find_matches(source, pattern)
             .unwrap_or_default(),
         Language::CSharp => AstGrepCSharpAdapter
+            .find_matches(source, pattern)
+            .unwrap_or_default(),
+        Language::Cpp => AstGrepCppAdapter
             .find_matches(source, pattern)
             .unwrap_or_default(),
     }
@@ -1157,7 +1188,7 @@ pub fn load_rules_from_sqlite_for_workspace(
             Language::Python => py_rules.push(Box::new(RefasterYamlRule::new(spec.clone()))),
             Language::JsTs => jsts_rules.push(RefasterYamlRule::new(spec.clone())),
             Language::Java => java_rules.push(RefasterYamlRule::new(spec.clone())),
-            Language::Rust | Language::Go | Language::CSharp => {}
+            Language::Rust | Language::Go | Language::CSharp | Language::Cpp => {}
         }
     }
     Ok((py_rules, jsts_rules, java_rules, query))
@@ -1224,6 +1255,7 @@ fn lang_str(lang: Language) -> &'static str {
         Language::Rust => "rust",
         Language::Go => "go",
         Language::CSharp => "csharp",
+        Language::Cpp => "cpp",
     }
 }
 

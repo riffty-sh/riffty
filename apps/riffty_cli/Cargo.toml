@@ -20,6 +20,7 @@ riffty_adapter_go_fast.workspace = true
 riffty_adapter_go_semantic.workspace = true
 riffty_adapter_csharp_fast.workspace = true
 riffty_adapter_csharp_semantic.workspace = true
+riffty_adapter_cpp_fast.workspace = true
 riffty_adapter_tsrs.workspace = true
 riffty_adapter_plugin.workspace = true
 riffty_adapter_refaster.workspace = true

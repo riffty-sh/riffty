@@ -39,6 +39,7 @@ pub fn evaluate_workspace_architecture(
             Language::Rust => extract_rust_edges(wf, &mut all_edges),
             Language::Go => extract_go_edges(wf, &mut all_edges),
             Language::CSharp => extract_csharp_edges(wf, &mut all_edges),
+            Language::Cpp => {}
         }
     }
 

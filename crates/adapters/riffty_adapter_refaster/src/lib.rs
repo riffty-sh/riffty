@@ -633,6 +633,10 @@ impl RefasterYamlRule {
                 Language::Rust => (format!("use {old_m};"), format!("use {new_m};")),
                 Language::Go => (format!("\"{old_m}\""), format!("\"{new_m}\"")),
                 Language::CSharp => (format!("using {old_m};"), format!("using {new_m};")),
+                Language::Cpp => (
+                    format!("#include <{old_m}>"),
+                    format!("#include <{new_m}>"),
+                ),
             };
             let import_tags = if defaults.tags.is_empty() {
                 vec!["migration".to_string(), "rename-import".to_string()]

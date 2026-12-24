@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ast_grep_core::Pattern;
-use ast_grep_language::{CSharp, Go, Java, JavaScript, LanguageExt, Python, Rust, Tsx, TypeScript};
+use ast_grep_language::{
+    CSharp, Cpp, Go, Java, JavaScript, LanguageExt, Python, Rust, Tsx, TypeScript,
+};
 use riffty_core::{CapturedMetavar, PatternMatch, PatternMatcherPort, TextRange};
 
 /// Primary `PatternMatcherPort` adapter powered by `ast-grep-core` + `ast-grep-language::Python`.
@@ -160,6 +162,48 @@ pub struct AstGrepCSharpAdapter;
 impl PatternMatcherPort for AstGrepCSharpAdapter {
     fn find_matches(&self, source: &str, pattern: &str) -> Result<Vec<PatternMatch>, String> {
         find_matches_with_lang(CSharp, source, pattern)
+    }
+}
+
+/// `PatternMatcherPort` adapter for C++ powered by `ast-grep-core` + `ast-grep-language::Cpp`.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct AstGrepCppAdapter;
+
+impl PatternMatcherPort for AstGrepCppAdapter {
+    fn find_matches(&self, source: &str, pattern: &str) -> Result<Vec<PatternMatch>, String> {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            return Err("pattern must not be empty".to_string());
+        }
+        if let Ok(direct) = find_matches_with_lang(Cpp, source, trimmed)
+            && !direct.is_empty()
+        {
+            return Ok(direct);
+        }
+        // Fallback: C++ function-body statement/expression context for fragments that
+        // tree-sitter-cpp cannot parse standalone at translation_unit root.
+        let fn_ctx = format!("void __riffty_ctx__() {{\n{trimmed};\n}}");
+        let preprocessed = ast_grep_core::Language::pre_process_pattern(&Cpp, &fn_ctx);
+        let parsed = Cpp.ast_grep(preprocessed.as_ref());
+        if let Some(block) = parsed.root().dfs().find(|n| n.kind() == "compound_statement")
+            && let Some(stmt) = block.children().find(|c| c.is_named())
+        {
+            let target_kind = if stmt.kind() == "expression_statement" {
+                stmt.children()
+                    .find(|c| c.is_named())
+                    .map(|c| c.kind().to_string())
+                    .unwrap_or_else(|| stmt.kind().to_string())
+            } else {
+                stmt.kind().to_string()
+            };
+            if let Ok(pat) = Pattern::contextual(&fn_ctx, &target_kind, Cpp) {
+                let matches = collect_matches_for_pattern(Cpp, source, trimmed, &pat);
+                if !matches.is_empty() {
+                    return Ok(matches);
+                }
+            }
+        }
+        Ok(Vec::new())
     }
 }
 

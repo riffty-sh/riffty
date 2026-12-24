@@ -32,6 +32,8 @@ pub enum Language {
     Go,
     #[serde(rename = "csharp", alias = "cs", alias = "c_sharp")]
     CSharp,
+    #[serde(rename = "cpp", alias = "cxx", alias = "cc", alias = "c++")]
+    Cpp,
 }
 
 impl Language {
@@ -46,6 +48,7 @@ impl Language {
             Language::Rust => "rust",
             Language::Go => "go",
             Language::CSharp => "csharp",
+            Language::Cpp => "cpp",
         }
     }
 
@@ -57,6 +60,7 @@ impl Language {
             "rs" => Some(Language::Rust),
             "go" => Some(Language::Go),
             "cs" => Some(Language::CSharp),
+            "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Some(Language::Cpp),
             _ => None,
         }
     }
@@ -2271,6 +2275,21 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<Language>(alias).unwrap(),
                 Language::CSharp
+            );
+        }
+        for ext in ["cpp", "cc", "cxx", "hpp", "hh", "hxx", "CPP", "HPP"] {
+            assert_eq!(
+                Language::from_extension(ext),
+                Some(Language::Cpp),
+                "expected Language::Cpp for extension `{ext}`"
+            );
+        }
+        assert_eq!(Language::Cpp.as_str(), "cpp");
+        assert_eq!(serde_json::to_string(&Language::Cpp).unwrap(), "\"cpp\"");
+        for alias in ["\"cpp\"", "\"cxx\"", "\"cc\"", "\"c++\""] {
+            assert_eq!(
+                serde_json::from_str::<Language>(alias).unwrap(),
+                Language::Cpp
             );
         }
         assert_eq!(Language::from_extension("json"), None);
