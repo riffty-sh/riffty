@@ -166,6 +166,42 @@ pub const BUG_HUNT_JSTS_RULE_DOCS: &[JsTsRuleDoc] = &[
             "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/sort",
         ),
     },
+    JsTsRuleDoc {
+        id: "JSTS-SEC-CFG-GUARD-DOMINANCE-001",
+        name: "cfg-guard-dominance-bypass",
+        language: Language::JsTs,
+        severity: Severity::Error,
+        default_applicability: "ManualOnly",
+        summary: "Early `return` inside a `catch` block of a validator/authorizer bypasses a subsequent `if (...) throw` security guard.",
+        rationale: "When a `validate*`/`authorize*`/`check*`/`verify*` function returns early from a `catch` fallback branch before trailing `if (...) throw` checks (such as `.git` or permission guards), every caller hitting the fallback silently bypasses those security invariants.",
+        bad_example: "export async function validatePath(p, root) { try { resolved = await realpath(p); } catch { return initialPath; } if (isForbidden(resolved)) throw new Error(); return resolved; }",
+        good_example: "export async function validatePath(p, root) { try { resolved = await realpath(p); } catch { resolved = initialPath; } if (isForbidden(resolved)) throw new Error(); return resolved; }",
+        reference_url: Some("https://cwe.mitre.org/data/definitions/863.html"),
+    },
+    JsTsRuleDoc {
+        id: "JSTS-SEC-SANDBOX-SECRET-FILE-001",
+        name: "sandbox-secret-file-exposure",
+        language: Language::JsTs,
+        severity: Severity::Error,
+        default_applicability: "ManualOnly",
+        summary: "Writing a private key or secret file with POSIX `0o600`/`0o400` mode inside a same-UID sandbox runtime without `denyRead`/`credentialDenyOnly` isolation.",
+        rationale: "On macOS Seatbelt and Linux bwrap, sandboxed child processes execute under the same UID as the host. POSIX mode `0o600` provides zero isolation against untrusted sandboxed code unless the key path is explicitly added to `denyRead` / `credentialDenyOnly` (or kept in memory only).",
+        bad_example: "writeFileSync(keyPath, keyPem, { mode: 0o600 });",
+        good_example: "// Keep ephemeral key in memory only, or add keyPath to credentialDenyOnly / denyRead.",
+        reference_url: Some("https://cwe.mitre.org/data/definitions/732.html"),
+    },
+    JsTsRuleDoc {
+        id: "JSTS-SEC-SPAWN-ENV-SCRUB-001",
+        name: "spawn-unscrubbed-env",
+        language: Language::JsTs,
+        severity: Severity::Warning,
+        default_applicability: "ManualOnly",
+        summary: "`spawn()`/`execFile()` called without an explicit `env` object inherits full `process.env` (including CI tokens and workflow secrets).",
+        rationale: "Node.js `child_process.spawn` defaults `options.env` to `process.env`. In CI actions, plugin installers, or agent/sandbox runners, omitting `env` leaks ambient credentials and OIDC tokens to child subprocesses. Pass a scrubbed `env` object explicitly.",
+        bad_example: "spawn(cli, args, { stdio: \"inherit\" });",
+        good_example: "spawn(cli, args, { stdio: \"inherit\", env: buildScrubbedEnv() });",
+        reference_url: Some("https://cwe.mitre.org/data/definitions/526.html"),
+    },
 ];
 
 /// Returns `true` when `path` belongs to a test, spec, mock, fixture, or benchmark suite.
@@ -225,12 +261,34 @@ pub fn analyze_bug_hunt_rules(
     let mut module_numeric_maps: HashSet<String> = HashSet::new();
     collect_module_bindings(program, &mut module_const_arrays, &mut module_numeric_maps);
 
+    let path_lower = path.to_string_lossy().to_ascii_lowercase();
+    let src_lower = source.to_ascii_lowercase();
+    let check_sandbox_secret_file = (path_lower.contains("sandbox")
+        || src_lower.contains("sandbox")
+        || src_lower.contains("seatbelt")
+        || src_lower.contains("bwrap")
+        || src_lower.contains("mitmca")
+        || src_lower.contains("mitm-ca"))
+        && !source.contains("denyRead")
+        && !source.contains("credentialDenyOnly");
+    let check_spawn_env_scrub = path_lower.contains("plugin")
+        || path_lower.contains("action")
+        || path_lower.contains("sandbox")
+        || path_lower.contains("agent")
+        || path_lower.contains("mcp")
+        || src_lower.contains("process.env")
+        || src_lower.contains("plugin")
+        || src_lower.contains("github_token")
+        || src_lower.contains("all_inputs");
+
     let mut visitor = BugHuntVisitor {
         file_id,
         source,
         line_index,
         module_const_arrays,
         module_numeric_maps,
+        check_sandbox_secret_file,
+        check_spawn_env_scrub,
         in_exported_api: false,
         in_exported_class: false,
         func_depth: 0,
@@ -318,6 +376,8 @@ struct BugHuntVisitor<'a> {
     line_index: &'a LineIndex,
     module_const_arrays: HashSet<String>,
     module_numeric_maps: HashSet<String>,
+    check_sandbox_secret_file: bool,
+    check_spawn_env_scrub: bool,
     in_exported_api: bool,
     in_exported_class: bool,
     func_depth: usize,
@@ -483,7 +543,7 @@ impl<'a> BugHuntVisitor<'a> {
 
     fn analyze_function_like(
         &mut self,
-        _name: Option<&str>,
+        name: Option<&str>,
         params: &FormalParameters<'a>,
         stmts: Option<&[Statement<'a>]>,
         _is_arrow: bool,
@@ -495,6 +555,17 @@ impl<'a> BugHuntVisitor<'a> {
 
         self.func_depth += 1;
         let param_names = collect_param_names(params);
+
+        // Rule 11 (Security): CFG Guard Dominance Bypass in validate*/authorize*/check*/verify*
+        if let Some(fn_name) = name {
+            self.check_cfg_guard_dominance(fn_name, stmts);
+        }
+
+        // Rule 12 (Security): Sandbox secret/key file written with 0o600/0o400 without denyRead
+        self.check_sandbox_secret_file_in_stmts(stmts);
+
+        // Rule 13 (Security): spawn/execFile without explicit scrubbed env in runner/CI/plugin code
+        self.check_spawn_env_scrub_in_stmts(stmts);
 
         // Rule 2: Static timezone offset cached inside plugin/module factory
         if is_plugin_factory_candidate && stmts_contain_nested_function(stmts) {
@@ -1339,6 +1410,264 @@ impl<'a> BugHuntVisitor<'a> {
                 Severity::Warning,
                 range,
                 "Formatting an unrounded modulo (`%`) result can emit floating-point artifacts for fractional inputs; round/truncate before formatting.".to_string(),
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 11 (Security): JSTS-SEC-CFG-GUARD-DOMINANCE-001
+    // -------------------------------------------------------------------------
+    fn check_cfg_guard_dominance(&mut self, fn_name: &str, stmts: &[Statement<'a>]) {
+        let lower = fn_name.to_ascii_lowercase();
+        let is_validator = lower.starts_with("validate")
+            || lower.starts_with("authorize")
+            || lower.starts_with("verify")
+            || lower.starts_with("check")
+            || lower.starts_with("assert");
+        if !is_validator {
+            return;
+        }
+
+        // Count `if (...) { ... throw ... }` guards inside a statement list (without crossing nested functions).
+        fn count_if_throw_guards(stmts: &[Statement<'_>]) -> usize {
+            struct IfThrowCounter {
+                in_if: bool,
+                count: usize,
+            }
+            impl<'a> Visit<'a> for IfThrowCounter {
+                fn visit_function(&mut self, _it: &Function<'a>, _flags: ScopeFlags) {}
+                fn visit_arrow_function_expression(&mut self, _it: &ArrowFunctionExpression<'a>) {}
+                fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
+                    let prev = self.in_if;
+                    self.in_if = true;
+                    walk::walk_if_statement(self, it);
+                    self.in_if = prev;
+                }
+                fn visit_throw_statement(&mut self, _it: &oxc_ast::ast::ThrowStatement<'a>) {
+                    if self.in_if {
+                        self.count += 1;
+                    }
+                }
+            }
+            let mut counter = IfThrowCounter {
+                in_if: false,
+                count: 0,
+            };
+            for s in stmts {
+                counter.visit_statement(s);
+            }
+            counter.count
+        }
+
+        // Collect all `return` statements inside a catch handler without crossing nested functions.
+        fn collect_catch_returns(stmts: &[Statement<'_>], out: &mut Vec<TextRange>) {
+            struct CatchReturnCollector<'b> {
+                out: &'b mut Vec<TextRange>,
+            }
+            impl<'a> Visit<'a> for CatchReturnCollector<'_> {
+                fn visit_function(&mut self, _it: &Function<'a>, _flags: ScopeFlags) {}
+                fn visit_arrow_function_expression(&mut self, _it: &ArrowFunctionExpression<'a>) {}
+                fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+                    self.out.push(TextRange::new(it.span.start, it.span.end));
+                }
+            }
+            let mut collector = CatchReturnCollector { out };
+            for s in stmts {
+                collector.visit_statement(s);
+            }
+        }
+
+        let mut hits: Vec<TextRange> = Vec::new();
+        for (idx, stmt) in stmts.iter().enumerate() {
+            let Statement::TryStatement(try_stmt) = stmt else {
+                continue;
+            };
+            let Some(handler) = &try_stmt.handler else {
+                continue;
+            };
+            let trailing_guards = count_if_throw_guards(&stmts[idx + 1..]);
+            if trailing_guards == 0 {
+                continue;
+            }
+            let catch_guards = count_if_throw_guards(&handler.body.body);
+            if trailing_guards <= catch_guards {
+                continue;
+            }
+            collect_catch_returns(&handler.body.body, &mut hits);
+        }
+
+        for range in hits {
+            self.push_diag(
+                "JSTS-SEC-CFG-GUARD-DOMINANCE-001",
+                "cfg-guard-dominance-bypass",
+                Severity::Error,
+                range,
+                format!(
+                    "Early `return` inside `catch` in `{fn_name}` bypasses trailing `if (...) throw` security guard(s); assign the fallback value and let execution flow through all post-try guards."
+                ),
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 12 (Security): JSTS-SEC-SANDBOX-SECRET-FILE-001
+    // -------------------------------------------------------------------------
+    fn check_sandbox_secret_file_in_stmts(&mut self, stmts: &[Statement<'a>]) {
+        if !self.check_sandbox_secret_file {
+            return;
+        }
+
+        fn expr_looks_like_secret_path(expr: &Expression<'_>) -> bool {
+            let check = |s: &str| {
+                let l = s.to_ascii_lowercase();
+                l.contains("key")
+                    || l.contains("secret")
+                    || l.contains("token")
+                    || l.contains("cred")
+                    || l.contains("private")
+                    || l.ends_with(".pem")
+            };
+            match expr.without_parentheses() {
+                Expression::Identifier(id) => check(id.name.as_str()),
+                Expression::StringLiteral(s) => s.value.as_str().is_some_and(check),
+                Expression::StaticMemberExpression(m) => check(m.property.name.as_str()),
+                _ => false,
+            }
+        }
+
+        fn options_has_owner_only_mode(expr: &Expression<'_>) -> bool {
+            let Expression::ObjectExpression(obj) = expr.without_parentheses() else {
+                return false;
+            };
+            for prop in &obj.properties {
+                if let ObjectPropertyKind::ObjectProperty(p) = prop
+                    && property_key_name(&p.key).as_deref() == Some("mode")
+                    && let Expression::NumericLiteral(num) = p.value.without_parentheses()
+                    && (num.value == 384.0 || num.value == 256.0)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        struct SecretFileScanner<'b> {
+            hits: &'b mut Vec<TextRange>,
+        }
+        impl<'a> Visit<'a> for SecretFileScanner<'_> {
+            fn visit_function(&mut self, _it: &Function<'a>, _flags: ScopeFlags) {}
+            fn visit_arrow_function_expression(&mut self, _it: &ArrowFunctionExpression<'a>) {}
+            fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+                let is_write = match it.callee.without_parentheses() {
+                    Expression::Identifier(id) => {
+                        matches!(id.name.as_str(), "writeFileSync" | "writeFile")
+                    }
+                    Expression::StaticMemberExpression(m) => {
+                        matches!(m.property.name.as_str(), "writeFileSync" | "writeFile")
+                    }
+                    _ => false,
+                };
+                if is_write
+                    && it.arguments.len() >= 3
+                    && let Some(arg0) = it.arguments[0].as_expression()
+                    && let Some(arg2) = it.arguments[2].as_expression()
+                    && expr_looks_like_secret_path(arg0)
+                    && options_has_owner_only_mode(arg2)
+                {
+                    self.hits.push(TextRange::new(it.span.start, it.span.end));
+                }
+                walk::walk_call_expression(self, it);
+            }
+        }
+
+        let mut hits: Vec<TextRange> = Vec::new();
+        let mut scanner = SecretFileScanner { hits: &mut hits };
+        for stmt in stmts {
+            scanner.visit_statement(stmt);
+        }
+
+        for range in hits {
+            self.push_diag(
+                "JSTS-SEC-SANDBOX-SECRET-FILE-001",
+                "sandbox-secret-file-exposure",
+                Severity::Error,
+                range,
+                "Writing a secret/private-key file with POSIX `0o600`/`0o400` provides zero isolation against same-UID sandboxed children; keep ephemeral keys in memory or add the path to `denyRead` / `credentialDenyOnly`.".to_string(),
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 13 (Security): JSTS-SEC-SPAWN-ENV-SCRUB-001
+    // -------------------------------------------------------------------------
+    fn check_spawn_env_scrub_in_stmts(&mut self, stmts: &[Statement<'a>]) {
+        if !self.check_spawn_env_scrub {
+            return;
+        }
+
+        fn options_missing_explicit_env(expr: &Expression<'_>) -> bool {
+            let Expression::ObjectExpression(obj) = expr.without_parentheses() else {
+                return false;
+            };
+            for prop in &obj.properties {
+                match prop {
+                    ObjectPropertyKind::SpreadProperty(_) => return false,
+                    ObjectPropertyKind::ObjectProperty(p) => {
+                        if property_key_name(&p.key).as_deref() == Some("env") {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+
+        struct SpawnEnvScanner<'b> {
+            hits: &'b mut Vec<TextRange>,
+        }
+        impl<'a> Visit<'a> for SpawnEnvScanner<'_> {
+            fn visit_function(&mut self, _it: &Function<'a>, _flags: ScopeFlags) {}
+            fn visit_arrow_function_expression(&mut self, _it: &ArrowFunctionExpression<'a>) {}
+            fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+                let is_spawn = match it.callee.without_parentheses() {
+                    Expression::Identifier(id) => {
+                        matches!(
+                            id.name.as_str(),
+                            "spawn" | "spawnSync" | "execFile" | "execFileSync"
+                        )
+                    }
+                    Expression::StaticMemberExpression(m) => {
+                        matches!(
+                            m.property.name.as_str(),
+                            "spawn" | "spawnSync" | "execFile" | "execFileSync"
+                        )
+                    }
+                    _ => false,
+                };
+                if is_spawn
+                    && it.arguments.len() >= 3
+                    && let Some(opts) = it.arguments[2].as_expression()
+                    && options_missing_explicit_env(opts)
+                {
+                    self.hits.push(TextRange::new(it.span.start, it.span.end));
+                }
+                walk::walk_call_expression(self, it);
+            }
+        }
+
+        let mut hits: Vec<TextRange> = Vec::new();
+        let mut scanner = SpawnEnvScanner { hits: &mut hits };
+        for stmt in stmts {
+            scanner.visit_statement(stmt);
+        }
+
+        for range in hits {
+            self.push_diag(
+                "JSTS-SEC-SPAWN-ENV-SCRUB-001",
+                "spawn-unscrubbed-env",
+                Severity::Warning,
+                range,
+                "Child process spawned without an explicit `env` object inherits full `process.env` (including CI tokens and workflow secrets); pass a scrubbed `env` object explicitly.".to_string(),
             );
         }
     }
@@ -2367,6 +2696,105 @@ mod tests {
     }
 
     #[test]
+    fn rule_11_sec_cfg_guard_dominance_positive_and_negative() {
+        let bad = r#"
+export async function validatePathWithinRepo(filePath: string, repoRoot: string) {
+  const initialPath = resolve(repoRoot, filePath);
+  let resolvedPath: string;
+  try {
+    resolvedPath = await realpath(initialPath);
+  } catch {
+    return initialPath;
+  }
+  if (resolvedPath.includes(".git")) {
+    throw new Error("forbidden");
+  }
+  return resolvedPath;
+}
+"#;
+        assert!(
+            rules_in("src/mcp/path-validation.ts", bad)
+                .contains(&"JSTS-SEC-CFG-GUARD-DOMINANCE-001".to_string())
+        );
+
+        let good = r#"
+export async function validatePathWithinRepo(filePath: string, repoRoot: string) {
+  const initialPath = resolve(repoRoot, filePath);
+  let resolvedPath: string;
+  try {
+    resolvedPath = await realpath(initialPath);
+  } catch {
+    resolvedPath = initialPath;
+  }
+  if (resolvedPath.includes(".git")) {
+    throw new Error("forbidden");
+  }
+  return resolvedPath;
+}
+"#;
+        assert!(
+            !rules_in("src/mcp/path-validation.ts", good)
+                .contains(&"JSTS-SEC-CFG-GUARD-DOMINANCE-001".to_string())
+        );
+        assert!(rules_in("test/path-validation.test.ts", bad).is_empty());
+    }
+
+    #[test]
+    fn rule_12_sec_sandbox_secret_file_positive_and_negative() {
+        let bad = r#"
+function generateEphemeralCA() {
+  const keyPath = join(dir, 'ca.key');
+  writeFileSync(keyPath, keyPem, { mode: 0o600 });
+}
+"#;
+        assert!(
+            rules_in("src/sandbox/mitm-ca.ts", bad)
+                .contains(&"JSTS-SEC-SANDBOX-SECRET-FILE-001".to_string())
+        );
+
+        // Negative: file explicitly wires credentialDenyOnly / denyRead
+        let good = r#"
+function generateEphemeralCA(credentialDenyOnly: string[]) {
+  const keyPath = join(dir, 'ca.key');
+  writeFileSync(keyPath, keyPem, { mode: 0o600 });
+  credentialDenyOnly.push(keyPath);
+}
+"#;
+        assert!(
+            !rules_in("src/sandbox/mitm-ca.ts", good)
+                .contains(&"JSTS-SEC-SANDBOX-SECRET-FILE-001".to_string())
+        );
+        assert!(rules_in("test/mitm-ca.test.ts", bad).is_empty());
+    }
+
+    #[test]
+    fn rule_13_sec_spawn_env_scrub_positive_and_negative() {
+        let bad = r#"
+async function executeClaudeCommand(cli: string, args: string[]) {
+  const child = spawn(cli, args, { stdio: "inherit" });
+  return child;
+}
+"#;
+        assert!(
+            rules_in("src/install-plugins.ts", bad)
+                .contains(&"JSTS-SEC-SPAWN-ENV-SCRUB-001".to_string())
+        );
+
+        // Negative: explicit scrubbed env passed
+        let good = r#"
+async function executeClaudeCommand(cli: string, args: string[]) {
+  const child = spawn(cli, args, { stdio: "inherit", env: buildScrubbedEnv() });
+  return child;
+}
+"#;
+        assert!(
+            !rules_in("src/install-plugins.ts", good)
+                .contains(&"JSTS-SEC-SPAWN-ENV-SCRUB-001".to_string())
+        );
+        assert!(rules_in("test/install-plugins.test.ts", bad).is_empty());
+    }
+
+    #[test]
     fn catalog_contains_all_bug_hunt_rules_and_suppression_works() {
         let ids: HashSet<&str> = crate::jsts_fast_rule_catalog()
             .iter()
@@ -2383,6 +2811,9 @@ mod tests {
             "JSTS-DOMAIN-CTOR-FINITE-001",
             "JSTS-UNROUNDED-MOD-FORMAT-001",
             "JSTS-SORT-NO-COMPARE-001",
+            "JSTS-SEC-CFG-GUARD-DOMINANCE-001",
+            "JSTS-SEC-SANDBOX-SECRET-FILE-001",
+            "JSTS-SEC-SPAWN-ENV-SCRUB-001",
         ] {
             assert!(ids.contains(expected), "missing {expected} in catalog");
         }

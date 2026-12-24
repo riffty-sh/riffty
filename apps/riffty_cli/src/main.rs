@@ -26,9 +26,10 @@ use riffty_adapter_plugin::{
     JavaPluginAdapter, discover_java_sidecar_bundle, hydrate_java_sidecar,
 };
 use riffty_adapter_refaster::{
-    JavaRefasterAnalyzer, RefasterYamlRule, compile_yaml_to_sqlite,
+    JavaRefasterAnalyzer, RefasterYamlRule, RuleFacetFilter, compile_yaml_to_sqlite,
     discover_local_workspace_rule_files, load_rules_from_sqlite_for_workspace,
-    query_sqlite_for_workspace, scaffold_rule_yaml, test_yaml_paths, validate_yaml_paths,
+    query_sqlite_for_workspace, query_sqlite_rules_by_facets, scaffold_rule_yaml, test_yaml_paths,
+    validate_yaml_paths_strict,
 };
 use riffty_adapter_ruff_ast::{RuffAstAdapter, RuffImportAdapter};
 use riffty_adapter_tsrs::TsrsSemanticAnalyzer;
@@ -304,7 +305,7 @@ enum RulesCommand {
     Validate {
         /// YAML rule files or directories to validate (defaults to `commands.riffty.rules.paths` in `cli.yml`)
         paths: Vec<PathBuf>,
-        /// Fail closed on any duplicate rule ID, duplicate pattern, or conflicting replacement across all validated files
+        /// Fail closed on any duplicate rule ID, duplicate pattern, conflicting replacement, or missing facet attributes (`intent`, `effect`, `confidence`, `tags`)
         #[arg(long)]
         strict_unique: bool,
     },
@@ -333,13 +334,38 @@ enum RulesCommand {
         #[arg(long, short = 'o', default_value = "riffty-rules.db")]
         out: PathBuf,
     },
-    /// Inspect `pom.xml` / `package.json` / `pyproject.toml` and show which SQLite packs auto-activate
+    /// Inspect `pom.xml` / `package.json` / `pyproject.toml` and show which SQLite packs auto-activate,
+    /// or filter rules directly by composable facet attributes (`--intent`, `--effect`, `--confidence`, `--tag`, etc.)
     Query {
         /// Path to compiled SQLite rule database (`riffty-rules.db`)
         db: PathBuf,
         /// Workspace directory whose manifests should be inspected
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
+        /// Filter by language (`python`, `java`, `jsts`, `rust`)
+        #[arg(long)]
+        language: Option<String>,
+        /// Filter by rule intent (`bug`, `security`, `performance`, `migration`, `reliability`, `architecture`, `style`)
+        #[arg(long)]
+        intent: Option<String>,
+        /// Filter by rule effect (`memory`, `cpu`, `event_loop`, `resource_leak`, `authz`, `injection`, `data_loss`, `bundle_size`, `compatibility`, `correctness`, `maintainability`)
+        #[arg(long)]
+        effect: Option<String>,
+        /// Filter by rule confidence (`high`, `medium`, `low`)
+        #[arg(long)]
+        confidence: Option<String>,
+        /// Filter by rule severity (`error`, `warning`, `info`)
+        #[arg(long)]
+        severity: Option<String>,
+        /// Filter by rule applicability (`safe`, `unsafe`, `manual_only`)
+        #[arg(long)]
+        applicability: Option<String>,
+        /// Filter by CWE identifier (e.g. `CWE-400`)
+        #[arg(long)]
+        cwe: Option<String>,
+        /// Filter by one or more tags (repeatable, AND semantics)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1000,7 +1026,7 @@ async fn main() -> ExitCode {
                     eprintln!("riffty rules validate error: pass one or more YAML paths or set `rules.paths` in ~/.riffty/cli.yml");
                     return ExitCode::from(2);
                 }
-                match validate_yaml_paths(&paths) {
+                match validate_yaml_paths_strict(&paths, strict_unique) {
                 Ok((count, issues)) => {
                     if issues.is_empty() {
                         if strict_unique {
@@ -1152,41 +1178,105 @@ async fn main() -> ExitCode {
             RulesCommand::Query {
                 db,
                 workspace,
+                language,
+                intent,
+                effect,
+                confidence,
+                severity,
+                applicability,
+                cwe,
+                tags,
                 json,
-            } => match query_sqlite_for_workspace(&db, &workspace) {
-                Ok(res) => {
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
-                        );
-                    } else {
-                        println!(
-                            "riffty rules query: matched {}/{} pack(s), activated {}/{} rule(s) in {} µs",
-                            res.matched_packs.len(),
-                            res.total_packs_in_db,
-                            res.activated_rules.len(),
-                            res.total_rules_in_db,
-                            res.elapsed_us
-                        );
-                        println!(
-                            "  Manifest deps: maven={}, npm={}, pypi={}",
-                            res.manifest.maven_deps.len(),
-                            res.manifest.npm_deps.len(),
-                            res.manifest.pypi_deps.len()
-                        );
-                        println!("  Activated packs: {:?}", res.matched_packs);
-                        for r in &res.activated_rules {
-                            println!("    - {} ({:?}, {:?})", r.id, r.language, r.applicability);
+            } => {
+                let facet_filter = RuleFacetFilter {
+                    language,
+                    intent,
+                    effect,
+                    confidence,
+                    severity,
+                    applicability,
+                    cwe,
+                    tags,
+                };
+                if !facet_filter.is_empty() {
+                    match query_sqlite_rules_by_facets(&db, &facet_filter) {
+                        Ok(rules) => {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&rules)
+                                        .unwrap_or_else(|_| "[]".to_string())
+                                );
+                            } else {
+                                println!(
+                                    "riffty rules query (facets): matched {} rule(s)",
+                                    rules.len()
+                                );
+                                for r in &rules {
+                                    println!(
+                                        "    - {} (lang={:?}, intent={}, effect={}, confidence={}, tags={:?})",
+                                        r.id,
+                                        r.language,
+                                        r.intent.map(|v| v.as_str()).unwrap_or("-"),
+                                        r.effect.map(|v| v.as_str()).unwrap_or("-"),
+                                        r.confidence.map(|v| v.as_str()).unwrap_or("-"),
+                                        r.tags
+                                    );
+                                }
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!("riffty rules query error: {err}");
+                            ExitCode::from(2)
                         }
                     }
-                    ExitCode::SUCCESS
+                } else {
+                    match query_sqlite_for_workspace(&db, &workspace) {
+                        Ok(res) => {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&res)
+                                        .unwrap_or_else(|_| "{}".to_string())
+                                );
+                            } else {
+                                println!(
+                                    "riffty rules query: matched {}/{} pack(s), activated {}/{} rule(s) in {} µs",
+                                    res.matched_packs.len(),
+                                    res.total_packs_in_db,
+                                    res.activated_rules.len(),
+                                    res.total_rules_in_db,
+                                    res.elapsed_us
+                                );
+                                println!(
+                                    "  Manifest deps: maven={}, npm={}, pypi={}",
+                                    res.manifest.maven_deps.len(),
+                                    res.manifest.npm_deps.len(),
+                                    res.manifest.pypi_deps.len()
+                                );
+                                println!("  Activated packs: {:?}", res.matched_packs);
+                                for r in &res.activated_rules {
+                                    println!(
+                                        "    - {} ({:?}, {:?}, intent={}, effect={}, confidence={})",
+                                        r.id,
+                                        r.language,
+                                        r.applicability,
+                                        r.intent.map(|v| v.as_str()).unwrap_or("-"),
+                                        r.effect.map(|v| v.as_str()).unwrap_or("-"),
+                                        r.confidence.map(|v| v.as_str()).unwrap_or("-")
+                                    );
+                                }
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!("riffty rules query error: {err}");
+                            ExitCode::from(2)
+                        }
+                    }
                 }
-                Err(err) => {
-                    eprintln!("riffty rules query error: {err}");
-                    ExitCode::from(2)
-                }
-            },
+            }
         },
     }
 }

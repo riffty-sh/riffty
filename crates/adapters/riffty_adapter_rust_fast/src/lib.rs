@@ -234,8 +234,22 @@ fn is_rust_test_path(rel_path: &str) -> bool {
     let norm = rel_path.replace('\\', "/");
     norm.starts_with("tests/")
         || norm.contains("/tests/")
+        || norm == "tests.rs"
+        || norm.ends_with("/tests.rs")
         || norm.ends_with("_test.rs")
         || norm.ends_with("_tests.rs")
+        || norm.contains("_tests/")
+        || norm == "test_utils.rs"
+        || norm.ends_with("/test_utils.rs")
+        || norm.contains("/test_utils/")
+        || norm.starts_with("benches/")
+        || norm.contains("/benches/")
+        || norm.starts_with("examples/")
+        || norm.contains("/examples/")
+        || norm.ends_with("_fuzz.rs")
+        || norm.contains("/fuzz/")
+        || norm.contains("/generated/")
+        || norm.ends_with("/generated.rs")
 }
 
 fn is_suppressed(line_index: &LineIndex, source: &str, start: ByteOffset, rule_id: &str) -> bool {
@@ -265,19 +279,35 @@ fn is_suppressed(line_index: &LineIndex, source: &str, start: ByteOffset, rule_i
     check_line(line) || (line > 1 && check_line(line - 1))
 }
 
-/// Computes byte ranges of `#[cfg(test)] mod ... { ... }` blocks so production-only
-/// rules never flag unit test code embedded inside `src/*.rs`.
+/// Computes byte ranges of non-production blocks (`#[cfg(test)]`, `#[cfg(kani)]`,
+/// `#[test]`, `#[tokio::test]`, `#[async_std::test]`, `#[rstest]`) so production-only
+/// rules never flag unit tests or formal verification harnesses embedded inside `src/*.rs`.
 fn cfg_test_ranges(source: &str) -> Vec<TextRange> {
     let grep = Rust.ast_grep(source);
     let mut ranges = Vec::new();
     for node in grep.root().dfs() {
         if node.kind() == "attribute_item" {
             let compact: String = node.text().chars().filter(|c| !c.is_whitespace()).collect();
-            if compact == "#[cfg(test)]"
-                && let Some(next) = node.next()
-            {
-                let r = next.range();
-                ranges.push(TextRange::new(r.start as u32, r.end as u32));
+            let is_non_prod_attr = compact == "#[cfg(test)]"
+                || compact == "#[cfg(kani)]"
+                || compact == "#[test]"
+                || compact.starts_with("#[tokio::test")
+                || compact.starts_with("#[async_std::test")
+                || compact.starts_with("#[rstest");
+            if is_non_prod_attr {
+                // Skip past any stacked sibling attributes to reach the annotated item.
+                let mut target = node.next();
+                while let Some(ref n) = target {
+                    if n.kind() == "attribute_item" || n.kind() == "line_comment" || n.kind() == "block_comment" {
+                        target = n.next();
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(item) = target {
+                    let r = item.range();
+                    ranges.push(TextRange::new(r.start as u32, r.end as u32));
+                }
             }
         }
     }
@@ -288,16 +318,244 @@ fn in_cfg_test(ranges: &[TextRange], pos: ByteOffset) -> bool {
     ranges.iter().any(|r| pos >= r.start && pos < r.end)
 }
 
+fn line_has_safety_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("safety:") || lower.contains("# safety")
+}
+
 fn has_preceding_safety_comment(line_index: &LineIndex, source: &str, start: ByteOffset) -> bool {
     let line = line_index.line_of(start);
-    let from = line.saturating_sub(3).max(1);
-    for l in from..=line {
-        let text = line_index.line_slice(source, l);
-        if text.contains("SAFETY:") || text.contains("Safety:") {
+    // Check the same line first.
+    let same = line_index.line_slice(source, line);
+    if line_has_safety_marker(same) {
+        return true;
+    }
+    // Walk upwards through contiguous comment / blank / attribute lines (up to 25 lines)
+    // so thorough multi-line `// SAFETY:` justifications (e.g. 16-20 lines) are always recognized.
+    let mut cur = line;
+    let mut steps = 0usize;
+    while cur > 1 && steps < 25 {
+        cur -= 1;
+        steps += 1;
+        let text = line_index.line_slice(source, cur);
+        if line_has_safety_marker(text) {
+            return true;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("#[")
+        {
+            continue;
+        }
+        // Stop once we hit a non-comment code line after checking a 1-line immediate neighbor.
+        if steps > 1 {
+            break;
+        }
+    }
+    false
+}
+
+/// Returns true if `node` or an enclosing item has `#[allow(clippy::undocumented_unsafe_blocks)]`.
+fn has_allow_undocumented_unsafe<D: ast_grep_core::Doc>(
+    source: &str,
+    node: &ast_grep_core::Node<'_, D>,
+) -> bool {
+    if source.contains("#![allow(clippy::undocumented_unsafe_blocks)]")
+        || source.contains("#![expect(clippy::undocumented_unsafe_blocks)]")
+    {
+        return true;
+    }
+    let check_prev_attrs = |n: &ast_grep_core::Node<'_, D>| -> bool {
+        let mut prev = n.prev();
+        while let Some(p) = prev {
+            let pk = p.kind();
+            if pk == "attribute_item" {
+                let t = p.text();
+                if t.contains("undocumented_unsafe_blocks") {
+                    return true;
+                }
+                prev = p.prev();
+            } else if pk == "line_comment" || pk == "block_comment" {
+                prev = p.prev();
+            } else {
+                break;
+            }
+        }
+        false
+    };
+    if check_prev_attrs(node) {
+        return true;
+    }
+    for anc in node.ancestors() {
+        if check_prev_attrs(&anc) {
             return true;
         }
     }
     false
+}
+
+/// Checks whether a node (such as `unsafe_block` or `mem::transmute`) or its enclosing
+/// `unsafe_block` / `let_declaration` / `expression_statement` / `call_expression` /
+/// `unsafe fn` has a preceding `// SAFETY:` or `/// # Safety` comment.
+fn has_safety_comment_in_context<D: ast_grep_core::Doc>(
+    line_index: &LineIndex,
+    source: &str,
+    node: &ast_grep_core::Node<'_, D>,
+) -> bool {
+    if has_preceding_safety_comment(line_index, source, ByteOffset(node.range().start as u32)) {
+        return true;
+    }
+    for anc in node.ancestors() {
+        let k = anc.kind();
+        if matches!(
+            k.as_ref(),
+            "unsafe_block"
+                | "let_declaration"
+                | "expression_statement"
+                | "call_expression"
+                | "closure_expression"
+        ) && has_preceding_safety_comment(
+            line_index,
+            source,
+            ByteOffset(anc.range().start as u32),
+        ) {
+            return true;
+        }
+        if k == "function_item" {
+            // Recognize `/// # Safety` doc comments on `unsafe fn` definitions.
+            let ftxt = anc.text();
+            if ftxt.contains("unsafe fn ")
+                && has_preceding_safety_comment(
+                    line_index,
+                    source,
+                    ByteOffset(anc.range().start as u32),
+                )
+            {
+                return true;
+            }
+            break;
+        }
+        if k == "mod_item" {
+            break;
+        }
+    }
+    false
+}
+
+/// Returns true if `expr` evaluates directly to a blocking `.lock()` guard
+/// (unwrapping through `?`, `.unwrap()`, `.expect(...)`), rather than a derived value,
+/// a `tokio::sync::Mutex::lock()` future, or a non-sync domain `.lock()` method (e.g. `workspace.lock()`).
+fn is_blocking_lock_guard_expr<D: ast_grep_core::Doc>(
+    expr: &ast_grep_core::Node<'_, D>,
+    allow_bare_lock: bool,
+) -> bool {
+    let kind = expr.kind();
+    match kind.as_ref() {
+        "try_expression" | "parenthesized_expression" => expr
+            .children()
+            .next()
+            .is_some_and(|c| is_blocking_lock_guard_expr(&c, true)),
+        "await_expression" => false,
+        "call_expression" => {
+            if let Some(func) = expr.field("function")
+                && func.kind() == "field_expression"
+                && let Some(field) = func.field("field")
+            {
+                let m = field.text();
+                if m == "lock" {
+                    // Require either `?`/`.unwrap()`/`.expect(...)` (std::sync::Mutex returns Result)
+                    // or explicit parking_lot / stdio lock evidence so bare `tokio::sync::Mutex::lock()`
+                    // futures and domain methods like `workspace.lock()` are not flagged.
+                    if allow_bare_lock {
+                        return true;
+                    }
+                    let full = expr.text();
+                    return full.contains("stdin()") || full.contains("stdout()") || full.contains("stderr()");
+                }
+                if (m == "unwrap" || m == "expect")
+                    && let Some(recv) = func.field("value")
+                {
+                    return is_blocking_lock_guard_expr(&recv, true);
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Returns true if the subtree rooted at `node` contains any `await_expression`
+/// (not crossing into nested `async` blocks/closures/functions).
+fn contains_await_in_same_async<D: ast_grep_core::Doc>(node: &ast_grep_core::Node<'_, D>) -> bool {
+    if node.kind() == "await_expression" {
+        return true;
+    }
+    for child in node.children() {
+        let ck = child.kind();
+        if matches!(ck.as_ref(), "function_item" | "async_block" | "closure_expression") {
+            continue;
+        }
+        if contains_await_in_same_async(&child) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true if a node contains a blocking `.lock()` call (not `.lock().await`).
+fn contains_blocking_lock_call<D: ast_grep_core::Doc>(node: &ast_grep_core::Node<'_, D>) -> bool {
+    for n in node.dfs() {
+        if n.kind() == "call_expression"
+            && let Some(func) = n.field("function")
+            && func.kind() == "field_expression"
+            && func.field("field").is_some_and(|f| f.text() == "lock")
+            && n.parent().is_none_or(|p| p.kind() != "await_expression")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts the simple identifier bound by a `let` pattern (e.g. `g` from `let mut g = ...`).
+fn extract_let_ident<D: ast_grep_core::Doc>(let_node: &ast_grep_core::Node<'_, D>) -> Option<String> {
+    let pat = let_node.field("pattern")?;
+    let txt = pat.text();
+    let trimmed = txt.trim().strip_prefix("mut ").unwrap_or(txt.trim()).trim();
+    if !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Finds the byte range of the `.lock()` call inside `node`, falling back to `node.range()`.
+fn lock_call_range<D: ast_grep_core::Doc>(
+    node: &ast_grep_core::Node<'_, D>,
+    source_len: usize,
+) -> TextRange {
+    for n in node.dfs() {
+        if n.kind() == "call_expression"
+            && let Some(func) = n.field("function")
+            && func.kind() == "field_expression"
+            && let Some(field) = func.field("field")
+            && field.text() == "lock"
+        {
+            let r = field.range();
+            let start = (r.start.saturating_sub(1)) as u32;
+            let end = (r.end + 2).min(source_len) as u32;
+            return TextRange::new(start, end);
+        }
+    }
+    let r = node.range();
+    TextRange::new(r.start as u32, r.end as u32)
 }
 
 fn analyze_rust_builtin(file_id: FileId, source: &str) -> Vec<Diagnostic> {
@@ -383,7 +641,8 @@ fn analyze_rust_builtin(file_id: FileId, source: &str) -> Vec<Diagnostic> {
 
         // RS-003: unsafe_block without preceding // SAFETY:
         if kind == "unsafe_block"
-            && !has_preceding_safety_comment(&line_index, source, range.start)
+            && !has_allow_undocumented_unsafe(source, &node)
+            && !has_safety_comment_in_context(&line_index, source, &node)
             && !is_suppressed(&line_index, source, range.start, "RS-003")
         {
             out.push(Diagnostic {
@@ -424,7 +683,13 @@ fn analyze_rust_builtin(file_id: FileId, source: &str) -> Vec<Diagnostic> {
             }
 
             // RS-009: OpenOptions::new()...create(true)...open(...) on secret/key/token/config without .mode(
-            if txt.contains("OpenOptions::new()")
+            // Skip Windows-only OpenOptions builders where Unix `.mode(0o600)` does not exist.
+            let is_windows_open_options = txt.contains("share_mode(")
+                || txt.contains("custom_flags(")
+                || txt.contains("access_mode(")
+                || txt.contains("FILE_FLAG_");
+            if !is_windows_open_options
+                && txt.contains("OpenOptions::new()")
                 && txt.contains(".create(true)")
                 && txt.contains(".open(")
                 && !txt.contains(".mode(")
@@ -452,7 +717,7 @@ fn analyze_rust_builtin(file_id: FileId, source: &str) -> Vec<Diagnostic> {
 
             // RS-010: mem::transmute without // SAFETY:
             if (txt.starts_with("std::mem::transmute") || txt.starts_with("mem::transmute"))
-                && !has_preceding_safety_comment(&line_index, source, range.start)
+                && !has_safety_comment_in_context(&line_index, source, &node)
                 && !is_suppressed(&line_index, source, range.start, "RS-010")
             {
                 out.push(Diagnostic {
@@ -494,27 +759,91 @@ fn analyze_rust_builtin(file_id: FileId, source: &str) -> Vec<Diagnostic> {
                 || fn_txt.starts_with("pub async fn ")
             {
                 if let Some(body) = node.field("body") {
-                    let body_txt = body.text();
-                    if let Some(lock_pos) = body_txt.find(".lock()") {
-                        let after_lock = &body_txt[lock_pos + 7..];
-                        let is_tokio_lock = after_lock.trim_start().starts_with(".await");
-                        if !is_tokio_lock
-                            && after_lock.contains(".await")
-                            && !after_lock.contains("drop(")
-                            && !is_suppressed(&line_index, source, range.start, "RS-004")
+                    for inner in body.dfs() {
+                        let ik = inner.kind();
+                        // Case A: `let g = m.lock()...;` where a subsequent sibling in the
+                        // *same* lexical block awaits before `drop(g)`.
+                        if ik == "let_declaration"
+                            && let Some(val) = inner.field("value")
+                            && is_blocking_lock_guard_expr(&val, source.contains("parking_lot"))
                         {
-                            let abs_start = (body.range().start + lock_pos) as u32;
-                            let abs_end = (abs_start + 7).min(source.len() as u32);
-                            out.push(Diagnostic {
-                                rule_id: "RS-004".to_string(),
-                                rule_name: "rust-bug-std-lock-across-await".to_string(),
-                                severity: Severity::Error,
-                                file_id,
-                                range: TextRange::new(abs_start, abs_end),
-                                message: "Blocking `.lock()` guard appears to be held across `.await` in an `async fn`; drop the guard before awaiting or use `tokio::sync::Mutex`.".to_string(),
-                                type_proof: None,
-                                fix: None,
-                            });
+                            let guard_ident = extract_let_ident(&inner);
+                            let mut held_across_await = false;
+                            let mut sib = inner.next();
+                            while let Some(s) = sib {
+                                if let Some(ref gname) = guard_ident {
+                                    let stxt = s.text();
+                                    if stxt.contains(&format!("drop({gname})"))
+                                        || stxt.contains(&format!("mem::drop({gname})"))
+                                    {
+                                        break;
+                                    }
+                                }
+                                if contains_await_in_same_async(&s) {
+                                    held_across_await = true;
+                                    break;
+                                }
+                                sib = s.next();
+                            }
+                            if held_across_await {
+                                let lock_range = lock_call_range(&val, source.len());
+                                if !is_suppressed(&line_index, source, lock_range.start, "RS-004") {
+                                    out.push(Diagnostic {
+                                        rule_id: "RS-004".to_string(),
+                                        rule_name: "rust-bug-std-lock-across-await".to_string(),
+                                        severity: Severity::Error,
+                                        file_id,
+                                        range: lock_range,
+                                        message: "Blocking `.lock()` guard appears to be held across `.await` in an `async fn`; drop the guard before awaiting or use `tokio::sync::Mutex`.".to_string(),
+                                        type_proof: None,
+                                        fix: None,
+                                    });
+                                }
+                            }
+                        }
+
+                        // Case B: Temporary `.lock()` guard in `if let` / `while let` / `match`
+                        // scrutinee lives across `.await` inside the branch body.
+                        if ik == "match_expression"
+                            && let Some(scrutinee) = inner.field("value")
+                            && let Some(match_body) = inner.field("body")
+                            && contains_blocking_lock_call(&scrutinee)
+                            && contains_await_in_same_async(&match_body)
+                        {
+                            let lock_range = lock_call_range(&scrutinee, source.len());
+                            if !is_suppressed(&line_index, source, lock_range.start, "RS-004") {
+                                out.push(Diagnostic {
+                                    rule_id: "RS-004".to_string(),
+                                    rule_name: "rust-bug-std-lock-across-await".to_string(),
+                                    severity: Severity::Error,
+                                    file_id,
+                                    range: lock_range,
+                                    message: "Blocking `.lock()` temporary guard in `match` scrutinee is held across `.await` in match arm; bind/copy the value before awaiting.".to_string(),
+                                    type_proof: None,
+                                    fix: None,
+                                });
+                            }
+                        } else if ik == "if_expression"
+                            && let Some(cond) = inner.field("condition")
+                            && cond.kind() == "let_condition"
+                            && contains_blocking_lock_call(&cond)
+                            && inner
+                                .field("consequence")
+                                .is_some_and(|c| contains_await_in_same_async(&c))
+                        {
+                            let lock_range = lock_call_range(&cond, source.len());
+                            if !is_suppressed(&line_index, source, lock_range.start, "RS-004") {
+                                out.push(Diagnostic {
+                                    rule_id: "RS-004".to_string(),
+                                    rule_name: "rust-bug-std-lock-across-await".to_string(),
+                                    severity: Severity::Error,
+                                    file_id,
+                                    range: lock_range,
+                                    message: "Blocking `.lock()` temporary guard in `if let` is held across `.await` in the branch body; copy/clone before awaiting.".to_string(),
+                                    type_proof: None,
+                                    fix: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -559,7 +888,14 @@ fn analyze_rust_builtin(file_id: FileId, source: &str) -> Vec<Diagnostic> {
                 && let Some(prev) = node
                     .prev()
                     .or_else(|| node.parent().and_then(|p| p.prev()))
-                && prev.text().contains("Vec::new()")
+                && prev.kind() == "let_declaration"
+                && prev.field("value").is_some_and(|v| {
+                    let vt = v.text();
+                    let t = vt.trim();
+                    t == "Vec::new()" || t == "std::vec::Vec::new()"
+                })
+                && extract_let_ident(&prev)
+                    .is_some_and(|vname| loop_txt.contains(&format!("{vname}.push(")))
                 && !is_suppressed(
                     &line_index,
                     source,
@@ -693,5 +1029,155 @@ rules:
             cust.fix.as_ref().unwrap().edits[0].replacement,
             "tempfile::tempdir()"
         );
+    }
+
+    #[test]
+    fn rs004_respects_lexical_blocks_temporaries_and_if_let_match_scopes() {
+        let src = r#"
+use std::sync::Mutex;
+
+pub async fn safe_scoped_lock(m: &Mutex<Vec<i32>>) {
+    {
+        let mut g = m.lock().unwrap();
+        g.push(1);
+    }
+    do_async().await;
+}
+
+pub async fn safe_temporary_match_and_stdin(m: &Mutex<Option<i32>>) {
+    let val = match m.lock().unwrap().as_ref() {
+        Some(v) => *v,
+        None => 0,
+    };
+    let mut buf = String::new();
+    let _ = std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut buf);
+    do_async(val).await;
+}
+
+pub async fn safe_explicit_drop(m: &Mutex<i32>) {
+    let g = m.lock().unwrap();
+    let v = *g;
+    drop(g);
+    do_async(v).await;
+}
+
+pub async fn real_bug_if_let_holds_temp_across_await(m: &Mutex<Option<i32>>) {
+    if let Some(v) = m.lock().unwrap().as_ref() {
+        do_async(*v).await;
+    }
+}
+
+pub async fn real_bug_match_holds_temp_across_await(m: &Mutex<Option<i32>>) {
+    match m.lock().unwrap().as_ref() {
+        Some(v) => do_async(*v).await,
+        None => {}
+    }
+}
+"#;
+        let diags = run_analyzer(src, Vec::new());
+        let rs004: Vec<_> = diags.iter().filter(|d| d.rule_id == "RS-004").collect();
+        assert_eq!(
+            rs004.len(),
+            2,
+            "Expected exactly 2 RS-004 findings (if-let + match), got: {rs004:?}"
+        );
+    }
+
+    #[test]
+    fn rs010_recognizes_multiline_safety_comment_above_unsafe_block() {
+        let src = r#"
+pub fn documented_transmute(x: u64) -> f64 {
+    // SAFETY: line 1 explaining invariant
+    // line 2 explaining lifetime
+    // line 3 explaining alignment
+    // line 4 explaining validity
+    let y = unsafe {
+        std::mem::transmute::<u64, f64>(x)
+    };
+    y
+}
+
+pub fn undocumented_transmute(x: u64) -> f64 {
+    unsafe { std::mem::transmute::<u64, f64>(x) }
+}
+"#;
+        let diags = run_analyzer(src, Vec::new());
+        let rs010: Vec<_> = diags.iter().filter(|d| d.rule_id == "RS-010").collect();
+        assert_eq!(rs010.len(), 1, "Expected 1 RS-010 (undocumented only), got: {rs010:?}");
+    }
+
+    #[test]
+    fn rs008_skips_vec_macro_preallocation() {
+        let src = r#"
+pub fn preallocated_matrix(n: usize) -> Vec<Vec<usize>> {
+    let mut refs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        refs[i].push(i);
+    }
+    refs
+}
+"#;
+        let diags = run_analyzer(src, Vec::new());
+        let rs008: Vec<_> = diags.iter().filter(|d| d.rule_id == "RS-008").collect();
+        assert!(rs008.is_empty(), "Expected 0 RS-008 for vec![Vec::new(); n], got: {rs008:?}");
+    }
+
+    #[test]
+    fn skips_kani_tokio_test_windows_open_options_and_non_sync_lock() {
+        let src = r#"
+use std::fs::OpenOptions;
+
+#[cfg(kani)]
+fn kani_proof() {
+    let _x: i32 = unsafe { std::mem::transmute(1u32) };
+}
+
+#[tokio::test]
+#[ignore]
+async fn inline_async_test() {
+    let _v = Some(1).unwrap();
+}
+
+pub async fn domain_lock_not_mutex(workspace: &Workspace) {
+    let lock = workspace.lock();
+    do_async(lock).await;
+}
+
+pub fn windows_state_file(secret_path: &std::path::Path) {
+    let _ = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(secret_path);
+}
+
+#[allow(clippy::undocumented_unsafe_blocks)]
+pub fn allowed_unsafe(ptr: *const i32) -> i32 {
+    unsafe { *ptr }
+}
+
+/// # Safety
+/// Caller must guarantee `ptr` is valid.
+pub unsafe fn doc_safety_unsafe_fn(ptr: *const i32) -> i32 {
+    unsafe { *ptr }
+}
+
+pub fn closure_lowercase_safety(ptr: *const i32) {
+    // safety: pointer is initialized once
+    INIT.call_once(|| unsafe {
+        let _ = *ptr;
+    });
+}
+"#;
+        let diags = run_analyzer(src, Vec::new());
+        assert!(
+            diags.is_empty(),
+            "Expected 0 diagnostics on kani/tokio::test/domain lock/windows OpenOptions/documented unsafe, got: {diags:?}"
+        );
+        assert!(is_rust_test_path("src/devices/net/test_utils.rs"));
+        assert!(is_rust_test_path("src/vmm/src/generated/virtio_net.rs"));
+        assert!(is_rust_test_path("ext/node/ops/llhttp/tests.rs"));
+        assert!(is_rust_test_path("benches/wide_event.rs"));
+        assert!(!is_rust_test_path("src/vmm/src/lib.rs"));
     }
 }

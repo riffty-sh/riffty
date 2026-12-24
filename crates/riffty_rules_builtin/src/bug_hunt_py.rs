@@ -579,8 +579,9 @@ fn extract_lt_len_guards(
         // Parse LHS token immediately before `<`
         let lhs_part = cond[..i].trim_end();
         let lhs_start = lhs_part
-            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .map(|p| p + 1)
+            .char_indices()
+            .rfind(|&(_, c)| !c.is_ascii_alphanumeric() && c != '_')
+            .map(|(p, c)| p + c.len_utf8())
             .unwrap_or(0);
         let idx_var = &lhs_part[lhs_start..];
         if !is_valid_ident(idx_var) {
@@ -1800,8 +1801,9 @@ impl RulePlugin for PyFalsyZeroOrRule {
 
                 // Extract LHS dotted identifier immediately before ` or `.
                 let lhs_start = lhs_full
-                    .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
-                    .map(|p| p + 1)
+                    .char_indices()
+                    .rfind(|&(_, c)| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+                    .map(|(p, c)| p + c.len_utf8())
                     .unwrap_or(0);
                 let lhs_expr = &lhs_full[lhs_start..];
                 if !is_dotted_ident(lhs_expr) {
@@ -2556,5 +2558,19 @@ mod tests {
                 "expected 0 diagnostics on test file `{test_path}`, got {diags:?}"
             );
         }
+    }
+
+    #[test]
+    fn multibyte_utf8_before_or_and_lt_never_panics() {
+        let src = concat!(
+            "def render(msg: str, count: int) -> str:\n",
+            "    # em-dash — and Portuguese accents é ç ã and emoji 🚀 before ` or ` and `<`\n",
+            "    label = 'Status — ok' or 'fallback'\n",
+            "    note = 'Atenção: não' or 1\n",
+            "    if 'α' < msg and count < len(msg):\n",
+            "        return label\n",
+            "    return str(note)\n",
+        );
+        let _ = run_py_bug_hunt(src, "src/unicode_safe.py");
     }
 }
