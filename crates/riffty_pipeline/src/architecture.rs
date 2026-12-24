@@ -37,6 +37,7 @@ pub fn evaluate_workspace_architecture(
             Language::JsTs => extract_jsts_edges(wf, &mut all_edges),
             Language::Java => extract_java_fallback_edges(wf, &mut all_edges),
             Language::Rust => extract_rust_edges(wf, &mut all_edges),
+            Language::CSharp => {}
         }
     }
 

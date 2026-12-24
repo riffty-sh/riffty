@@ -6,7 +6,8 @@ pub use rule_store::{
     RuleTestFailure, RuleTestSummary, SqliteQueryResult, WorkspaceManifest,
     compile_yaml_to_sqlite, detect_workspace_dependencies, discover_local_workspace_rule_files,
     load_rules_from_sqlite_for_workspace, query_sqlite_for_workspace,
-    query_sqlite_rules_by_facets, rust_rules_from_query, scaffold_rule_yaml, test_yaml_paths,
+    query_sqlite_rules_by_facets, csharp_rules_from_query, rust_rules_from_query,
+    scaffold_rule_yaml, test_yaml_paths,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -627,6 +628,7 @@ impl RefasterYamlRule {
                     format!("import $$$BINDINGS from '{new_m}'"),
                 ),
                 Language::Rust => (format!("use {old_m};"), format!("use {new_m};")),
+                Language::CSharp => (format!("using {old_m};"), format!("using {new_m};")),
             };
             let import_tags = if defaults.tags.is_empty() {
                 vec!["migration".to_string(), "rename-import".to_string()]
@@ -837,6 +839,24 @@ impl RefasterYamlRule {
         Ok(specs
             .into_iter()
             .filter(|spec| spec.language == Language::Rust)
+            .map(Self::new)
+            .collect())
+    }
+
+    pub fn csharp_rules_from_file(path: &Path) -> Result<Vec<Self>, String> {
+        let specs = Self::load_specs_from_file(path)?;
+        Ok(specs
+            .into_iter()
+            .filter(|spec| spec.language == Language::CSharp)
+            .map(Self::new)
+            .collect())
+    }
+
+    pub fn csharp_rules_from_str(yaml: &str) -> Result<Vec<Self>, String> {
+        let specs = Self::load_specs_from_str(yaml)?;
+        Ok(specs
+            .into_iter()
+            .filter(|spec| spec.language == Language::CSharp)
             .map(Self::new)
             .collect())
     }

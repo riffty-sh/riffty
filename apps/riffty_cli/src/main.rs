@@ -21,6 +21,7 @@ use config::{RifftyTomlConfig, is_excluded};
 use riffty_adapter_ast_grep::{AstGrepAdapter, count_test_integrity_ast};
 use riffty_adapter_fs::{FsWorkspaceAdapter, WorkspaceResolver};
 use riffty_adapter_java_fast::JavaFastAnalyzer;
+use riffty_adapter_csharp_fast::CSharpFastAnalyzer;
 use riffty_adapter_rust_fast::RustFastAnalyzer;
 use riffty_adapter_plugin::{
     JavaPluginAdapter, discover_java_sidecar_bundle, hydrate_java_sidecar,
@@ -286,6 +287,7 @@ enum RuleLangArg {
     Python,
     Jsts,
     Rust,
+    Csharp,
 }
 
 impl From<RuleLangArg> for Language {
@@ -295,6 +297,7 @@ impl From<RuleLangArg> for Language {
             RuleLangArg::Python => Language::Python,
             RuleLangArg::Jsts => Language::JsTs,
             RuleLangArg::Rust => Language::Rust,
+            RuleLangArg::Csharp => Language::CSharp,
         }
     }
 }
@@ -1361,6 +1364,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
     let mut jsts_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut java_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rust_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
+    let mut csharp_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rules_paths: Vec<PathBuf> = Vec::new();
     load_rules_from_inputs(
         &effective_rules,
@@ -1369,6 +1373,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
         &mut jsts_rules,
         &mut java_yaml_rules,
         &mut rust_yaml_rules,
+        &mut csharp_yaml_rules,
         &mut rules_paths,
     )?;
 
@@ -1551,6 +1556,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
     });
 
     registry.register(RustFastAnalyzer::with_refaster_rules(rust_yaml_rules));
+    registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_yaml_rules));
 
     let scoped_ranges = if let Some(diff_entries) = precomputed_diff_entries {
         let path_to_id: HashMap<String, FileId> = workspace_files
@@ -2682,6 +2688,7 @@ fn expand_rule_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     Ok(expanded)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_rules_from_inputs(
     inputs: &[PathBuf],
     workspace_root_dir: &Path,
@@ -2689,6 +2696,7 @@ fn load_rules_from_inputs(
     jsts_rules: &mut Vec<RefasterYamlRule>,
     java_yaml_rules: &mut Vec<RefasterYamlRule>,
     rust_yaml_rules: &mut Vec<RefasterYamlRule>,
+    csharp_yaml_rules: &mut Vec<RefasterYamlRule>,
     loaded_paths: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let expanded = expand_rule_inputs(inputs)?;
@@ -2715,6 +2723,7 @@ fn load_rules_from_inputs(
             jsts_rules.extend(jsts_db);
             java_yaml_rules.extend(java_db);
             rust_yaml_rules.extend(riffty_adapter_refaster::rust_rules_from_query(&query));
+            csharp_yaml_rules.extend(riffty_adapter_refaster::csharp_rules_from_query(&query));
             loaded_paths.push(rules_path);
         } else {
             let yaml_rules =
@@ -2723,6 +2732,7 @@ fn load_rules_from_inputs(
             jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(&rules_path)?);
             java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(&rules_path)?);
             rust_yaml_rules.extend(RefasterYamlRule::rust_rules_from_file(&rules_path)?);
+            csharp_yaml_rules.extend(RefasterYamlRule::csharp_rules_from_file(&rules_path)?);
             loaded_paths.push(rules_path);
         }
     }
@@ -2740,6 +2750,7 @@ fn load_rules_from_inputs(
             jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(&local_rule_file)?);
             java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(&local_rule_file)?);
             rust_yaml_rules.extend(RefasterYamlRule::rust_rules_from_file(&local_rule_file)?);
+            csharp_yaml_rules.extend(RefasterYamlRule::csharp_rules_from_file(&local_rule_file)?);
             loaded_paths.push(local_rule_file);
         }
     }

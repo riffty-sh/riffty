@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ast_grep_core::Pattern;
-use ast_grep_language::{Java, JavaScript, LanguageExt, Python, Rust, Tsx, TypeScript};
+use ast_grep_language::{CSharp, Java, JavaScript, LanguageExt, Python, Rust, Tsx, TypeScript};
 use riffty_core::{CapturedMetavar, PatternMatch, PatternMatcherPort, TextRange};
 
 /// Primary `PatternMatcherPort` adapter powered by `ast-grep-core` + `ast-grep-language::Python`.
@@ -26,6 +26,16 @@ pub struct AstGrepRustAdapter;
 impl PatternMatcherPort for AstGrepRustAdapter {
     fn find_matches(&self, source: &str, pattern: &str) -> Result<Vec<PatternMatch>, String> {
         find_matches_with_lang(Rust, source, pattern)
+    }
+}
+
+/// `PatternMatcherPort` adapter for C# powered by `ast-grep-core` + `ast-grep-language::CSharp`.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct AstGrepCSharpAdapter;
+
+impl PatternMatcherPort for AstGrepCSharpAdapter {
+    fn find_matches(&self, source: &str, pattern: &str) -> Result<Vec<PatternMatch>, String> {
+        find_matches_with_lang(CSharp, source, pattern)
     }
 }
 

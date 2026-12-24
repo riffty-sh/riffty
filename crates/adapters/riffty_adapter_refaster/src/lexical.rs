@@ -15,6 +15,7 @@ pub fn strip_comments_and_strings(source: &str, language: Language) -> String {
         Language::JsTs => strip_c_like(source, true, false),
         Language::Java => strip_c_like(source, false, true),
         Language::Rust => strip_rust(source),
+        Language::CSharp => strip_c_like(source, false, true),
     }
 }
 

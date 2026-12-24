@@ -28,6 +28,8 @@ pub enum Language {
     JsTs,
     #[serde(rename = "rust", alias = "rs")]
     Rust,
+    #[serde(rename = "csharp", alias = "cs", alias = "c_sharp")]
+    CSharp,
 }
 
 impl Language {
@@ -40,6 +42,7 @@ impl Language {
             Language::Java => "java",
             Language::JsTs => "jsts",
             Language::Rust => "rust",
+            Language::CSharp => "csharp",
         }
     }
 
@@ -49,6 +52,7 @@ impl Language {
             "java" => Some(Language::Java),
             "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(Language::JsTs),
             "rs" => Some(Language::Rust),
+            "cs" => Some(Language::CSharp),
             _ => None,
         }
     }
@@ -2249,6 +2253,19 @@ mod tests {
         assert_eq!(Language::from_extension("java"), Some(Language::Java));
         assert_eq!(Language::from_extension("rs"), Some(Language::Rust));
         assert_eq!(Language::from_extension("RS"), Some(Language::Rust));
+        assert_eq!(Language::from_extension("cs"), Some(Language::CSharp));
+        assert_eq!(Language::from_extension("CS"), Some(Language::CSharp));
+        assert_eq!(Language::CSharp.as_str(), "csharp");
+        assert_eq!(
+            serde_json::to_string(&Language::CSharp).unwrap(),
+            "\"csharp\""
+        );
+        for alias in ["\"csharp\"", "\"cs\"", "\"c_sharp\""] {
+            assert_eq!(
+                serde_json::from_str::<Language>(alias).unwrap(),
+                Language::CSharp
+            );
+        }
         assert_eq!(Language::from_extension("json"), None);
     }
 }
