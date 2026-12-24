@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ast_grep_core::Pattern;
-use ast_grep_language::{CSharp, Go, Java, JavaScript, LanguageExt, Python, Rust, Tsx, TypeScript};
+use ast_grep_language::{
+    CSharp, Go, Java, JavaScript, LanguageExt, Python, Rust, Tsx, TypeScript, Zig,
+};
 use riffty_core::{CapturedMetavar, PatternMatch, PatternMatcherPort, TextRange};
 
 /// Primary `PatternMatcherPort` adapter powered by `ast-grep-core` + `ast-grep-language::Python`.
@@ -160,6 +162,69 @@ pub struct AstGrepCSharpAdapter;
 impl PatternMatcherPort for AstGrepCSharpAdapter {
     fn find_matches(&self, source: &str, pattern: &str) -> Result<Vec<PatternMatch>, String> {
         find_matches_with_lang(CSharp, source, pattern)
+    }
+}
+
+/// `PatternMatcherPort` adapter for Zig powered by `ast-grep-core` + `ast-grep-language::Zig`.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct AstGrepZigAdapter;
+
+impl PatternMatcherPort for AstGrepZigAdapter {
+    fn find_matches(&self, source: &str, pattern: &str) -> Result<Vec<PatternMatch>, String> {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            return Err("pattern must not be empty".to_string());
+        }
+        // Try direct pattern first (works for top-level declarations and patterns ast-grep parses directly).
+        if let Ok(direct) = find_matches_with_lang(Zig, source, trimmed)
+            && !direct.is_empty()
+        {
+            return Ok(direct);
+        }
+        // Fallback 1: Zig expression inside a function body `fn _() void { _ = <pattern>; }`.
+        let expr_ctx = format!("fn _() void {{\n    _ = {trimmed};\n}}");
+        let preprocessed_expr = ast_grep_core::Language::pre_process_pattern(&Zig, &expr_ctx);
+        let parsed_expr = Zig.ast_grep(preprocessed_expr.as_ref());
+        if let Some(assign) = parsed_expr
+            .root()
+            .dfs()
+            .find(|n| n.kind() == "assignment_statement")
+        {
+            let rhs_kind = assign
+                .children()
+                .filter(|c| c.is_named())
+                .last()
+                .map(|c| c.kind().to_string());
+            if let Some(target_kind) = rhs_kind
+                && let Ok(pat) = Pattern::contextual(&expr_ctx, &target_kind, Zig)
+            {
+                let matches = collect_matches_for_pattern(Zig, source, trimmed, &pat);
+                if !matches.is_empty() {
+                    return Ok(matches);
+                }
+            }
+        }
+        // Fallback 2: Zig statement inside a function body `fn _() void { <pattern>; }`.
+        let stmt_body = if trimmed.ends_with(';') || trimmed.ends_with('}') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed};")
+        };
+        let stmt_ctx = format!("fn _() void {{\n    {stmt_body}\n}}");
+        let preprocessed_stmt = ast_grep_core::Language::pre_process_pattern(&Zig, &stmt_ctx);
+        let parsed_stmt = Zig.ast_grep(preprocessed_stmt.as_ref());
+        if let Some(block) = parsed_stmt.root().dfs().find(|n| n.kind() == "block")
+            && let Some(stmt) = block.children().find(|c| c.is_named())
+        {
+            let target_kind = stmt.kind().to_string();
+            if let Ok(pat) = Pattern::contextual(&stmt_ctx, &target_kind, Zig) {
+                let matches = collect_matches_for_pattern(Zig, source, trimmed, &pat);
+                if !matches.is_empty() {
+                    return Ok(matches);
+                }
+            }
+        }
+        Ok(Vec::new())
     }
 }
 

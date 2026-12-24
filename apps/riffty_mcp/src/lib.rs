@@ -7,6 +7,7 @@ use riffty_adapter_fs::{FsWorkspaceAdapter, WorkspaceResolver};
 use riffty_adapter_java_fast::{JavaFastAnalyzer, java_fast_rule_catalog};
 use riffty_adapter_go_fast::GoFastAnalyzer;
 use riffty_adapter_csharp_fast::{CSharpFastAnalyzer, csharp_fast_rule_catalog};
+use riffty_adapter_zig_fast::{ZigFastAnalyzer, zig_fast_rule_catalog};
 use riffty_adapter_rust_fast::{RustFastAnalyzer, rust_fast_rule_catalog};
 use riffty_adapter_jsts_fast::jsts_fast_rule_catalog;
 use riffty_adapter_plugin::{
@@ -456,6 +457,7 @@ pub fn execute_review_request_with_venv(
     registry.register(RustFastAnalyzer::with_refaster_rules(rust_rules));
     registry.register(GoFastAnalyzer::with_refaster_rules(go_rules));
     registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_rules));
+    registry.register(ZigFastAnalyzer::default());
 
     let facade = MultiLanguageReviewFacade {
         registry: &registry,
@@ -515,6 +517,7 @@ pub struct McpDoctorReport {
     pub jsts_node_modules_present: bool,
     pub rust_tier1: String,
     pub csharp_tier1: String,
+    pub zig_tier1: String,
     pub zero_node_execution: bool,
     pub mcp_tools: Vec<String>,
 }
@@ -589,6 +592,7 @@ pub fn execute_check_request_with_venv(
     registry.register(RustFastAnalyzer::with_refaster_rules(rust_rules));
     registry.register(GoFastAnalyzer::with_refaster_rules(go_rules));
     registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_rules));
+    registry.register(ZigFastAnalyzer::default());
 
     let exts = registry.supported_extensions();
     let files = fs_adapter.discover_files(target_path, &exts)?;
@@ -745,6 +749,10 @@ pub fn execute_doctor_request(workspace_root: &Path) -> McpDoctorReport {
         csharp_tier1: format!(
             "Active — tree-sitter-c-sharp (in-process, zero-dotnet, {} rules + Refaster YAML)",
             csharp_fast_rule_catalog().len()
+        ),
+        zig_tier1: format!(
+            "Active — tree-sitter-zig (in-process, zero-zig, {} rules + Refaster YAML)",
+            zig_fast_rule_catalog().len()
         ),
         zero_node_execution: true,
         mcp_tools: vec![

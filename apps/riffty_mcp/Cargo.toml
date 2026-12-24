@@ -16,6 +16,7 @@ riffty_adapter_jsts_fast.workspace = true
 riffty_adapter_rust_fast.workspace = true
 riffty_adapter_go_fast.workspace = true
 riffty_adapter_csharp_fast.workspace = true
+riffty_adapter_zig_fast.workspace = true
 riffty_adapter_tsrs.workspace = true
 riffty_adapter_plugin.workspace = true
 riffty_adapter_refaster.workspace = true

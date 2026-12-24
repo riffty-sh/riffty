@@ -4,6 +4,7 @@ use std::process::Command;
 use riffty_adapter_fs::WorkspaceResolver;
 use riffty_adapter_csharp_fast::csharp_fast_rule_catalog;
 use riffty_adapter_csharp_semantic::csharp_tier2_rule_catalog;
+use riffty_adapter_zig_fast::zig_fast_rule_catalog;
 use riffty_adapter_java_fast::{RuleDoc, java_fast_rule_catalog};
 use riffty_adapter_go_fast::go_fast_rule_catalog;
 use riffty_adapter_go_semantic::go_tier2_rule_catalog;
@@ -156,6 +157,20 @@ fn all_rule_docs() -> Vec<RuleDoc> {
             reference_url: d.reference_url,
         });
     }
+    for d in zig_fast_rule_catalog() {
+        docs.push(RuleDoc {
+            id: d.id,
+            name: d.name,
+            language: d.language,
+            severity: d.severity,
+            default_applicability: d.default_applicability,
+            summary: d.summary,
+            rationale: d.rationale,
+            bad_example: d.bad_example,
+            good_example: d.good_example,
+            reference_url: d.reference_url,
+        });
+    }
     docs
 }
 
@@ -240,6 +255,8 @@ pub struct DoctorReport {
     pub system_rustc: String,
     pub csharp_tier1: String,
     pub system_dotnet: String,
+    pub zig_tier1: String,
+    pub system_zig: String,
     pub mcp_server: String,
 }
 
@@ -312,6 +329,7 @@ pub fn build_doctor_report(target_path: &Path) -> DoctorReport {
     let javac_version = detect_command_first_line("javac", &["-version"]);
     let rustc_version = detect_command_first_line("rustc", &["--version"]);
     let dotnet_version = detect_command_first_line("dotnet", &["--version"]);
+    let zig_version = detect_command_first_line("zig", &["version"]);
 
     let tier2_status = match discover_java_sidecar_bundle() {
         Some(bundle) => match verify_jar_sha256(&bundle.runner_jar, &bundle.expected_sha256) {
@@ -379,6 +397,12 @@ pub fn build_doctor_report(target_path: &Path) -> DoctorReport {
         ),
         system_dotnet: dotnet_version
             .unwrap_or_else(|| "not found on PATH (not required for Tier 1)".to_string()),
+        zig_tier1: format!(
+            "Active — tree-sitter-zig (in-process, zero-zig, {} built-in rules + Refaster YAML)",
+            zig_fast_rule_catalog().len()
+        ),
+        system_zig: zig_version
+            .unwrap_or_else(|| "not found on PATH (not required for Tier 1)".to_string()),
         mcp_server:
             "Hardened (workspace containment + git ref validation + atomic patch + zero-Node.js)"
                 .to_string(),
@@ -424,6 +448,8 @@ pub fn run_doctor(target_path: &Path, json_output: bool) -> Result<(), String> {
     println!("System rustc:     {}", report.system_rustc);
     println!("C# Tier 1:        {}", report.csharp_tier1);
     println!("System dotnet:    {}", report.system_dotnet);
+    println!("Zig Tier 1:       {}", report.zig_tier1);
+    println!("System zig:       {}", report.system_zig);
     println!("MCP server:       {}", report.mcp_server);
     Ok(())
 }

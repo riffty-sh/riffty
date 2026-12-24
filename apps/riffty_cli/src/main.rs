@@ -23,6 +23,7 @@ use riffty_adapter_fs::{FsWorkspaceAdapter, WorkspaceResolver};
 use riffty_adapter_java_fast::JavaFastAnalyzer;
 use riffty_adapter_go_fast::GoFastAnalyzer;
 use riffty_adapter_go_semantic::GoSemanticAnalyzer;
+use riffty_adapter_zig_fast::ZigFastAnalyzer;
 use riffty_adapter_csharp_fast::CSharpFastAnalyzer;
 use riffty_adapter_csharp_semantic::{CSharpSemanticAnalyzer, discover_csharp_sidecar_bundle};
 use riffty_adapter_rust_fast::RustFastAnalyzer;
@@ -292,6 +293,7 @@ enum RuleLangArg {
     Rust,
     Go,
     Csharp,
+    Zig,
 }
 
 impl From<RuleLangArg> for Language {
@@ -303,6 +305,7 @@ impl From<RuleLangArg> for Language {
             RuleLangArg::Rust => Language::Rust,
             RuleLangArg::Go => Language::Go,
             RuleLangArg::Csharp => Language::CSharp,
+            RuleLangArg::Zig => Language::Zig,
         }
     }
 }
@@ -1402,7 +1405,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
         runtime_detail: py_detail,
     });
 
-    let mut all_extensions: Vec<&'static str> = vec!["py", "java", "rs", "go", "cs"];
+    let mut all_extensions: Vec<&'static str> = vec!["py", "java", "rs", "go", "cs", "zig", "zon"];
     all_extensions.extend_from_slice(Language::JSTS_EXTENSIONS);
 
     // RSI-P0-01: In `--diff` mode, resolve changed + untracked files BEFORE walking the workspace
@@ -1584,6 +1587,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
     } else {
         registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_yaml_rules));
     }
+    registry.register(ZigFastAnalyzer::default());
 
     let scoped_ranges = if let Some(diff_entries) = precomputed_diff_entries {
         let path_to_id: HashMap<String, FileId> = workspace_files

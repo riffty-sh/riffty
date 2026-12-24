@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use riffty_adapter_ast_grep::{
     AstGrepAdapter, AstGrepCSharpAdapter, AstGrepGoAdapter, AstGrepJavaAdapter,
-    AstGrepJsTsAdapter, AstGrepRustAdapter,
+    AstGrepJsTsAdapter, AstGrepRustAdapter, AstGrepZigAdapter,
 };
 use riffty_core::{Language, PatternMatcherPort, RulePlugin};
 use rusqlite::{Connection, params};
@@ -307,6 +307,34 @@ rules:
         - 'var h = SHA256.Create();'
 "#
         ),
+        Language::Zig => format!(
+            r#"pack: {clean_slug}
+rules:
+  - id: {rule_id}
+    language: zig
+    name: {clean_slug}
+    severity: error
+    applicability: safe
+    intent: security
+    effect: correctness
+    confidence: high
+    tags:
+      - safety
+      - zig
+    message: "Never disable Zig runtime safety checks in production code."
+    pattern: '@setRuntimeSafety(false)'
+    replace: '@setRuntimeSafety(true)'
+    fix_title: "Re-enable Zig runtime safety"
+    tests:
+      must_match:
+        - 'fn f() void {{ @setRuntimeSafety(false); }}'
+      must_fix:
+        - input: 'fn f() void {{ @setRuntimeSafety(false); }}'
+          expected: 'fn f() void {{ @setRuntimeSafety(true); }}'
+      must_not_match:
+        - 'fn f() void {{ @setRuntimeSafety(true); }}'
+"#
+        ),
     }
 }
 
@@ -523,6 +551,9 @@ fn match_pattern_for_lang(
             .find_matches(source, pattern)
             .unwrap_or_default(),
         Language::CSharp => AstGrepCSharpAdapter
+            .find_matches(source, pattern)
+            .unwrap_or_default(),
+        Language::Zig => AstGrepZigAdapter
             .find_matches(source, pattern)
             .unwrap_or_default(),
     }
@@ -1157,7 +1188,7 @@ pub fn load_rules_from_sqlite_for_workspace(
             Language::Python => py_rules.push(Box::new(RefasterYamlRule::new(spec.clone()))),
             Language::JsTs => jsts_rules.push(RefasterYamlRule::new(spec.clone())),
             Language::Java => java_rules.push(RefasterYamlRule::new(spec.clone())),
-            Language::Rust | Language::Go | Language::CSharp => {}
+            Language::Rust | Language::Go | Language::CSharp | Language::Zig => {}
         }
     }
     Ok((py_rules, jsts_rules, java_rules, query))
@@ -1224,6 +1255,7 @@ fn lang_str(lang: Language) -> &'static str {
         Language::Rust => "rust",
         Language::Go => "go",
         Language::CSharp => "csharp",
+        Language::Zig => "zig",
     }
 }
 

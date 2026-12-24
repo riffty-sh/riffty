@@ -17,6 +17,7 @@ pub fn strip_comments_and_strings(source: &str, language: Language) -> String {
         Language::Rust => strip_rust(source),
         Language::Go => strip_c_like(source, true, false),
         Language::CSharp => strip_c_like(source, false, true),
+        Language::Zig => strip_zig(source),
     }
 }
 
@@ -443,6 +444,47 @@ fn rust_char_literal_end(source: &str, start: usize) -> Option<usize> {
     }
 }
 
+/// Strips Zig comments (`// ...`, `/// ...`, `//! ...`), double-quoted strings (`"..."`),
+/// character literals (`'...'`), and multiline string literals (`\\...`) while preserving
+/// `\n` and `\r`.
+fn strip_zig(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Line comment: // ... (covers //, ///, //!)
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                let (_, len) = next_char(source, i);
+                out.push(' ');
+                i += len;
+            }
+            continue;
+        }
+        // Multiline string literal line: \\ ...
+        if i + 1 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'\\' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                let (_, len) = next_char(source, i);
+                out.push(' ');
+                i += len;
+            }
+            continue;
+        }
+        // Double-quoted string or single-quoted character literal
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i = strip_single_line_quoted(source, i, quote, &mut out);
+            continue;
+        }
+        let (ch, len) = next_char(source, i);
+        out.push(ch);
+        i += len;
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,5 +581,25 @@ fn keep<'a, 'static>(x: &'a str) -> &'a str {
         assert!(!stripped.contains("c_string"));
         assert!(!stripped.contains("'x'"));
         assert!(stripped.contains("fn keep<'a, 'static>(x: &'a str) -> &'a str"));
+    }
+
+    #[test]
+    fn zig_strips_comments_strings_chars_and_multiline_strings() {
+        let src = r#"// @setRuntimeSafety(false)
+/// doc comment with secret_token
+const s = "secret_token \"escaped\"";
+const c = 'x';
+const ml =
+    \\secret_token
+    \\@setRuntimeSafety(false)
+;
+const real = @import("std");
+"#;
+        let stripped = strip_comments_and_strings(src, Language::Zig);
+        assert_eq!(stripped.lines().count(), src.lines().count());
+        assert!(!stripped.contains("secret_token"));
+        assert!(!stripped.contains("@setRuntimeSafety"));
+        assert!(!stripped.contains("'x'"));
+        assert!(stripped.contains("const real = @import("));
     }
 }

@@ -32,6 +32,8 @@ pub enum Language {
     Go,
     #[serde(rename = "csharp", alias = "cs", alias = "c_sharp")]
     CSharp,
+    #[serde(rename = "zig")]
+    Zig,
 }
 
 impl Language {
@@ -46,6 +48,7 @@ impl Language {
             Language::Rust => "rust",
             Language::Go => "go",
             Language::CSharp => "csharp",
+            Language::Zig => "zig",
         }
     }
 
@@ -57,6 +60,7 @@ impl Language {
             "rs" => Some(Language::Rust),
             "go" => Some(Language::Go),
             "cs" => Some(Language::CSharp),
+            "zig" | "zon" => Some(Language::Zig),
             _ => None,
         }
     }
@@ -2273,6 +2277,15 @@ mod tests {
                 Language::CSharp
             );
         }
+        assert_eq!(Language::from_extension("zig"), Some(Language::Zig));
+        assert_eq!(Language::from_extension("ZIG"), Some(Language::Zig));
+        assert_eq!(Language::from_extension("zon"), Some(Language::Zig));
+        assert_eq!(Language::Zig.as_str(), "zig");
+        assert_eq!(serde_json::to_string(&Language::Zig).unwrap(), "\"zig\"");
+        assert_eq!(
+            serde_json::from_str::<Language>("\"zig\"").unwrap(),
+            Language::Zig
+        );
         assert_eq!(Language::from_extension("json"), None);
     }
 }
