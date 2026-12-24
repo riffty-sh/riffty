@@ -30,6 +30,8 @@ pub enum Language {
     Rust,
     #[serde(rename = "go", alias = "golang")]
     Go,
+    #[serde(rename = "csharp", alias = "cs", alias = "c_sharp")]
+    CSharp,
 }
 
 impl Language {
@@ -43,6 +45,7 @@ impl Language {
             Language::JsTs => "jsts",
             Language::Rust => "rust",
             Language::Go => "go",
+            Language::CSharp => "csharp",
         }
     }
 
@@ -53,6 +56,7 @@ impl Language {
             "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(Language::JsTs),
             "rs" => Some(Language::Rust),
             "go" => Some(Language::Go),
+            "cs" => Some(Language::CSharp),
             _ => None,
         }
     }
@@ -2256,6 +2260,19 @@ mod tests {
         assert_eq!(Language::from_extension("go"), Some(Language::Go));
         assert_eq!(Language::from_extension("GO"), Some(Language::Go));
         assert_eq!(Language::Go.as_str(), "go");
+        assert_eq!(Language::from_extension("cs"), Some(Language::CSharp));
+        assert_eq!(Language::from_extension("CS"), Some(Language::CSharp));
+        assert_eq!(Language::CSharp.as_str(), "csharp");
+        assert_eq!(
+            serde_json::to_string(&Language::CSharp).unwrap(),
+            "\"csharp\""
+        );
+        for alias in ["\"csharp\"", "\"cs\"", "\"c_sharp\""] {
+            assert_eq!(
+                serde_json::from_str::<Language>(alias).unwrap(),
+                Language::CSharp
+            );
+        }
         assert_eq!(Language::from_extension("json"), None);
     }
 }

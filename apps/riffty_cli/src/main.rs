@@ -23,6 +23,8 @@ use riffty_adapter_fs::{FsWorkspaceAdapter, WorkspaceResolver};
 use riffty_adapter_java_fast::JavaFastAnalyzer;
 use riffty_adapter_go_fast::GoFastAnalyzer;
 use riffty_adapter_go_semantic::GoSemanticAnalyzer;
+use riffty_adapter_csharp_fast::CSharpFastAnalyzer;
+use riffty_adapter_csharp_semantic::{CSharpSemanticAnalyzer, discover_csharp_sidecar_bundle};
 use riffty_adapter_rust_fast::RustFastAnalyzer;
 use riffty_adapter_plugin::{
     JavaPluginAdapter, discover_java_sidecar_bundle, hydrate_java_sidecar,
@@ -289,6 +291,7 @@ enum RuleLangArg {
     Jsts,
     Rust,
     Go,
+    Csharp,
 }
 
 impl From<RuleLangArg> for Language {
@@ -299,6 +302,7 @@ impl From<RuleLangArg> for Language {
             RuleLangArg::Jsts => Language::JsTs,
             RuleLangArg::Rust => Language::Rust,
             RuleLangArg::Go => Language::Go,
+            RuleLangArg::Csharp => Language::CSharp,
         }
     }
 }
@@ -1366,6 +1370,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
     let mut java_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rust_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut go_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
+    let mut csharp_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rules_paths: Vec<PathBuf> = Vec::new();
     load_rules_from_inputs(
         &effective_rules,
@@ -1375,6 +1380,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
         &mut java_yaml_rules,
         &mut rust_yaml_rules,
         &mut go_yaml_rules,
+        &mut csharp_yaml_rules,
         &mut rules_paths,
     )?;
 
@@ -1396,7 +1402,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
         runtime_detail: py_detail,
     });
 
-    let mut all_extensions: Vec<&'static str> = vec!["py", "java", "rs", "go"];
+    let mut all_extensions: Vec<&'static str> = vec!["py", "java", "rs", "go", "cs"];
     all_extensions.extend_from_slice(Language::JSTS_EXTENSIONS);
 
     // RSI-P0-01: In `--diff` mode, resolve changed + untracked files BEFORE walking the workspace
@@ -1567,6 +1573,16 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
         ));
     } else {
         registry.register(GoFastAnalyzer::with_refaster_rules(go_yaml_rules));
+    }
+    if !args.no_type_oracle
+        && let Some(cs_bundle) = discover_csharp_sidecar_bundle()
+    {
+        registry.register(CSharpSemanticAnalyzer::new(
+            Some(cs_bundle),
+            csharp_yaml_rules,
+        ));
+    } else {
+        registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_yaml_rules));
     }
 
     let scoped_ranges = if let Some(diff_entries) = precomputed_diff_entries {
@@ -2708,6 +2724,7 @@ fn load_rules_from_inputs(
     java_yaml_rules: &mut Vec<RefasterYamlRule>,
     rust_yaml_rules: &mut Vec<RefasterYamlRule>,
     go_yaml_rules: &mut Vec<RefasterYamlRule>,
+    csharp_yaml_rules: &mut Vec<RefasterYamlRule>,
     loaded_paths: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let expanded = expand_rule_inputs(inputs)?;
@@ -2735,6 +2752,7 @@ fn load_rules_from_inputs(
             java_yaml_rules.extend(java_db);
             rust_yaml_rules.extend(riffty_adapter_refaster::rust_rules_from_query(&query));
             go_yaml_rules.extend(riffty_adapter_refaster::go_rules_from_query(&query));
+            csharp_yaml_rules.extend(riffty_adapter_refaster::csharp_rules_from_query(&query));
             loaded_paths.push(rules_path);
         } else {
             let yaml_rules =
@@ -2744,6 +2762,7 @@ fn load_rules_from_inputs(
             java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(&rules_path)?);
             rust_yaml_rules.extend(RefasterYamlRule::rust_rules_from_file(&rules_path)?);
             go_yaml_rules.extend(RefasterYamlRule::go_rules_from_file(&rules_path)?);
+            csharp_yaml_rules.extend(RefasterYamlRule::csharp_rules_from_file(&rules_path)?);
             loaded_paths.push(rules_path);
         }
     }
@@ -2762,6 +2781,7 @@ fn load_rules_from_inputs(
             java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(&local_rule_file)?);
             rust_yaml_rules.extend(RefasterYamlRule::rust_rules_from_file(&local_rule_file)?);
             go_yaml_rules.extend(RefasterYamlRule::go_rules_from_file(&local_rule_file)?);
+            csharp_yaml_rules.extend(RefasterYamlRule::csharp_rules_from_file(&local_rule_file)?);
             loaded_paths.push(local_rule_file);
         }
     }
@@ -3496,6 +3516,8 @@ mod approve_tests {
         let mut jsts_single = Vec::new();
         let mut java_single = Vec::new();
         let mut rust_single = Vec::new();
+        let mut go_single = Vec::new();
+        let mut csharp_single = Vec::new();
         let mut loaded_single = Vec::new();
         load_rules_from_inputs(
             std::slice::from_ref(&single_file),
@@ -3504,6 +3526,8 @@ mod approve_tests {
             &mut jsts_single,
             &mut java_single,
             &mut rust_single,
+            &mut go_single,
+            &mut csharp_single,
             &mut loaded_single,
         )
         .expect("single file should load");
@@ -3525,6 +3549,8 @@ mod approve_tests {
         let mut jsts_dir = Vec::new();
         let mut java_dir = Vec::new();
         let mut rust_dir = Vec::new();
+        let mut go_dir = Vec::new();
+        let mut csharp_dir = Vec::new();
         let mut loaded_dir = Vec::new();
         load_rules_from_inputs(
             std::slice::from_ref(&rules_dir),
@@ -3533,6 +3559,8 @@ mod approve_tests {
             &mut jsts_dir,
             &mut java_dir,
             &mut rust_dir,
+            &mut go_dir,
+            &mut csharp_dir,
             &mut loaded_dir,
         )
         .expect("directory should load");
@@ -3570,6 +3598,8 @@ mod approve_tests {
         let mut jsts_merged = Vec::new();
         let mut java_merged = Vec::new();
         let mut rust_merged = Vec::new();
+        let mut go_merged = Vec::new();
+        let mut csharp_merged = Vec::new();
         let mut loaded_merged = Vec::new();
         load_rules_from_inputs(
             &repeated_inputs,
@@ -3578,6 +3608,8 @@ mod approve_tests {
             &mut jsts_merged,
             &mut java_merged,
             &mut rust_merged,
+            &mut go_merged,
+            &mut csharp_merged,
             &mut loaded_merged,
         )
         .expect("repeated --rules should merge cleanly");
@@ -3615,6 +3647,8 @@ mod approve_tests {
         let mut jsts_err = Vec::new();
         let mut java_err = Vec::new();
         let mut rust_err = Vec::new();
+        let mut go_err = Vec::new();
+        let mut csharp_err = Vec::new();
         let mut loaded_err = Vec::new();
         let parse_err = load_rules_from_inputs(
             std::slice::from_ref(&broken_yaml),
@@ -3623,6 +3657,8 @@ mod approve_tests {
             &mut jsts_err,
             &mut java_err,
             &mut rust_err,
+            &mut go_err,
+            &mut csharp_err,
             &mut loaded_err,
         )
         .expect_err("malformed YAML must return parse error");

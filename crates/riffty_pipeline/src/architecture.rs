@@ -38,6 +38,7 @@ pub fn evaluate_workspace_architecture(
             Language::Java => extract_java_fallback_edges(wf, &mut all_edges),
             Language::Rust => extract_rust_edges(wf, &mut all_edges),
             Language::Go => extract_go_edges(wf, &mut all_edges),
+            Language::CSharp => extract_csharp_edges(wf, &mut all_edges),
         }
     }
 
@@ -622,6 +623,116 @@ fn extract_java_fqn_refs_in_line(
     }
 }
 
+fn csharp_module_from_rel_path(rel_path: &str) -> String {
+    let norm = rel_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string();
+    let stripped = norm.strip_suffix(".cs").unwrap_or(&norm);
+    stripped.replace('/', ".")
+}
+
+fn extract_csharp_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>) {
+    let mut from_module = csharp_module_from_rel_path(&wf.relative_path);
+    let mut in_block_comment = false;
+    for raw_line in wf.source.split_inclusive('\n') {
+        let trimmed = raw_line.trim();
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("namespace ") {
+            let ns = rest
+                .split([';', '{', ' '])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !ns.is_empty() {
+                from_module = ns.to_string();
+                break;
+            }
+        }
+    }
+
+    let mut offset = 0usize;
+    in_block_comment = false;
+    for raw_line in wf.source.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        let leading = line.len() - trimmed.len();
+
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            offset += line_len;
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            offset += line_len;
+            continue;
+        }
+        if trimmed.starts_with("//") {
+            offset += line_len;
+            continue;
+        }
+
+        let after_global = trimmed.strip_prefix("global ").unwrap_or(trimmed);
+        if let Some(rest) = after_global.strip_prefix("using ") {
+            let rest = rest.trim_start();
+            // Skip `using var x = ...;` and `using (var x = ...)` resource statements.
+            if rest.starts_with("var ") || rest.starts_with('(') {
+                offset += line_len;
+                continue;
+            }
+            let rest = rest.strip_prefix("static ").unwrap_or(rest).trim_start();
+            let target_part = if let Some((_, rhs)) = rest.split_once('=') {
+                rhs.trim()
+            } else {
+                rest
+            };
+            let target = target_part
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !target.is_empty()
+                && target
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+            {
+                let start = (offset + leading) as u32;
+                let end = (offset + line.len()) as u32;
+                out.push(DependencyEdge {
+                    file_id: wf.file_id,
+                    language: Language::CSharp,
+                    from_module: from_module.clone(),
+                    to_target: target.to_string(),
+                    edge_kind: "using".to_string(),
+                    range: TextRange::new(start, end),
+                });
+            }
+        }
+        offset += line_len;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +875,37 @@ import (
         let diags = evaluate_workspace_architecture(&cfg, &files, &[]);
         assert_eq!(diags.len(), 1, "expected 1 Go arch violation, got: {diags:#?}");
         assert_eq!(diags[0].rule_id, "ARCH-GO-001");
+    }
+
+    #[test]
+    fn enforces_csharp_using_and_namespace_edges() {
+        let cfg = ArchitectureConfig {
+            forbid: vec![ArchForbidRule {
+                id: "ARCH-CS-001".to_string(),
+                from: "Acme.Domain.**".to_string(),
+                target: vec!["Acme.Infra.**".to_string()],
+                message: Some("Domain namespace must not depend on Infra".to_string()),
+            }],
+            layers: Vec::new(),
+            forbid_cycles: false,
+            cycle_slice_depth: None,
+        };
+        let cs_src = r#"
+using System;
+using Acme.Infra.Data;
+using static Acme.Infra.Helpers.DbUtil;
+
+namespace Acme.Domain.Orders;
+
+public class OrderService {
+    public void Run() {
+        using var stream = new System.IO.MemoryStream();
+    }
+}
+"#;
+        let files = vec![wf(1, "src/Domain/OrderService.cs", cs_src)];
+        let diags = evaluate_workspace_architecture(&cfg, &files, &[]);
+        assert_eq!(diags.len(), 2, "expected 2 C# arch violations, got {diags:#?}");
+        assert!(diags.iter().all(|d| d.rule_id == "ARCH-CS-001"));
     }
 }

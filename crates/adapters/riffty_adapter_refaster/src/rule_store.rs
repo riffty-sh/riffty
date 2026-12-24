@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use riffty_adapter_ast_grep::{
-    AstGrepAdapter, AstGrepGoAdapter, AstGrepJavaAdapter, AstGrepJsTsAdapter, AstGrepRustAdapter,
+    AstGrepAdapter, AstGrepCSharpAdapter, AstGrepGoAdapter, AstGrepJavaAdapter,
+    AstGrepJsTsAdapter, AstGrepRustAdapter,
 };
 use riffty_core::{Language, PatternMatcherPort, RulePlugin};
 use rusqlite::{Connection, params};
@@ -278,6 +279,34 @@ rules:
         - 'cfg := &tls.Config{{InsecureSkipVerify: false}}'
 "#
         ),
+        Language::CSharp => format!(
+            r#"pack: {clean_slug}
+rules:
+  - id: {rule_id}
+    language: csharp
+    name: {clean_slug}
+    severity: error
+    applicability: safe
+    intent: security
+    effect: correctness
+    confidence: high
+    tags:
+      - crypto
+      - hash
+    message: "Avoid weak MD5 hashing; use SHA256.Create()."
+    pattern: 'MD5.Create()'
+    replace: 'SHA256.Create()'
+    fix_title: "Use SHA256.Create()"
+    tests:
+      must_match:
+        - 'var h = MD5.Create();'
+      must_fix:
+        - input: 'var h = MD5.Create();'
+          expected: 'var h = SHA256.Create();'
+      must_not_match:
+        - 'var h = SHA256.Create();'
+"#
+        ),
     }
 }
 
@@ -491,6 +520,9 @@ fn match_pattern_for_lang(
             .find_matches(source, pattern)
             .unwrap_or_default(),
         Language::Go => AstGrepGoAdapter
+            .find_matches(source, pattern)
+            .unwrap_or_default(),
+        Language::CSharp => AstGrepCSharpAdapter
             .find_matches(source, pattern)
             .unwrap_or_default(),
     }
@@ -1125,8 +1157,7 @@ pub fn load_rules_from_sqlite_for_workspace(
             Language::Python => py_rules.push(Box::new(RefasterYamlRule::new(spec.clone()))),
             Language::JsTs => jsts_rules.push(RefasterYamlRule::new(spec.clone())),
             Language::Java => java_rules.push(RefasterYamlRule::new(spec.clone())),
-            Language::Rust => {}
-            Language::Go => {}
+            Language::Rust | Language::Go | Language::CSharp => {}
         }
     }
     Ok((py_rules, jsts_rules, java_rules, query))
@@ -1149,6 +1180,17 @@ pub fn go_rules_from_query(query: &SqliteQueryResult) -> Vec<RefasterYamlRule> {
         .activated_rules
         .iter()
         .filter(|spec| spec.language == Language::Go)
+        .cloned()
+        .map(RefasterYamlRule::new)
+        .collect()
+}
+
+/// Extracts `Language::CSharp` Refaster rules from an already-queried SQLite result.
+pub fn csharp_rules_from_query(query: &SqliteQueryResult) -> Vec<RefasterYamlRule> {
+    query
+        .activated_rules
+        .iter()
+        .filter(|spec| spec.language == Language::CSharp)
         .cloned()
         .map(RefasterYamlRule::new)
         .collect()
@@ -1181,6 +1223,7 @@ fn lang_str(lang: Language) -> &'static str {
         Language::JsTs => "jsts",
         Language::Rust => "rust",
         Language::Go => "go",
+        Language::CSharp => "csharp",
     }
 }
 

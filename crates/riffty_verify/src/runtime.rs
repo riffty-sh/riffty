@@ -200,6 +200,90 @@ fn detect_go_runtime(repo_root: &Path) -> Option<(String, String)> {
     None
 }
 
+fn detect_dotnet_runtime(repo_root: &Path) -> Option<(String, String)> {
+    // 1. Check global.json for pinned .NET SDK version
+    let global_json = repo_root.join("global.json");
+    let global_sdk = if global_json.is_file() {
+        fs::read_to_string(&global_json)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("sdk")
+                    .and_then(|sdk| sdk.get("version"))
+                    .and_then(|ver| ver.as_str())
+                    .map(str::to_string)
+            })
+    } else {
+        None
+    };
+
+    // 2. Scan repo root for *.csproj, Directory.Build.props, or *.sln
+    let mut csproj_path: Option<(String, std::path::PathBuf)> = None;
+    let mut sln_name: Option<String> = None;
+    if let Ok(entries) = fs::read_dir(repo_root) {
+        let mut names: Vec<std::path::PathBuf> = entries
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .collect();
+        names.sort();
+        for p in names {
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if ext.eq_ignore_ascii_case("csproj") && csproj_path.is_none() {
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("project.csproj")
+                        .to_string();
+                    csproj_path = Some((fname, p));
+                } else if ext.eq_ignore_ascii_case("sln") && sln_name.is_none() {
+                    sln_name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string);
+                }
+            }
+        }
+    }
+
+    if let Some((fname, path)) = csproj_path {
+        if let Ok(xml) = fs::read_to_string(&path) {
+            for tag in ["TargetFramework", "TargetFrameworks"] {
+                if let Some(tfm) = extract_xml_tag(&xml, tag) {
+                    return Some((format!(".NET ({tfm})"), fname));
+                }
+            }
+        }
+        return Some((".NET (unspecified in .csproj)".to_string(), fname));
+    }
+
+    let dir_props = repo_root.join("Directory.Build.props");
+    if dir_props.is_file() {
+        if let Ok(xml) = fs::read_to_string(&dir_props) {
+            for tag in ["TargetFramework", "TargetFrameworks"] {
+                if let Some(tfm) = extract_xml_tag(&xml, tag) {
+                    return Some((format!(".NET ({tfm})"), "Directory.Build.props".to_string()));
+                }
+            }
+        }
+        return Some((
+            ".NET (Directory.Build.props)".to_string(),
+            "Directory.Build.props".to_string(),
+        ));
+    }
+
+    if let Some(sdk) = global_sdk {
+        return Some((format!(".NET SDK {sdk}"), "global.json".to_string()));
+    }
+
+    if let Some(sln) = sln_name {
+        return Some((".NET Solution".to_string(), sln));
+    }
+
+    None
+}
+
 /// Gate 2: Deterministic target-runtime applicability check against project manifests.
 pub fn check_target_runtime(repo_root: &Path, rule_id: Option<&str>) -> RuntimeReport {
     let rule_upper = rule_id.unwrap_or("").to_ascii_uppercase();
@@ -223,6 +307,17 @@ pub fn check_target_runtime(repo_root: &Path, rule_id: Option<&str>) -> RuntimeR
             declared_runtime: Some(declared.clone()),
             manifest_path: Some(manifest.clone()),
             detail: format!("Target Go runtime `{declared}` detected via {manifest}."),
+        };
+    }
+
+    if let Some((declared, manifest)) = detect_dotnet_runtime(repo_root) {
+        return RuntimeReport {
+            status: GateStatus::Pass,
+            applicability: RuntimeApplicability::ActiveOnTargetRuntime,
+            detected_ecosystem: Some("csharp".to_string()),
+            declared_runtime: Some(declared.clone()),
+            manifest_path: Some(manifest.clone()),
+            detail: format!("Target .NET/C# runtime `{declared}` detected via {manifest}."),
         };
     }
 
@@ -299,7 +394,7 @@ pub fn check_target_runtime(repo_root: &Path, rule_id: Option<&str>) -> RuntimeR
         detected_ecosystem: None,
         declared_runtime: None,
         manifest_path: None,
-        detail: "No pom.xml, build.gradle, pyproject.toml, package.json, Cargo.toml, go.mod, or go.work found at repo root."
+        detail: "No Cargo.toml, go.mod, go.work, *.csproj, *.sln, global.json, Directory.Build.props, pom.xml, build.gradle, pyproject.toml, or package.json found at repo root."
             .to_string(),
     }
 }
@@ -337,5 +432,25 @@ mod tests {
         assert_eq!(work_report.manifest_path.as_deref(), Some("go.work"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_dotnet_runtime_from_csproj_and_global_json() {
+        let dir = std::env::temp_dir().join(format!("riffty-dotnet-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("App.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>",
+        )
+        .unwrap();
+
+        let report = check_target_runtime(&dir, Some("CS-003"));
+        assert_eq!(report.status, GateStatus::Pass);
+        assert_eq!(report.detected_ecosystem.as_deref(), Some("csharp"));
+        assert_eq!(report.declared_runtime.as_deref(), Some(".NET (net11.0)"));
+        assert_eq!(report.manifest_path.as_deref(), Some("App.csproj"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

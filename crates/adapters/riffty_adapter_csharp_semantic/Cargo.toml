@@ -1,0 +1,14 @@
+[package]
+name = "riffty_adapter_csharp_semantic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tier 2 semantic C# analyzer bridging the MIT-licensed Roslyn sidecar (riffty-csharp-runner) with SHA-256 verification and graceful Tier 1 fallback."
+
+[dependencies]
+riffty_adapter_csharp_fast.workspace = true
+riffty_adapter_refaster.workspace = true
+riffty_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
