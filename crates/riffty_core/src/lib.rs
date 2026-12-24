@@ -28,6 +28,8 @@ pub enum Language {
     JsTs,
     #[serde(rename = "rust", alias = "rs")]
     Rust,
+    #[serde(rename = "go", alias = "golang")]
+    Go,
 }
 
 impl Language {
@@ -40,6 +42,7 @@ impl Language {
             Language::Java => "java",
             Language::JsTs => "jsts",
             Language::Rust => "rust",
+            Language::Go => "go",
         }
     }
 
@@ -49,6 +52,7 @@ impl Language {
             "java" => Some(Language::Java),
             "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(Language::JsTs),
             "rs" => Some(Language::Rust),
+            "go" => Some(Language::Go),
             _ => None,
         }
     }
@@ -2249,6 +2253,9 @@ mod tests {
         assert_eq!(Language::from_extension("java"), Some(Language::Java));
         assert_eq!(Language::from_extension("rs"), Some(Language::Rust));
         assert_eq!(Language::from_extension("RS"), Some(Language::Rust));
+        assert_eq!(Language::from_extension("go"), Some(Language::Go));
+        assert_eq!(Language::from_extension("GO"), Some(Language::Go));
+        assert_eq!(Language::Go.as_str(), "go");
         assert_eq!(Language::from_extension("json"), None);
     }
 }

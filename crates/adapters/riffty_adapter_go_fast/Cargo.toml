@@ -1,0 +1,13 @@
+[package]
+name = "riffty_adapter_go_fast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tier 1 in-process zero-go-toolchain Go analyzer powered by tree-sitter-go (ast-grep-language) and Refaster YAML."
+
+[dependencies]
+ast-grep-core.workspace = true
+ast-grep-language.workspace = true
+riffty_adapter_refaster.workspace = true
+riffty_core.workspace = true
+serde_json.workspace = true

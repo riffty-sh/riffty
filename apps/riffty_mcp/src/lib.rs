@@ -5,6 +5,7 @@ use std::sync::Arc;
 use riffty_adapter_ast_grep::AstGrepAdapter;
 use riffty_adapter_fs::{FsWorkspaceAdapter, WorkspaceResolver};
 use riffty_adapter_java_fast::{JavaFastAnalyzer, java_fast_rule_catalog};
+use riffty_adapter_go_fast::GoFastAnalyzer;
 use riffty_adapter_rust_fast::{RustFastAnalyzer, rust_fast_rule_catalog};
 use riffty_adapter_jsts_fast::jsts_fast_rule_catalog;
 use riffty_adapter_plugin::{
@@ -448,6 +449,7 @@ pub fn execute_review_request_with_venv(
         architecture_forbid: jsts_arch_forbid,
     });
     registry.register(RustFastAnalyzer::with_refaster_rules(rust_rules));
+    registry.register(GoFastAnalyzer::default());
 
     let facade = MultiLanguageReviewFacade {
         registry: &registry,
@@ -574,6 +576,7 @@ pub fn execute_check_request_with_venv(
         architecture_forbid: jsts_arch_forbid,
     });
     registry.register(RustFastAnalyzer::with_refaster_rules(rust_rules));
+    registry.register(GoFastAnalyzer::default());
 
     let exts = registry.supported_extensions();
     let files = fs_adapter.discover_files(target_path, &exts)?;

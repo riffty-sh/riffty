@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use riffty_adapter_ast_grep::{
-    AstGrepAdapter, AstGrepJavaAdapter, AstGrepJsTsAdapter, AstGrepRustAdapter,
+    AstGrepAdapter, AstGrepGoAdapter, AstGrepJavaAdapter, AstGrepJsTsAdapter, AstGrepRustAdapter,
 };
 use riffty_core::{Language, PatternMatcherPort, RulePlugin};
 use rusqlite::{Connection, params};
@@ -246,6 +246,38 @@ rules:
         - 'let d = tempfile::tempdir();'
 "#
         ),
+        Language::Go => format!(
+            r#"pack: {clean_slug}
+requires:
+  go:
+    - "*"
+
+rules:
+  - id: {rule_id}
+    language: go
+    name: {clean_slug}
+    severity: error
+    applicability: safe
+    intent: security
+    effect: tls
+    confidence: high
+    tags:
+      - tls
+      - security
+    message: "Never set InsecureSkipVerify: true in TLS configuration (CWE-295)."
+    pattern: 'InsecureSkipVerify: true'
+    replace: 'InsecureSkipVerify: false'
+    fix_title: "Enable TLS certificate verification"
+    tests:
+      must_match:
+        - 'cfg := &tls.Config{{InsecureSkipVerify: true}}'
+      must_fix:
+        - input: 'cfg := &tls.Config{{InsecureSkipVerify: true}}'
+          expected: 'cfg := &tls.Config{{InsecureSkipVerify: false}}'
+      must_not_match:
+        - 'cfg := &tls.Config{{InsecureSkipVerify: false}}'
+"#
+        ),
     }
 }
 
@@ -456,6 +488,9 @@ fn match_pattern_for_lang(
             .find_matches(source, pattern)
             .unwrap_or_default(),
         Language::Rust => AstGrepRustAdapter
+            .find_matches(source, pattern)
+            .unwrap_or_default(),
+        Language::Go => AstGrepGoAdapter
             .find_matches(source, pattern)
             .unwrap_or_default(),
     }
@@ -1091,6 +1126,7 @@ pub fn load_rules_from_sqlite_for_workspace(
             Language::JsTs => jsts_rules.push(RefasterYamlRule::new(spec.clone())),
             Language::Java => java_rules.push(RefasterYamlRule::new(spec.clone())),
             Language::Rust => {}
+            Language::Go => {}
         }
     }
     Ok((py_rules, jsts_rules, java_rules, query))
@@ -1133,6 +1169,7 @@ fn lang_str(lang: Language) -> &'static str {
         Language::Java => "java",
         Language::JsTs => "jsts",
         Language::Rust => "rust",
+        Language::Go => "go",
     }
 }
 

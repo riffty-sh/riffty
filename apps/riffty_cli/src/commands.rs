@@ -3,6 +3,7 @@ use std::process::Command;
 
 use riffty_adapter_fs::WorkspaceResolver;
 use riffty_adapter_java_fast::{RuleDoc, java_fast_rule_catalog};
+use riffty_adapter_go_fast::go_fast_rule_catalog;
 use riffty_adapter_rust_fast::rust_fast_rule_catalog;
 use riffty_adapter_jsts_fast::jsts_fast_rule_catalog;
 use riffty_adapter_plugin::{discover_java_sidecar_bundle, verify_jar_sha256};
@@ -105,6 +106,20 @@ fn all_rule_docs() -> Vec<RuleDoc> {
         });
     }
     for d in rust_fast_rule_catalog() {
+        docs.push(RuleDoc {
+            id: d.id,
+            name: d.name,
+            language: d.language,
+            severity: d.severity,
+            default_applicability: d.default_applicability,
+            summary: d.summary,
+            rationale: d.rationale,
+            bad_example: d.bad_example,
+            good_example: d.good_example,
+            reference_url: d.reference_url,
+        });
+    }
+    for d in go_fast_rule_catalog() {
         docs.push(RuleDoc {
             id: d.id,
             name: d.name,
