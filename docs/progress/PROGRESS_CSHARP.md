@@ -23,3 +23,22 @@
 - **Lessons / Friction**:
   - For `CS-012` (`new Random()` in security context), walking ancestors needed to prioritize `method_declaration`/`field_declaration`/`property_declaration` over `local_declaration_statement` so `var rng = new Random();` inside `GenerateResetToken()` picks up the enclosing method name.
   - `Diagnostic` requires `rule_name` and `type_proof`, and `Edit` takes `{ range, replacement }` without `file_id`.
+- **Commit**: `16ea277`
+
+---
+
+## CS-M2: Refaster YAML, Architecture Edges, `verify` Runtime & Anti-Potemkin Benchmark — COMPLETED
+- **Scope**:
+  - Added `evaluate_csharp_refaster_rules` and `CSharpRefasterAnalyzer` (`language: csharp`) in `riffty_adapter_refaster`, wired into `CSharpFastAnalyzer::analyze_pass`.
+  - Added C# `using` / `namespace` edge extraction (`extract_csharp_edges`) in `crates/riffty_pipeline/src/architecture.rs` (handles `global using`, `using static`, alias `using A = B`, skips `using var` / `using (...)`).
+  - Added `.NET` / C# runtime detection (`detect_dotnet_runtime` for `*.csproj`, `*.sln`, `global.json`, `Directory.Build.props`) in `crates/riffty_verify/src/runtime.rs` and added `"cs"` to `reachability.rs` + CLI `all_extensions`.
+  - Created external ecosystem pack `/Users/jonatassouza/bin/dev/riffty-sh/riffty-assets/rules/ecosystems/csharp_security_core.yml` and 4-step Anti-Potemkin benchmark `/Users/jonatassouza/bin/dev/riffty-sh/riffty-assets/benchmarks/csharp/case-01-tier1-security/`.
+- **Verification**:
+  - `cargo test -p riffty_adapter_refaster -p riffty_adapter_csharp_fast -p riffty_pipeline -p riffty_verify`: **55/55 passed** (`riffty_adapter_csharp_fast`: 16/16; `riffty_adapter_refaster`: 23/23; `riffty_pipeline`: 10/10; `riffty_verify`: 6/6).
+  - 4-step Anti-Potemkin benchmark (`case-01-tier1-security/run.sh` with `.NET 11.0.101`): **PASS** (`FAIL` on 16/20-byte MD5/SHA1 -> `riffty check --fix` auto-healed 2 fixes in 48ms -> `0 remaining diagnostics` in 6ms -> `PASS` with 32-byte SHA-256).
+  - `riffty rules test csharp_security_core.yml`: **PASS** (2 rules, 6 inline test cases, 0 failures).
+  - `sealdag check` on modified Rust files: **0 diagnostics** (29ms).
+- **Lessons / Friction**:
+  - The 4-step Anti-Potemkin benchmark immediately caught a real bug: `apps/riffty_cli/src/main.rs` had a hardcoded `all_extensions = vec!["py", "java", "rs"]` missing `"cs"`, causing `riffty check` to skip `.cs` files until `"cs"` was added.
+  - `RuleEffect` enum does not have `crypto`; use `correctness` / `authz` / `compatibility` in Refaster YAML rules and scaffolding.
+

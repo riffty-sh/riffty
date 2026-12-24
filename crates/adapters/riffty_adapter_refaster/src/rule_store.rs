@@ -256,7 +256,7 @@ rules:
     severity: error
     applicability: safe
     intent: security
-    effect: crypto
+    effect: correctness
     confidence: high
     tags:
       - crypto

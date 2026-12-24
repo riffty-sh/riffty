@@ -1,5 +1,5 @@
 use ast_grep_language::{CSharp, LanguageExt};
-use riffty_adapter_refaster::RefasterYamlRule;
+use riffty_adapter_refaster::{RefasterYamlRule, evaluate_csharp_refaster_rules};
 use riffty_core::{
     AnalysisProvenance, AnalysisTier, AnalyzePassRequest, AnalyzePassResponse, Applicability,
     ByteOffset, Diagnostic, Edit, FileId, Fix, Language, LanguageAnalyzerPort, LineIndex, Severity,
@@ -210,7 +210,14 @@ impl LanguageAnalyzerPort for CSharpFastAnalyzer {
             if !is_csharp_test_path(&wf.relative_path) {
                 file_diags.extend(analyze_csharp_builtin(wf.file_id, &wf.source));
             }
-            let _ = &self.refaster_rules;
+            if !self.refaster_rules.is_empty() {
+                file_diags.extend(evaluate_csharp_refaster_rules(
+                    wf.file_id,
+                    &wf.relative_path,
+                    &wf.source,
+                    &self.refaster_rules,
+                ));
+            }
 
             if let Some(scopes) = req.scoped_ranges {
                 let allowed = scopes.get(&wf.file_id).map(Vec::as_slice).unwrap_or(&[]);
@@ -1365,5 +1372,47 @@ class Stress {
             avg_ms < 50.0,
             "Tier 1 C# analysis too slow: {avg_ms:.2}ms/pass"
         );
+    }
+
+    #[test]
+    fn refaster_yaml_rule_executes_and_produces_safe_fix() {
+        let yaml = r#"
+rules:
+  - id: CS-YAML-001
+    language: csharp
+    name: csharp-avoid-sha1-managed
+    severity: error
+    applicability: safe
+    message: "Replace obsolete SHA1Managed with SHA256.Create()."
+    pattern: "new SHA1Managed()"
+    replace: "SHA256.Create()"
+"#;
+        let rules = RefasterYamlRule::csharp_rules_from_str(yaml).unwrap();
+        assert_eq!(rules.len(), 1);
+        let analyzer = CSharpFastAnalyzer::with_refaster_rules(rules);
+        let src = "using System.Security.Cryptography;\nclass C { void F() { var h = new SHA1Managed(); } }\n";
+        let files = vec![WorkspaceFile {
+            file_id: FileId(1),
+            path: PathBuf::from("/tmp/Crypto.cs"),
+            relative_path: "src/Crypto.cs".to_string(),
+            source: src.to_string(),
+        }];
+        let req = AnalyzePassRequest {
+            workspace_root: Path::new("/tmp"),
+            files: &files,
+            rules_paths: &[],
+            scoped_ranges: None,
+            allow_unsafe: false,
+            pass_index: 0,
+        };
+        let resp = analyzer.analyze_pass(&req).unwrap();
+        let hit = resp
+            .diagnostics
+            .iter()
+            .find(|d| d.rule_id == "CS-YAML-001")
+            .expect("expected CS-YAML-001 from Refaster YAML");
+        let fix = hit.fix.as_ref().expect("expected Safe fix");
+        assert_eq!(fix.applicability, Applicability::Safe);
+        assert_eq!(fix.edits[0].replacement, "SHA256.Create()");
     }
 }

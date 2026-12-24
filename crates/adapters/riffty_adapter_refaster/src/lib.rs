@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-use riffty_adapter_ast_grep::{AstGrepJavaAdapter, AstGrepJsTsAdapter, AstGrepRustAdapter};
+use riffty_adapter_ast_grep::{
+    AstGrepCSharpAdapter, AstGrepJavaAdapter, AstGrepJsTsAdapter, AstGrepRustAdapter,
+};
 use riffty_core::{
     AnalysisProvenance, AnalysisTier, AnalysisView, AnalyzePassRequest, AnalyzePassResponse,
     Applicability, CanonicalNode, CanonicalSyntaxTree, CanonicalType, CapturedMetavar, Diagnostic,
@@ -1298,6 +1300,122 @@ impl LanguageAnalyzerPort for RustRefasterAnalyzer {
                 files_analyzed,
                 runtime_detail: Some(format!(
                     "tree-sitter-rust refaster ({} custom YAML rule(s))",
+                    self.rules.len()
+                )),
+                degraded_reason: None,
+                remediation_hint: None,
+            },
+        })
+    }
+}
+
+/// Evaluates `language: csharp` Refaster YAML rules against a single C# source file
+/// using `AstGrepCSharpAdapter` (`tree-sitter-c-sharp`).
+pub fn evaluate_csharp_refaster_rules(
+    file_id: FileId,
+    relative_path: &str,
+    source: &str,
+    rules: &[RefasterYamlRule],
+) -> Vec<Diagnostic> {
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let oracle = NoOpTypeOracle;
+    let matcher = AstGrepCSharpAdapter;
+    let stored_root = StoredNode {
+        id: NodeId(0),
+        kind: NodeKind::Module,
+        range: TextRange::new(0, source.len() as u32),
+        parent: None,
+        children: Vec::new(),
+        meta: NodeMeta::None,
+    };
+    let root_node = CanonicalNode {
+        id: NodeId(0),
+        kind: NodeKind::Module,
+        range: TextRange::new(0, source.len() as u32),
+        parent: None,
+        raw_text: source,
+    };
+    let tree = CanonicalSyntaxTree::new(file_id, source.to_string(), vec![stored_root], Vec::new());
+    let view = AnalysisView {
+        file_id,
+        file_path: relative_path,
+        tree: &tree,
+        oracle: &oracle,
+        pattern_matcher: Some(&matcher),
+    };
+    let line_index = LineIndex::new(source);
+    let mut out = Vec::new();
+    for rule in rules {
+        if rule.language() != Language::CSharp {
+            continue;
+        }
+        for d in rule.evaluate(&root_node, &view) {
+            let line = line_index.line_of(d.range.start);
+            let line_text = line_index.line_slice(source, line);
+            let prev_suppressed = if line > 1 {
+                is_jsts_line_suppressed(line_index.line_slice(source, line - 1), &d.rule_id)
+            } else {
+                false
+            };
+            if is_jsts_line_suppressed(line_text, &d.rule_id) || prev_suppressed {
+                continue;
+            }
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// `LanguageAnalyzerPort` executing custom `language: csharp` Refaster YAML rule packs.
+pub struct CSharpRefasterAnalyzer {
+    pub rules: Vec<RefasterYamlRule>,
+}
+
+impl LanguageAnalyzerPort for CSharpRefasterAnalyzer {
+    fn language(&self) -> Language {
+        Language::CSharp
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["cs"]
+    }
+
+    fn max_fixpoint_passes(&self) -> usize {
+        3
+    }
+
+    fn analyze_pass(&self, req: &AnalyzePassRequest<'_>) -> Result<AnalyzePassResponse, String> {
+        let mut diagnostics = Vec::new();
+        let mut files_analyzed = 0usize;
+        for wf in req.files {
+            if let Some(scopes) = req.scoped_ranges
+                && !scopes.contains_key(&wf.file_id)
+            {
+                continue;
+            }
+            files_analyzed += 1;
+            let mut diags = evaluate_csharp_refaster_rules(
+                wf.file_id,
+                &wf.relative_path,
+                &wf.source,
+                &self.rules,
+            );
+            if let Some(scopes) = req.scoped_ranges {
+                let allowed = scopes.get(&wf.file_id).map(Vec::as_slice).unwrap_or(&[]);
+                diags.retain(|d| allowed.iter().any(|sp| sp.intersects(d.range)));
+            }
+            diagnostics.extend(diags);
+        }
+        Ok(AnalyzePassResponse {
+            diagnostics,
+            provenance: AnalysisProvenance {
+                language: Language::CSharp,
+                tier: AnalysisTier::Tier1Syntactic,
+                files_analyzed,
+                runtime_detail: Some(format!(
+                    "tree-sitter-c-sharp refaster ({} custom YAML rule(s))",
                     self.rules.len()
                 )),
                 degraded_reason: None,

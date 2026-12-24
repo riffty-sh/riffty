@@ -1395,7 +1395,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
         runtime_detail: py_detail,
     });
 
-    let mut all_extensions: Vec<&'static str> = vec!["py", "java", "rs"];
+    let mut all_extensions: Vec<&'static str> = vec!["py", "java", "rs", "cs"];
     all_extensions.extend_from_slice(Language::JSTS_EXTENSIONS);
 
     // RSI-P0-01: In `--diff` mode, resolve changed + untracked files BEFORE walking the workspace
