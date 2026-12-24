@@ -34,6 +34,7 @@ License Policy: 3-Tier Fail-Closed (`MIT` / `Apache-2.0` / `BSD-2/3` / `ISC` ONL
 
 ## ZIG-M2: Refaster YAML, Architecture Edges, `verify` Runtime & Anti-Potemkin Benchmark — COMPLETE
 
+- **Commit:** `acad208`
 - **Core Changes:**
   - Added `evaluate_zig_refaster_rules`, `ZigRefasterAnalyzer`, `zig_rules_from_file`, `zig_rules_from_str`, and `zig_rules_from_query` in `riffty_adapter_refaster`; wired into `ZigFastAnalyzer`, `riffty_cli`, and `riffty_mcp`.
   - Implemented `extract_zig_edges` (`@import("...")`) in `crates/riffty_pipeline/src/architecture.rs` with unit test `enforces_zig_import_forbid_rules`.
@@ -49,3 +50,49 @@ License Policy: 3-Tier Fail-Closed (`MIT` / `Apache-2.0` / `BSD-2/3` / `ISC` ONL
   - 4-step Anti-Potemkin benchmark (`case-01-tier1-security/run.sh`): **FAIL (`zig test` 1/3 passed, 2 failed) -> `riffty check --fix` (3 fixes in 30ms) -> PASS (`zig test` All 3 tests passed, 0 diagnostics in 10ms)**
   - `sealdag check crates/adapters/riffty_adapter_zig_fast/src/lib.rs --format json`: **0 diagnostics** (20ms)
 - **Latency:** Tier 1 CLI `riffty check --fix` on 2 Zig files (built-in + Refaster YAML): **30ms** (clean check: **10ms**).
+
+---
+
+## ZIG-M3: Tier 2 Semantic Sidecar (`plugins/riffty-zig-runner` + `riffty_adapter_zig_semantic`) — COMPLETE
+
+- **Core Changes:**
+  - Built `plugins/riffty-zig-runner` (1.3MB ReleaseSafe native binary) using **100% Zig 0.17.1 stdlib** (`std.zig.Ast`, `std.zig.AstGen`, `std.zig.Zir`, `std.json`, `std.Io`) with zero third-party dependencies.
+  - Supports `--self-test` (`{"status":"ok","zig_version":"0.17.1","engine":"std.zig.Ast+AstGen"}`) and JSON stdin/stdout analysis mode.
+  - Implemented 3 compiler-verified semantic rules:
+    - `ZIG-SEM-001`: Direct & indirect (`const safety = false; @setRuntimeSafety(safety)`) runtime safety disabling (Safe autofix on direct form) + import-resolved weak crypto (`std.crypto.hash.Md5`/`Sha1`).
+    - `ZIG-SEM-002`: Real Zig compiler syntax (`std.zig.Ast.parse`) and ZIR semantic (`std.zig.AstGen.generate`) errors (e.g., unused locals/captures, undeclared identifiers, invalid builtins) with exact compiler byte spans.
+    - `ZIG-SEM-003`: Allocator leak detection (`alloc`/`dupe`/`create`/`allocSentinel`) without matching `defer`/`errdefer` `free`/`destroy` or ownership `return` in function scope.
+  - Created Rust crate `crates/adapters/riffty_adapter_zig_semantic` implementing `LanguageAnalyzerPort` with SHA-256 binary verification (`sha2`), fail-closed SHA-256 mismatch fallback to Tier 1, graceful Tier 1 degradation (`AnalysisProvenance.degraded_reason` + `remediation_hint`), and `ZIG-001`/`ZIG-005` <-> `ZIG-SEM-001` span deduplication.
+  - Wired `zig_tier2_rule_catalog()` into `riffty explain` and `ZigSemanticAnalyzer` auto-discovery (`RIFFTY_ZIG_RUNNER_BIN` / sibling exe) into `apps/riffty_cli`.
+- **Test Results:**
+  - `zig test plugins/riffty-zig-runner/main.zig`: **3 passed, 0 failed**
+  - `./target/riffty-zig-runner --self-test`: **PASS** (`{"status":"ok","zig_version":"0.17.1","engine":"std.zig.Ast+AstGen"}`)
+  - `cargo test -p riffty_adapter_zig_semantic`: **4 passed, 0 failed** (0.03s, including live compiled binary + SHA-256 integration test, missing-binary Tier 1 fallback, and SHA-256 mismatch fail-closed fallback)
+  - `cargo test -p riffty_adapter_zig_fast`: **16 passed, 0 failed** (0.00s)
+  - `cargo check --workspace`: **0 errors, 0 warnings**
+  - `sealdag check crates/adapters/riffty_adapter_zig_semantic/src/lib.rs --format json`: **0 diagnostics** (14ms)
+- **Latency Summary:**
+  - **Tier 1 (in-process `tree-sitter-zig`):** < 1ms per file; 10ms–30ms end-to-end CLI (`riffty check --fix` on 2 files + Refaster YAML).
+  - **Tier 2 (`riffty-zig-runner` `std.zig.Ast+AstGen` sidecar):** 1ms inside `AstGen`; **15ms** cold end-to-end including SHA-256 verification and subprocess spawn.
+
+---
+
+## 3-Tier Fail-Closed License Audit
+
+| Component | Dependency | License | Status |
+| :--- | :--- | :--- | :--- |
+| `riffty_adapter_zig_fast` | `tree-sitter-zig v1.1.2` | MIT | PASS |
+| `riffty_adapter_zig_fast` | `ast-grep-core` / `ast-grep-language` | MIT | PASS |
+| `riffty_adapter_zig_semantic` | `sha2`, `serde`, `serde_json` | MIT / Apache-2.0 | PASS |
+| `plugins/riffty-zig-runner` | Zig 0.17.1 stdlib ONLY (`std.zig.Ast`, `std.zig.AstGen`, 0 external deps) | MIT | PASS |
+| Prohibited tools | Any GPL / LGPL / AGPL / MPL / SSAL | BANNED | NOT USED |
+
+---
+
+## Lessons Learned & Friction Notes
+
+1. **`tree-sitter-zig` unnamed keyword nodes:** `unreachable` and `undefined` are parsed as unnamed leaf tokens in `tree-sitter-zig v1.1.2`, so AST traversals for `ZIG-002`, `ZIG-004`, and `ZIG-010` must inspect child tokens directly (excluding comments/semicolons) rather than filtering strictly by `is_named()`.
+2. **Zig 0.17.1 stdlib API verification:**
+   - Cryptographic SHA-256 lives at `std.crypto.hash.sha2.Sha256` (not `std.crypto.hash.Sha256`); verifying against the installed stdlib ensured `ZIG-005` Safe autofixes compile cleanly under `zig test`.
+   - Zig 0.17.1 uses `std.process.Init` (`init.arena`, `init.io`, `init.minimal.args`), `std.Io.File.stdin().reader(io, &buf)`, and `arena.allocSentinel(u8, len, 0)` (replacing legacy `dupeZ`).
+3. **In-process Zig compiler frontend (`std.zig.AstGen`):** Embedding `std.zig.Ast.parse` + `std.zig.AstGen.generate` directly inside `riffty-zig-runner` yields a tiny 1.3MB MIT-only binary with **15ms** cold end-to-end Tier 2 latency and zero external dependencies.

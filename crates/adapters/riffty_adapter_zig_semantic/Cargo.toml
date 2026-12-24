@@ -1,0 +1,14 @@
+[package]
+name = "riffty_adapter_zig_semantic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tier 2 semantic Zig analyzer backed by the zero-GPL riffty-zig-runner (std.zig.Ast + AstGen) sidecar with SHA-256 verification and graceful Tier 1 fallback."
+
+[dependencies]
+riffty_adapter_zig_fast.workspace = true
+riffty_adapter_refaster.workspace = true
+riffty_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

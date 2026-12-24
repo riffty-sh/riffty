@@ -21,6 +21,7 @@ members = [
     "crates/adapters/riffty_adapter_csharp_fast",
     "crates/adapters/riffty_adapter_csharp_semantic",
     "crates/adapters/riffty_adapter_zig_fast",
+    "crates/adapters/riffty_adapter_zig_semantic",
     "crates/adapters/riffty_adapter_tsrs",
     "crates/adapters/riffty_adapter_plugin",
     "crates/adapters/riffty_adapter_infra",
@@ -59,6 +60,7 @@ riffty_adapter_go_semantic = { version = "0.4.2", path = "crates/adapters/riffty
 riffty_adapter_csharp_fast = { version = "0.4.2", path = "crates/adapters/riffty_adapter_csharp_fast" } # x-release-please-version
 riffty_adapter_csharp_semantic = { version = "0.4.2", path = "crates/adapters/riffty_adapter_csharp_semantic" } # x-release-please-version
 riffty_adapter_zig_fast = { version = "0.4.2", path = "crates/adapters/riffty_adapter_zig_fast" } # x-release-please-version
+riffty_adapter_zig_semantic = { version = "0.4.2", path = "crates/adapters/riffty_adapter_zig_semantic" } # x-release-please-version
 riffty_adapter_tsrs = { version = "0.4.2", path = "crates/adapters/riffty_adapter_tsrs" } # x-release-please-version
 riffty_adapter_plugin = { version = "0.4.2", path = "crates/adapters/riffty_adapter_plugin" } # x-release-please-version
 riffty_adapter_infra = { version = "0.4.2", path = "crates/adapters/riffty_adapter_infra" } # x-release-please-version

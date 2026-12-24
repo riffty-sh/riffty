@@ -2038,6 +2038,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "riffty_adapter_zig_semantic"
+version = "0.4.2"
+dependencies = [
+ "riffty_adapter_refaster",
+ "riffty_adapter_zig_fast",
+ "riffty_core",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "riffty_cli"
 version = "0.4.2"
 dependencies = [
@@ -2059,6 +2071,7 @@ dependencies = [
  "riffty_adapter_tsrs",
  "riffty_adapter_ty",
  "riffty_adapter_zig_fast",
+ "riffty_adapter_zig_semantic",
  "riffty_contract",
  "riffty_core",
  "riffty_infra_core",
