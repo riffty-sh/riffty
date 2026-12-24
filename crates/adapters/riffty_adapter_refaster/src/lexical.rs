@@ -18,6 +18,7 @@ pub fn strip_comments_and_strings(source: &str, language: Language) -> String {
         Language::Go => strip_c_like(source, true, false),
         Language::CSharp => strip_c_like(source, false, true),
         Language::Zig => strip_zig(source),
+        Language::Cpp => strip_cpp(source),
     }
 }
 
@@ -207,6 +208,115 @@ fn strip_c_like(source: &str, allow_backticks: bool, allow_text_blocks: bool) ->
             out.push(ch);
             i += len;
         }
+    }
+
+    out
+}
+
+/// Strips C++ comments (`// ...`, `/* ... */`), standard string and char literals (`"..."`, `'...'`),
+/// and C++11 raw string literals (`R"delim(...)delim"`, including `u8R`, `uR`, `UR`, `LR` prefixes),
+/// preserving `\n` and `\r`.
+fn strip_cpp(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                let (_, len) = next_char(source, i);
+                out.push(' ');
+                i += len;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            out.push_str("  ");
+            i += 2;
+            while i < bytes.len() {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    out.push_str("  ");
+                    i += 2;
+                    break;
+                } else if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                } else {
+                    let (_, len) = next_char(source, i);
+                    out.push(' ');
+                    i += len;
+                }
+            }
+            continue;
+        }
+        // C++ raw string literal: R"delim(...)delim", u8R"...", uR"...", UR"...", LR"..."
+        let raw_r_pos = if bytes[i] == b'R' {
+            Some(i)
+        } else if i + 2 < bytes.len()
+            && bytes[i] == b'u'
+            && bytes[i + 1] == b'8'
+            && bytes[i + 2] == b'R'
+        {
+            Some(i + 2)
+        } else if i + 1 < bytes.len()
+            && matches!(bytes[i], b'u' | b'U' | b'L')
+            && bytes[i + 1] == b'R'
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r_idx) = raw_r_pos {
+            let prev_is_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_ident && r_idx + 1 < bytes.len() && bytes[r_idx + 1] == b'"' {
+                let delim_start = r_idx + 2;
+                let mut delim_end = delim_start;
+                while delim_end < bytes.len()
+                    && delim_end - delim_start <= 16
+                    && !matches!(bytes[delim_end], b'(' | b')' | b'\\' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    delim_end += 1;
+                }
+                if delim_end < bytes.len() && bytes[delim_end] == b'(' {
+                    let delim = &bytes[delim_start..delim_end];
+                    for _ in i..=delim_end {
+                        out.push(' ');
+                    }
+                    i = delim_end + 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b')'
+                            && i + 1 + delim.len() < bytes.len()
+                            && &bytes[i + 1..i + 1 + delim.len()] == delim
+                            && bytes[i + 1 + delim.len()] == b'"'
+                        {
+                            let close_end = i + 2 + delim.len();
+                            for _ in i..close_end {
+                                out.push(' ');
+                            }
+                            i = close_end;
+                            break;
+                        } else if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                            out.push(bytes[i] as char);
+                            i += 1;
+                        } else {
+                            let (_, len) = next_char(source, i);
+                            out.push(' ');
+                            i += len;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i = strip_single_line_quoted(source, i, quote, &mut out);
+            continue;
+        }
+        let (ch, len) = next_char(source, i);
+        out.push(ch);
+        i += len;
     }
 
     out
@@ -601,5 +711,26 @@ const real = @import("std");
         assert!(!stripped.contains("@setRuntimeSafety"));
         assert!(!stripped.contains("'x'"));
         assert!(stripped.contains("const real = @import("));
+    }
+
+    #[test]
+    fn cpp_strips_comments_strings_and_raw_string_literals() {
+        let src = r###"// gets(buf);
+/* multiline
+   strcpy(a, b); */
+const char* a = "EVP_md5()";
+const char* b = R"delim(
+  EVP_md5() "nested quotes"
+)delim";
+const char* c = u8R"(system("ls"))";
+int real = keep_me();
+"###;
+        let stripped = strip_comments_and_strings(src, Language::Cpp);
+        assert_eq!(stripped.lines().count(), src.lines().count());
+        assert!(!stripped.contains("gets"));
+        assert!(!stripped.contains("strcpy"));
+        assert!(!stripped.contains("EVP_md5"));
+        assert!(!stripped.contains("system"));
+        assert!(stripped.contains("int real = keep_me();"));
     }
 }

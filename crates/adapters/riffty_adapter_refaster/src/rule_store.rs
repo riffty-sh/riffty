@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use riffty_adapter_ast_grep::{
-    AstGrepAdapter, AstGrepCSharpAdapter, AstGrepGoAdapter, AstGrepJavaAdapter,
+    AstGrepAdapter, AstGrepCSharpAdapter, AstGrepCppAdapter, AstGrepGoAdapter, AstGrepJavaAdapter,
     AstGrepJsTsAdapter, AstGrepRustAdapter, AstGrepZigAdapter,
 };
 use riffty_core::{Language, PatternMatcherPort, RulePlugin};
@@ -335,6 +335,34 @@ rules:
         - 'fn f() void {{ @setRuntimeSafety(true); }}'
 "#
         ),
+        Language::Cpp => format!(
+            r#"pack: {clean_slug}
+rules:
+  - id: {rule_id}
+    language: cpp
+    name: {clean_slug}
+    severity: error
+    applicability: safe
+    intent: security
+    effect: correctness
+    confidence: high
+    tags:
+      - crypto
+      - hash
+    message: "Avoid weak EVP_md5() digest; use EVP_sha256() (CWE-327)."
+    pattern: 'EVP_md5()'
+    replace: 'EVP_sha256()'
+    fix_title: "Replace EVP_md5() with EVP_sha256()"
+    tests:
+      must_match:
+        - 'const EVP_MD* md = EVP_md5();'
+      must_fix:
+        - input: 'const EVP_MD* md = EVP_md5();'
+          expected: 'const EVP_MD* md = EVP_sha256();'
+      must_not_match:
+        - 'const EVP_MD* md = EVP_sha256();'
+"#
+        ),
     }
 }
 
@@ -554,6 +582,9 @@ fn match_pattern_for_lang(
             .find_matches(source, pattern)
             .unwrap_or_default(),
         Language::Zig => AstGrepZigAdapter
+            .find_matches(source, pattern)
+            .unwrap_or_default(),
+        Language::Cpp => AstGrepCppAdapter
             .find_matches(source, pattern)
             .unwrap_or_default(),
     }
@@ -1188,7 +1219,7 @@ pub fn load_rules_from_sqlite_for_workspace(
             Language::Python => py_rules.push(Box::new(RefasterYamlRule::new(spec.clone()))),
             Language::JsTs => jsts_rules.push(RefasterYamlRule::new(spec.clone())),
             Language::Java => java_rules.push(RefasterYamlRule::new(spec.clone())),
-            Language::Rust | Language::Go | Language::CSharp | Language::Zig => {}
+            Language::Rust | Language::Go | Language::CSharp | Language::Zig | Language::Cpp => {}
         }
     }
     Ok((py_rules, jsts_rules, java_rules, query))
@@ -1238,6 +1269,17 @@ pub fn zig_rules_from_query(query: &SqliteQueryResult) -> Vec<RefasterYamlRule> 
         .collect()
 }
 
+/// Extracts `Language::Cpp` Refaster rules from an already-queried SQLite result.
+pub fn cpp_rules_from_query(query: &SqliteQueryResult) -> Vec<RefasterYamlRule> {
+    query
+        .activated_rules
+        .iter()
+        .filter(|spec| spec.language == Language::Cpp)
+        .cloned()
+        .map(RefasterYamlRule::new)
+        .collect()
+}
+
 /// Auto-discovers local `.riffty/rules/*.yml` files in a workspace root.
 pub fn discover_local_workspace_rule_files(workspace_root: &Path) -> Vec<PathBuf> {
     let dir = workspace_root.join(".riffty").join("rules");
@@ -1267,6 +1309,7 @@ fn lang_str(lang: Language) -> &'static str {
         Language::Go => "go",
         Language::CSharp => "csharp",
         Language::Zig => "zig",
+        Language::Cpp => "cpp",
     }
 }
 

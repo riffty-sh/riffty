@@ -284,6 +284,63 @@ fn detect_dotnet_runtime(repo_root: &Path) -> Option<(String, String)> {
     None
 }
 
+fn detect_cpp_runtime(repo_root: &Path) -> Option<(String, String)> {
+    let cmake = repo_root.join("CMakeLists.txt");
+    if cmake.is_file() {
+        let mut std_ver: Option<String> = None;
+        if let Ok(text) = fs::read_to_string(&cmake) {
+            for line in text.lines() {
+                let trimmed = line.split('#').next().unwrap_or("").trim();
+                if let Some(pos) = trimmed.find("CMAKE_CXX_STANDARD") {
+                    let rest = &trimmed[pos + "CMAKE_CXX_STANDARD".len()..];
+                    if let Some(ver) = rest
+                        .split(|c: char| !c.is_ascii_digit())
+                        .find(|s| !s.is_empty())
+                    {
+                        std_ver = Some(ver.to_string());
+                        break;
+                    }
+                }
+                if let Some(pos) = trimmed.find("cxx_std_") {
+                    let rest = &trimmed[pos + "cxx_std_".len()..];
+                    if let Some(ver) = rest
+                        .split(|c: char| !c.is_ascii_digit())
+                        .find(|s| !s.is_empty())
+                    {
+                        std_ver = Some(ver.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        let label = match std_ver {
+            Some(v) => format!("C++{v} (CMake)"),
+            None => "C++ (CMakeLists.txt)".to_string(),
+        };
+        return Some((label, "CMakeLists.txt".to_string()));
+    }
+
+    let compdb = repo_root.join("compile_commands.json");
+    if compdb.is_file() {
+        return Some((
+            "C++ (compile_commands.json)".to_string(),
+            "compile_commands.json".to_string(),
+        ));
+    }
+
+    let meson = repo_root.join("meson.build");
+    if meson.is_file() {
+        return Some(("C++ (Meson)".to_string(), "meson.build".to_string()));
+    }
+
+    let makefile = repo_root.join("Makefile");
+    if makefile.is_file() {
+        return Some(("C/C++ (Makefile)".to_string(), "Makefile".to_string()));
+    }
+
+    None
+}
+
 /// Gate 2: Deterministic target-runtime applicability check against project manifests.
 fn detect_zig_runtime(repo_root: &Path) -> Option<(String, String)> {
     let zon = repo_root.join("build.zig.zon");
@@ -359,6 +416,17 @@ pub fn check_target_runtime(repo_root: &Path, rule_id: Option<&str>) -> RuntimeR
             declared_runtime: Some(declared.clone()),
             manifest_path: Some(manifest.clone()),
             detail: format!("Target Zig runtime `{declared}` detected via {manifest}."),
+        };
+    }
+
+    if let Some((declared, manifest)) = detect_cpp_runtime(repo_root) {
+        return RuntimeReport {
+            status: GateStatus::Pass,
+            applicability: RuntimeApplicability::ActiveOnTargetRuntime,
+            detected_ecosystem: Some("cpp".to_string()),
+            declared_runtime: Some(declared.clone()),
+            manifest_path: Some(manifest.clone()),
+            detail: format!("Target C++ runtime `{declared}` detected via {manifest}."),
         };
     }
 
@@ -518,6 +586,38 @@ mod tests {
         assert_eq!(zon_report.detected_ecosystem.as_deref(), Some("zig"));
         assert_eq!(zon_report.declared_runtime.as_deref(), Some("Zig >=0.14.0"));
         assert_eq!(zon_report.manifest_path.as_deref(), Some("build.zig.zon"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_cpp_cmake_and_compile_commands_runtimes() {
+        let dir = std::env::temp_dir().join(format!("riffty-cpp-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("compile_commands.json"), "[]").unwrap();
+        let report = check_target_runtime(&dir, Some("CPP-006"));
+        assert_eq!(report.status, GateStatus::Pass);
+        assert_eq!(report.detected_ecosystem.as_deref(), Some("cpp"));
+        assert_eq!(
+            report.manifest_path.as_deref(),
+            Some("compile_commands.json")
+        );
+
+        fs::write(
+            dir.join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.20)\nset(CMAKE_CXX_STANDARD 20)\n",
+        )
+        .unwrap();
+        let cmake_report = check_target_runtime(&dir, Some("CPP-006"));
+        assert_eq!(cmake_report.status, GateStatus::Pass);
+        assert_eq!(cmake_report.detected_ecosystem.as_deref(), Some("cpp"));
+        assert_eq!(
+            cmake_report.declared_runtime.as_deref(),
+            Some("C++20 (CMake)")
+        );
+        assert_eq!(cmake_report.manifest_path.as_deref(), Some("CMakeLists.txt"));
 
         let _ = fs::remove_dir_all(&dir);
     }

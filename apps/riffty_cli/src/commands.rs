@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use riffty_adapter_fs::WorkspaceResolver;
+use riffty_adapter_cpp_fast::cpp_fast_rule_catalog;
+use riffty_adapter_cpp_semantic::cpp_tier2_rule_catalog;
 use riffty_adapter_csharp_fast::csharp_fast_rule_catalog;
 use riffty_adapter_csharp_semantic::csharp_tier2_rule_catalog;
 use riffty_adapter_zig_fast::zig_fast_rule_catalog;
@@ -175,6 +177,23 @@ fn all_rule_docs() -> Vec<RuleDoc> {
             reference_url: d.reference_url,
         });
     }
+    for d in cpp_fast_rule_catalog()
+        .iter()
+        .chain(cpp_tier2_rule_catalog().iter())
+    {
+        docs.push(RuleDoc {
+            id: d.id,
+            name: d.name,
+            language: d.language,
+            severity: d.severity,
+            default_applicability: d.default_applicability,
+            summary: d.summary,
+            rationale: d.rationale,
+            bad_example: d.bad_example,
+            good_example: d.good_example,
+            reference_url: d.reference_url,
+        });
+    }
     docs
 }
 
@@ -261,6 +280,7 @@ pub struct DoctorReport {
     pub system_dotnet: String,
     pub zig_tier1: String,
     pub system_zig: String,
+    pub cpp_tier1: String,
     pub mcp_server: String,
 }
 
@@ -407,6 +427,10 @@ pub fn build_doctor_report(target_path: &Path) -> DoctorReport {
         ),
         system_zig: zig_version
             .unwrap_or_else(|| "not found on PATH (not required for Tier 1)".to_string()),
+        cpp_tier1: format!(
+            "Active — tree-sitter-cpp (in-process, zero-clang, {} built-in rules + Refaster YAML)",
+            cpp_fast_rule_catalog().len()
+        ),
         mcp_server:
             "Hardened (workspace containment + git ref validation + atomic patch + zero-Node.js)"
                 .to_string(),
@@ -454,6 +478,7 @@ pub fn run_doctor(target_path: &Path, json_output: bool) -> Result<(), String> {
     println!("System dotnet:    {}", report.system_dotnet);
     println!("Zig Tier 1:       {}", report.zig_tier1);
     println!("System zig:       {}", report.system_zig);
+    println!("C++ Tier 1:       {}", report.cpp_tier1);
     println!("MCP server:       {}", report.mcp_server);
     Ok(())
 }

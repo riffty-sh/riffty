@@ -6,6 +6,7 @@ use riffty_adapter_ast_grep::AstGrepAdapter;
 use riffty_adapter_fs::{FsWorkspaceAdapter, WorkspaceResolver};
 use riffty_adapter_java_fast::{JavaFastAnalyzer, java_fast_rule_catalog};
 use riffty_adapter_go_fast::GoFastAnalyzer;
+use riffty_adapter_cpp_fast::{CppFastAnalyzer, cpp_fast_rule_catalog};
 use riffty_adapter_csharp_fast::{CSharpFastAnalyzer, csharp_fast_rule_catalog};
 use riffty_adapter_zig_fast::{ZigFastAnalyzer, zig_fast_rule_catalog};
 use riffty_adapter_rust_fast::{RustFastAnalyzer, rust_fast_rule_catalog};
@@ -407,6 +408,7 @@ pub fn execute_review_request_with_venv(
     let mut go_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut csharp_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut zig_rules: Vec<RefasterYamlRule> = Vec::new();
+    let mut cpp_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rules_paths: Vec<PathBuf> = Vec::new();
     if let Some(yaml_path) = rules_path {
         let extra = RefasterYamlRule::from_yaml_file_for_language(yaml_path, Language::Python)?;
@@ -416,6 +418,7 @@ pub fn execute_review_request_with_venv(
         go_rules.extend(RefasterYamlRule::go_rules_from_file(yaml_path)?);
         csharp_rules.extend(RefasterYamlRule::csharp_rules_from_file(yaml_path)?);
         zig_rules.extend(RefasterYamlRule::zig_rules_from_file(yaml_path)?);
+        cpp_rules.extend(RefasterYamlRule::cpp_rules_from_file(yaml_path)?);
         rules_paths.push(yaml_path.to_path_buf());
     }
 
@@ -460,6 +463,7 @@ pub fn execute_review_request_with_venv(
     registry.register(GoFastAnalyzer::with_refaster_rules(go_rules));
     registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_rules));
     registry.register(ZigFastAnalyzer::with_refaster_rules(zig_rules));
+    registry.register(CppFastAnalyzer::with_refaster_rules(cpp_rules));
 
     let facade = MultiLanguageReviewFacade {
         registry: &registry,
@@ -520,6 +524,7 @@ pub struct McpDoctorReport {
     pub rust_tier1: String,
     pub csharp_tier1: String,
     pub zig_tier1: String,
+    pub cpp_tier1: String,
     pub zero_node_execution: bool,
     pub mcp_tools: Vec<String>,
 }
@@ -544,6 +549,7 @@ pub fn execute_check_request_with_venv(
     let mut go_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut csharp_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut zig_rules: Vec<RefasterYamlRule> = Vec::new();
+    let mut cpp_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rules_paths: Vec<PathBuf> = Vec::new();
     if let Some(yaml_path) = rules_path {
         let extra = RefasterYamlRule::from_yaml_file_for_language(yaml_path, Language::Python)?;
@@ -553,6 +559,7 @@ pub fn execute_check_request_with_venv(
         go_rules.extend(RefasterYamlRule::go_rules_from_file(yaml_path)?);
         csharp_rules.extend(RefasterYamlRule::csharp_rules_from_file(yaml_path)?);
         zig_rules.extend(RefasterYamlRule::zig_rules_from_file(yaml_path)?);
+        cpp_rules.extend(RefasterYamlRule::cpp_rules_from_file(yaml_path)?);
         rules_paths.push(yaml_path.to_path_buf());
     }
 
@@ -597,6 +604,7 @@ pub fn execute_check_request_with_venv(
     registry.register(GoFastAnalyzer::with_refaster_rules(go_rules));
     registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_rules));
     registry.register(ZigFastAnalyzer::with_refaster_rules(zig_rules));
+    registry.register(CppFastAnalyzer::with_refaster_rules(cpp_rules));
 
     let exts = registry.supported_extensions();
     let files = fs_adapter.discover_files(target_path, &exts)?;
@@ -757,6 +765,10 @@ pub fn execute_doctor_request(workspace_root: &Path) -> McpDoctorReport {
         zig_tier1: format!(
             "Active — tree-sitter-zig (in-process, zero-zig, {} rules + Refaster YAML)",
             zig_fast_rule_catalog().len()
+        ),
+        cpp_tier1: format!(
+            "Active — tree-sitter-cpp (in-process, zero-clang, {} rules + Refaster YAML)",
+            cpp_fast_rule_catalog().len()
         ),
         zero_node_execution: true,
         mcp_tools: vec![
