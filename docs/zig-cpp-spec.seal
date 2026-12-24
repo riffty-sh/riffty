@@ -1,0 +1,31 @@
+{
+  "version" : "1.0",
+  "sealedAt" : "2026-12-24T16:04:15.689256Z",
+  "keyFingerprint" : "SHA256:83413500e46455c3",
+  "specFile" : "docs/eventstorming-zig-cpp.yml",
+  "specSha256" : "sha256:642bb9c1d8428a51e8ea98a76b77fbae43ba0c440d0ef6baf46021c0ab8e4c9f",
+  "sources" : [ {
+    "path" : "docs/SPEC_ZIG_CPP_SUPPORT.md",
+    "sha256" : "sha256:9d7769669a3c187ce04518816a61ecdfda6d9fb28fabb8cbe1b9fe167d3f82c9",
+    "spanHashes" : {
+      "SPAN-001" : "sha256:6b9cdd2061b6a0b12ce6f38f5fd492203f7ad65cf64593af9e2ae25c81ff2e36",
+      "SPAN-002" : "sha256:2d6868cfa0e2647834e4f5450fc0a284074f4e14241d3f6fe56f60241c0621a8",
+      "SPAN-003" : "sha256:5edc30253f990b8a87f50c016d616ead6d5639c7e740e189399cfb3676b4014c",
+      "SPAN-004" : "sha256:46caf865c56ce633a9f9ec1c164f2cdeee178b9105780a4bb6931389be4b4782",
+      "SPAN-005" : "sha256:699d15016c17e6dfb55288621f5465176c3298af2096f6af41e10a288d6f9b4c",
+      "SPAN-006" : "sha256:84a8d26ced0bb09ab93d0ce082409e3be5085e3b09266b6e25a45dcd79f9ebbe",
+      "SPAN-007" : "sha256:237e2e17833192201663fca7c375c0652d2afd74a0265b28dba2eb6377d38517",
+      "SPAN-008" : "sha256:24a9c4e4e8596d0798dc362c458d81d5387c509d426a0c2b9068502019eff4fe",
+      "SPAN-009" : "sha256:ed7016f06828d852009952ea4d7abd977ba4fae22c1dae8d84893f6c46fa6144",
+      "SPAN-010" : "sha256:d3334012dd355eb5a75d38a03213060ccef1f51401bf3ff0edcdb0c4720e40a7",
+      "SPAN-011" : "sha256:822d8ca163eec9d260cb49ca99d950bd33d8cb98d14594401b786622f135d15d",
+      "SPAN-012" : "sha256:518a958574c9eb4d6f7c6b65d8fbb06ab356b246b23fd76f81be834b5e3ee3bc",
+      "SPAN-013" : "sha256:880178b9f9ae06689108b1d71e1895aea9ca2ba1587dcbc21aa1f66377d8422c",
+      "SPAN-014" : "sha256:59d7274b9f8971cc6e5a05c85206c2dd3c5f0e584f3422726d8571006736e1ce",
+      "SPAN-015" : "sha256:26f61b01493b33f998cd4ab5d933013be38802d973d4934c1edbd24bc4542d02",
+      "SPAN-016" : "sha256:2fdf40f9c44d64e8cd5dd11bc69c18fae9a5662a708d05a2a55558e956765e9a",
+      "SPAN-017" : "sha256:c67d34684d556bb922612b6abd99283878b6bba075226584e373cf4ae4ec2290",
+      "SPAN-018" : "sha256:ca3d11ffc8a6b207b47f90175e696d6b1ca79fd2d61c05e6a7faf9ce46439cae"
+    }
+  } ]
+}

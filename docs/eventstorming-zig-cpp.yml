@@ -1,0 +1,1041 @@
+version: '2.0'
+facilitator: Alberto Brandolini
+source_file: docs/SPEC_ZIG_CPP_SUPPORT.md
+source_hash: sha256:9d7769669a3c187ce04518816a61ecdfda6d9fb28fabb8cbe1b9fe167d3f82c9
+generated_at: '2026-12-24T16:04:14.850121Z'
+spans:
+- id: SPAN-001
+  lines:
+  - 1
+  - 1
+  text: 'Specification: Deterministic Zig and C++ Language Support (Tier 1 & Tier
+    2)'
+  sha256: sha256:6b9cdd2061b6a0b12ce6f38f5fd492203f7ad65cf64593af9e2ae25c81ff2e36
+- id: SPAN-002
+  lines:
+  - 3
+  - 3
+  text: 1. Objective
+  sha256: sha256:2d6868cfa0e2647834e4f5450fc0a284074f4e14241d3f6fe56f60241c0621a8
+- id: SPAN-003
+  lines:
+  - 4
+  - 4
+  text: Extend the `riffty` / `sealdag` deterministic analysis engine to support **Zig**
+    (`.zig`, `.zon`) and **C++** (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`) across
+    both `AnalysisTier::Tier1Syntactic` (in-process Rust/Tree-sitter + Refaster YAML)
+    and `AnalysisTier::Tier2Semantic` (compiler-verified sidecars using 100% permissive
+    licenses).
+  sha256: sha256:5edc30253f990b8a87f50c016d616ead6d5639c7e740e189399cfb3676b4014c
+- id: SPAN-004
+  lines:
+  - 6
+  - 6
+  text: 2. Requirements (`REQ-xxx`)
+  sha256: sha256:46caf865c56ce633a9f9ec1c164f2cdeee178b9105780a4bb6931389be4b4782
+- id: SPAN-005
+  lines:
+  - 8
+  - 8
+  text: License & Determinism Invariants
+  sha256: sha256:699d15016c17e6dfb55288621f5465176c3298af2096f6af41e10a288d6f9b4c
+- id: SPAN-006
+  lines:
+  - 9
+  - 9
+  text: '**REQ-PLT-001:** All runtime dependencies for Zig and C++ adapters MUST strictly
+    comply with the 3-Tier Fail-Closed License Policy (`MIT`, `Apache-2.0`, `Apache-2.0
+    WITH LLVM-exception`, `BSD-2/3`, `ISC`); copyleft and source-available tools (`cppcheck`
+    GPL-3.0, `flawfinder` GPL-2.0, `gcc` GPL-3.0) MUST NEVER be embedded or linked.'
+  sha256: sha256:84a8d26ced0bb09ab93d0ce082409e3be5085e3b09266b6e25a45dcd79f9ebbe
+- id: SPAN-007
+  lines:
+  - 10
+  - 10
+  text: '**REQ-PLT-002:** All Tier 1 and Tier 2 diagnostics and autofix patches MUST
+    be 100% deterministic across repeated runs on identical source inputs.'
+  sha256: sha256:237e2e17833192201663fca7c375c0652d2afd74a0265b28dba2eb6377d38517
+- id: SPAN-008
+  lines:
+  - 11
+  - 11
+  text: '**REQ-PLT-003:** When Tier 2 runtime or compiler toolchain (`zig` / `clang++`
+    / `clangd`) is unavailable, analysis MUST degrade gracefully to Tier 1 with explicit
+    `AnalysisProvenance.degraded_reason` and `remediation_hint`.'
+  sha256: sha256:24a9c4e4e8596d0798dc362c458d81d5387c509d426a0c2b9068502019eff4fe
+- id: SPAN-009
+  lines:
+  - 13
+  - 13
+  text: Zig Support (`feat/lang-zig`)
+  sha256: sha256:ed7016f06828d852009952ea4d7abd977ba4fae22c1dae8d84893f6c46fa6144
+- id: SPAN-010
+  lines:
+  - 14
+  - 14
+  text: '**REQ-ZIG-001:** The engine MUST recognize `Language::Zig` (`.zig`, `.zon`)
+    in `riffty_core`, `riffty_pipeline`, and `riffty_cli`, powered by `tree-sitter-zig`
+    (MIT) in `riffty_adapter_zig_fast` with at least 12 built-in security, reliability,
+    and performance rules (`ZIG-001`..`ZIG-012`) including at least one `Applicability::Safe`
+    autofix, executing in under 50 ms on unit fixtures.'
+  sha256: sha256:d3334012dd355eb5a75d38a03213060ccef1f51401bf3ff0edcdb0c4720e40a7
+- id: SPAN-011
+  lines:
+  - 15
+  - 15
+  text: '**REQ-ZIG-002:** The engine MUST evaluate Refaster YAML rules targeting `language:
+    zig`, extract Zig `@import(...)` architecture edges in `riffty_pipeline`, detect
+    `build.zig`/`build.zig.zon` runtimes in `riffty_verify`, and pass a 4-step Anti-Potemkin
+    benchmark in `riffty-assets/benchmarks/zig/case-01-tier1-security/`.'
+  sha256: sha256:822d8ca163eec9d260cb49ca99d950bd33d8cb98d14594401b786622f135d15d
+- id: SPAN-012
+  lines:
+  - 16
+  - 16
+  text: '**REQ-ZIG-003:** The Zig Tier 2 semantic sidecar (`plugins/riffty-zig-runner`
+    + `riffty_adapter_zig_semantic`) MUST use the permissive `zig` toolchain (`zig
+    ast-check` / Zig stdlib AST & semantic compiler diagnostics, MIT) with SHA-256
+    verification and fail-closed fallback to Tier 1, emitting structured type/compile-verified
+    diagnostics (`ZIG-SEM-001`..`ZIG-SEM-003`).'
+  sha256: sha256:518a958574c9eb4d6f7c6b65d8fbb06ab356b246b23fd76f81be834b5e3ee3bc
+- id: SPAN-013
+  lines:
+  - 18
+  - 18
+  text: C++ Support (`feat/lang-cpp`)
+  sha256: sha256:880178b9f9ae06689108b1d71e1895aea9ca2ba1587dcbc21aa1f66377d8422c
+- id: SPAN-014
+  lines:
+  - 19
+  - 19
+  text: '**REQ-CPP-001:** The engine MUST recognize `Language::Cpp` (`.cpp`, `.cc`,
+    `.cxx`, `.hpp`, `.hh`, `.hxx`) in `riffty_core`, `riffty_pipeline`, and `riffty_cli`,
+    powered by `tree-sitter-cpp` (MIT) in `riffty_adapter_cpp_fast` with at least
+    12 built-in security, reliability, and performance rules (`CPP-001`..`CPP-012`)
+    including at least one `Applicability::Safe` autofix, executing in under 50 ms
+    on unit fixtures.'
+  sha256: sha256:59d7274b9f8971cc6e5a05c85206c2dd3c5f0e584f3422726d8571006736e1ce
+- id: SPAN-015
+  lines:
+  - 20
+  - 20
+  text: '**REQ-CPP-002:** The engine MUST evaluate Refaster YAML rules targeting `language:
+    cpp`, extract C++ `#include` architecture edges in `riffty_pipeline`, detect `CMakeLists.txt`/`compile_commands.json`/`meson.build`/`Makefile`
+    runtimes in `riffty_verify`, and pass a 4-step Anti-Potemkin benchmark in `riffty-assets/benchmarks/cpp/case-01-tier1-security/`.'
+  sha256: sha256:26f61b01493b33f998cd4ab5d933013be38802d973d4934c1edbd24bc4542d02
+- id: SPAN-016
+  lines:
+  - 21
+  - 21
+  text: '**REQ-CPP-003:** The C++ Tier 2 semantic sidecar (`plugins/riffty-cpp-runner`
+    + `riffty_adapter_cpp_semantic`) MUST use LLVM/Clang (`clang++ -fsyntax-only`
+    / `libclang` AST/type diagnostics, Apache-2.0 WITH LLVM-exception — zero GPL)
+    with SHA-256 verification and fail-closed fallback to Tier 1, emitting structured
+    type/compiler-verified semantic diagnostics (`CPP-SEM-001`..`CPP-SEM-003`).'
+  sha256: sha256:2fdf40f9c44d64e8cd5dd11bc69c18fae9a5662a708d05a2a55558e956765e9a
+- id: SPAN-017
+  lines:
+  - 23
+  - 23
+  text: Mirroring & Governance
+  sha256: sha256:c67d34684d556bb922612b6abd99283878b6bba075226584e373cf4ae4ec2290
+- id: SPAN-018
+  lines:
+  - 24
+  - 24
+  text: '**REQ-MIR-001:** After Zig and C++ integration passes workspace tests and
+    L1/L2 reviews, changes MUST mirror cleanly to `sealdag-sh/sealdag` via `rebrand_to_sealdag.py
+    --apply --verify` with zero legacy brand residue and passing `cargo test`, followed
+    by a deep process validation and Lessons Learned report in `riffty-assets/reports/`.'
+  sha256: sha256:ca3d11ffc8a6b207b47f90175e696d6b1ca79fd2d61c05e6a7faf9ce46439cae
+bounded_contexts:
+- id: BC-01
+  name: LicenseDeterminismInvariants
+  description: Bounded context for LicenseDeterminismInvariants
+- id: BC-02
+  name: ZigSupportFeatLangZig
+  description: Bounded context for ZigSupportFeatLangZig
+- id: BC-03
+  name: CSupportFeatLangCpp
+  description: Bounded context for CSupportFeatLangCpp
+- id: BC-04
+  name: MirroringGovernance
+  description: Bounded context for MirroringGovernance
+stickies:
+- id: EVT-001
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-PLT-001_Verified
+  description: '** All runtime dependencies for Zig and C++ adapters MUST strictly
+    comply with the 3-Tier Fail-Closed License Policy (`MIT`, `Apache-2.0`, `Apache-2.0
+    WITH LLVM-exception`, `BSD-2/3`, `ISC`); copyleft and source-available tools (`cppcheck`
+    GPL-3.0, `flawfinder` GPL-2.0, `gcc` GPL-3.0) MUST NEVER be embedded or linked.'
+  timeline_order: 1
+  bounded_context: LicenseDeterminismInvariants
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-001
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_PLT_001
+  description: 'REQ-PLT-001: ** All runtime dependencies for Zig and C++ adapters
+    MUST strictly comply with the 3-Tier Fail-Closed License Policy (`MIT`, `Apache-2.0`,
+    `Apache-2.0 WITH LLVM-exception`, `BSD-2/3`, `ISC`); copyleft and source-available
+    tools (`cppcheck` GPL-3.0, `flawfinder` GPL-2.0, `gcc` GPL-3.0) MUST NEVER be
+    embedded or linked.'
+  timeline_order: 1
+  bounded_context: LicenseDeterminismInvariants
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: HOT-001
+  type: HOTSPOT
+  color: pink
+  author: QA Engineer
+  label: Hotspot_REQ_PLT_001
+  description: 'REQ-PLT-001: ** All runtime dependencies for Zig and C++ adapters
+    MUST strictly comply with the 3-Tier Fail-Closed License Policy (`MIT`, `Apache-2.0`,
+    `Apache-2.0 WITH LLVM-exception`, `BSD-2/3`, `ISC`); copyleft and source-available
+    tools (`cppcheck` GPL-3.0, `flawfinder` GPL-2.0, `gcc` GPL-3.0) MUST NEVER be
+    embedded or linked.'
+  timeline_order: 1
+  bounded_context: LicenseDeterminismInvariants
+  related_stickies:
+  - EVT-001
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-002
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-PLT-002_Verified
+  description: '** All Tier 1 and Tier 2 diagnostics and autofix patches MUST be 100%
+    deterministic across repeated runs on identical source inputs.'
+  timeline_order: 2
+  bounded_context: LicenseDeterminismInvariants
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-002
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_PLT_002
+  description: 'REQ-PLT-002: ** All Tier 1 and Tier 2 diagnostics and autofix patches
+    MUST be 100% deterministic across repeated runs on identical source inputs.'
+  timeline_order: 2
+  bounded_context: LicenseDeterminismInvariants
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: HOT-002
+  type: HOTSPOT
+  color: pink
+  author: QA Engineer
+  label: Hotspot_REQ_ZIG_003
+  description: 'REQ-ZIG-003: ** The Zig Tier 2 semantic sidecar (`plugins/riffty-zig-runner`
+    + `riffty_adapter_zig_semantic`) MUST use the permissive `zig` toolchain (`zig
+    ast-check` / Zig stdlib AST & semantic compiler diagnostics, MIT) with SHA-256
+    verification and fail-closed fallback to Tier 1, emitting structured type/compile-verified
+    diagnostics (`ZIG-SEM-001`..`ZIG-SEM-003`).'
+  timeline_order: 2
+  bounded_context: ZigSupportFeatLangZig
+  related_stickies:
+  - EVT-001
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-003
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-PLT-003_Verified
+  description: '** When Tier 2 runtime or compiler toolchain (`zig` / `clang++` /
+    `clangd`) is unavailable, analysis MUST degrade gracefully to Tier 1 with explicit
+    `AnalysisProvenance.degraded_reason` and `remediation_hint`.'
+  timeline_order: 3
+  bounded_context: LicenseDeterminismInvariants
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-003
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_PLT_003
+  description: 'REQ-PLT-003: ** When Tier 2 runtime or compiler toolchain (`zig` /
+    `clang++` / `clangd`) is unavailable, analysis MUST degrade gracefully to Tier
+    1 with explicit `AnalysisProvenance.degraded_reason` and `remediation_hint`.'
+  timeline_order: 3
+  bounded_context: LicenseDeterminismInvariants
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: HOT-003
+  type: HOTSPOT
+  color: pink
+  author: QA Engineer
+  label: Hotspot_REQ_CPP_003
+  description: 'REQ-CPP-003: ** The C++ Tier 2 semantic sidecar (`plugins/riffty-cpp-runner`
+    + `riffty_adapter_cpp_semantic`) MUST use LLVM/Clang (`clang++ -fsyntax-only`
+    / `libclang` AST/type diagnostics, Apache-2.0 WITH LLVM-exception — zero GPL)
+    with SHA-256 verification and fail-closed fallback to Tier 1, emitting structured
+    type/compiler-verified semantic diagnostics (`CPP-SEM-001`..`CPP-SEM-003`).'
+  timeline_order: 3
+  bounded_context: CSupportFeatLangCpp
+  related_stickies:
+  - EVT-001
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-004
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-ZIG-001_Verified
+  description: '** The engine MUST recognize `Language::Zig` (`.zig`, `.zon`) in `riffty_core`,
+    `riffty_pipeline`, and `riffty_cli`, powered by `tree-sitter-zig` (MIT) in `riffty_adapter_zig_fast`
+    with at least 12 built-in security, reliability, and performance rules (`ZIG-001`..`ZIG-012`)
+    including at least one `Applicability::Safe` autofix, executing in under 50 ms
+    on unit fixtures.'
+  timeline_order: 4
+  bounded_context: ZigSupportFeatLangZig
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-004
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_ZIG_001
+  description: 'REQ-ZIG-001: ** The engine MUST recognize `Language::Zig` (`.zig`,
+    `.zon`) in `riffty_core`, `riffty_pipeline`, and `riffty_cli`, powered by `tree-sitter-zig`
+    (MIT) in `riffty_adapter_zig_fast` with at least 12 built-in security, reliability,
+    and performance rules (`ZIG-001`..`ZIG-012`) including at least one `Applicability::Safe`
+    autofix, executing in under 50 ms on unit fixtures.'
+  timeline_order: 4
+  bounded_context: ZigSupportFeatLangZig
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-005
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-ZIG-002_Verified
+  description: '** The engine MUST evaluate Refaster YAML rules targeting `language:
+    zig`, extract Zig `@import(...)` architecture edges in `riffty_pipeline`, detect
+    `build.zig`/`build.zig.zon` runtimes in `riffty_verify`, and pass a 4-step Anti-Potemkin
+    benchmark in `riffty-assets/benchmarks/zig/case-01-tier1-security/`.'
+  timeline_order: 5
+  bounded_context: ZigSupportFeatLangZig
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-005
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_ZIG_002
+  description: 'REQ-ZIG-002: ** The engine MUST evaluate Refaster YAML rules targeting
+    `language: zig`, extract Zig `@import(...)` architecture edges in `riffty_pipeline`,
+    detect `build.zig`/`build.zig.zon` runtimes in `riffty_verify`, and pass a 4-step
+    Anti-Potemkin benchmark in `riffty-assets/benchmarks/zig/case-01-tier1-security/`.'
+  timeline_order: 5
+  bounded_context: ZigSupportFeatLangZig
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-006
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-ZIG-003_Verified
+  description: '** The Zig Tier 2 semantic sidecar (`plugins/riffty-zig-runner` +
+    `riffty_adapter_zig_semantic`) MUST use the permissive `zig` toolchain (`zig ast-check`
+    / Zig stdlib AST & semantic compiler diagnostics, MIT) with SHA-256 verification
+    and fail-closed fallback to Tier 1, emitting structured type/compile-verified
+    diagnostics (`ZIG-SEM-001`..`ZIG-SEM-003`).'
+  timeline_order: 6
+  bounded_context: ZigSupportFeatLangZig
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-006
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_ZIG_003
+  description: 'REQ-ZIG-003: ** The Zig Tier 2 semantic sidecar (`plugins/riffty-zig-runner`
+    + `riffty_adapter_zig_semantic`) MUST use the permissive `zig` toolchain (`zig
+    ast-check` / Zig stdlib AST & semantic compiler diagnostics, MIT) with SHA-256
+    verification and fail-closed fallback to Tier 1, emitting structured type/compile-verified
+    diagnostics (`ZIG-SEM-001`..`ZIG-SEM-003`).'
+  timeline_order: 6
+  bounded_context: ZigSupportFeatLangZig
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-007
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-CPP-001_Verified
+  description: '** The engine MUST recognize `Language::Cpp` (`.cpp`, `.cc`, `.cxx`,
+    `.hpp`, `.hh`, `.hxx`) in `riffty_core`, `riffty_pipeline`, and `riffty_cli`,
+    powered by `tree-sitter-cpp` (MIT) in `riffty_adapter_cpp_fast` with at least
+    12 built-in security, reliability, and performance rules (`CPP-001`..`CPP-012`)
+    including at least one `Applicability::Safe` autofix, executing in under 50 ms
+    on unit fixtures.'
+  timeline_order: 7
+  bounded_context: CSupportFeatLangCpp
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-007
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_CPP_001
+  description: 'REQ-CPP-001: ** The engine MUST recognize `Language::Cpp` (`.cpp`,
+    `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`) in `riffty_core`, `riffty_pipeline`, and
+    `riffty_cli`, powered by `tree-sitter-cpp` (MIT) in `riffty_adapter_cpp_fast`
+    with at least 12 built-in security, reliability, and performance rules (`CPP-001`..`CPP-012`)
+    including at least one `Applicability::Safe` autofix, executing in under 50 ms
+    on unit fixtures.'
+  timeline_order: 7
+  bounded_context: CSupportFeatLangCpp
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-008
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-CPP-002_Verified
+  description: '** The engine MUST evaluate Refaster YAML rules targeting `language:
+    cpp`, extract C++ `#include` architecture edges in `riffty_pipeline`, detect `CMakeLists.txt`/`compile_commands.json`/`meson.build`/`Makefile`
+    runtimes in `riffty_verify`, and pass a 4-step Anti-Potemkin benchmark in `riffty-assets/benchmarks/cpp/case-01-tier1-security/`.'
+  timeline_order: 8
+  bounded_context: CSupportFeatLangCpp
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-008
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_CPP_002
+  description: 'REQ-CPP-002: ** The engine MUST evaluate Refaster YAML rules targeting
+    `language: cpp`, extract C++ `#include` architecture edges in `riffty_pipeline`,
+    detect `CMakeLists.txt`/`compile_commands.json`/`meson.build`/`Makefile` runtimes
+    in `riffty_verify`, and pass a 4-step Anti-Potemkin benchmark in `riffty-assets/benchmarks/cpp/case-01-tier1-security/`.'
+  timeline_order: 8
+  bounded_context: CSupportFeatLangCpp
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-009
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-CPP-003_Verified
+  description: '** The C++ Tier 2 semantic sidecar (`plugins/riffty-cpp-runner` +
+    `riffty_adapter_cpp_semantic`) MUST use LLVM/Clang (`clang++ -fsyntax-only` /
+    `libclang` AST/type diagnostics, Apache-2.0 WITH LLVM-exception — zero GPL) with
+    SHA-256 verification and fail-closed fallback to Tier 1, emitting structured type/compiler-verified
+    semantic diagnostics (`CPP-SEM-001`..`CPP-SEM-003`).'
+  timeline_order: 9
+  bounded_context: CSupportFeatLangCpp
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-009
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_CPP_003
+  description: 'REQ-CPP-003: ** The C++ Tier 2 semantic sidecar (`plugins/riffty-cpp-runner`
+    + `riffty_adapter_cpp_semantic`) MUST use LLVM/Clang (`clang++ -fsyntax-only`
+    / `libclang` AST/type diagnostics, Apache-2.0 WITH LLVM-exception — zero GPL)
+    with SHA-256 verification and fail-closed fallback to Tier 1, emitting structured
+    type/compiler-verified semantic diagnostics (`CPP-SEM-001`..`CPP-SEM-003`).'
+  timeline_order: 9
+  bounded_context: CSupportFeatLangCpp
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-010
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-MIR-001_Verified
+  description: '** After Zig and C++ integration passes workspace tests and L1/L2
+    reviews, changes MUST mirror cleanly to `sealdag-sh/sealdag` via `rebrand_to_sealdag.py
+    --apply --verify` with zero legacy brand residue and passing `cargo test`, followed
+    by a deep process validation and Lessons Learned report in `riffty-assets/reports/`.'
+  timeline_order: 10
+  bounded_context: MirroringGovernance
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-010
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_MIR_001
+  description: 'REQ-MIR-001: ** After Zig and C++ integration passes workspace tests
+    and L1/L2 reviews, changes MUST mirror cleanly to `sealdag-sh/sealdag` via `rebrand_to_sealdag.py
+    --apply --verify` with zero legacy brand residue and passing `cargo test`, followed
+    by a deep process validation and Lessons Learned report in `riffty-assets/reports/`.'
+  timeline_order: 10
+  bounded_context: MirroringGovernance
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+edges:
+- from: HOT-001
+  to: EVT-001
+  type: CONSTRAINS
+- from: HOT-002
+  to: EVT-001
+  type: CONSTRAINS
+- from: HOT-003
+  to: EVT-001
+  type: CONSTRAINS
+rules:
+- id: R-001
+  statement: 'Enforce_REQ_PLT_001: REQ-PLT-001: ** All runtime dependencies for Zig
+    and C++ adapters MUST strictly comply with the 3-Tier Fail-Closed License Policy
+    (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2/3`, `ISC`); copyleft
+    and source-available tools (`cppcheck` GPL-3.0, `flawfinder` GPL-2.0, `gcc` GPL-3.0)
+    MUST NEVER be embedded or linked.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-001
+- id: R-002
+  statement: 'Hotspot_REQ_PLT_001: REQ-PLT-001: ** All runtime dependencies for Zig
+    and C++ adapters MUST strictly comply with the 3-Tier Fail-Closed License Policy
+    (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2/3`, `ISC`); copyleft
+    and source-available tools (`cppcheck` GPL-3.0, `flawfinder` GPL-2.0, `gcc` GPL-3.0)
+    MUST NEVER be embedded or linked.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - HOT-001
+  - EVT-001
+- id: R-003
+  statement: 'Enforce_REQ_PLT_002: REQ-PLT-002: ** All Tier 1 and Tier 2 diagnostics
+    and autofix patches MUST be 100% deterministic across repeated runs on identical
+    source inputs.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-002
+- id: R-004
+  statement: 'Hotspot_REQ_ZIG_003: REQ-ZIG-003: ** The Zig Tier 2 semantic sidecar
+    (`plugins/riffty-zig-runner` + `riffty_adapter_zig_semantic`) MUST use the permissive
+    `zig` toolchain (`zig ast-check` / Zig stdlib AST & semantic compiler diagnostics,
+    MIT) with SHA-256 verification and fail-closed fallback to Tier 1, emitting structured
+    type/compile-verified diagnostics (`ZIG-SEM-001`..`ZIG-SEM-003`).'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - HOT-002
+  - EVT-001
+- id: R-005
+  statement: 'Enforce_REQ_PLT_003: REQ-PLT-003: ** When Tier 2 runtime or compiler
+    toolchain (`zig` / `clang++` / `clangd`) is unavailable, analysis MUST degrade
+    gracefully to Tier 1 with explicit `AnalysisProvenance.degraded_reason` and `remediation_hint`.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-003
+- id: R-006
+  statement: 'Hotspot_REQ_CPP_003: REQ-CPP-003: ** The C++ Tier 2 semantic sidecar
+    (`plugins/riffty-cpp-runner` + `riffty_adapter_cpp_semantic`) MUST use LLVM/Clang
+    (`clang++ -fsyntax-only` / `libclang` AST/type diagnostics, Apache-2.0 WITH LLVM-exception
+    — zero GPL) with SHA-256 verification and fail-closed fallback to Tier 1, emitting
+    structured type/compiler-verified semantic diagnostics (`CPP-SEM-001`..`CPP-SEM-003`).'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - HOT-003
+  - EVT-001
+- id: R-007
+  statement: 'Enforce_REQ_ZIG_001: REQ-ZIG-001: ** The engine MUST recognize `Language::Zig`
+    (`.zig`, `.zon`) in `riffty_core`, `riffty_pipeline`, and `riffty_cli`, powered
+    by `tree-sitter-zig` (MIT) in `riffty_adapter_zig_fast` with at least 12 built-in
+    security, reliability, and performance rules (`ZIG-001`..`ZIG-012`) including
+    at least one `Applicability::Safe` autofix, executing in under 50 ms on unit fixtures.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-004
+- id: R-008
+  statement: 'Enforce_REQ_ZIG_002: REQ-ZIG-002: ** The engine MUST evaluate Refaster
+    YAML rules targeting `language: zig`, extract Zig `@import(...)` architecture
+    edges in `riffty_pipeline`, detect `build.zig`/`build.zig.zon` runtimes in `riffty_verify`,
+    and pass a 4-step Anti-Potemkin benchmark in `riffty-assets/benchmarks/zig/case-01-tier1-security/`.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-005
+- id: R-009
+  statement: 'Enforce_REQ_ZIG_003: REQ-ZIG-003: ** The Zig Tier 2 semantic sidecar
+    (`plugins/riffty-zig-runner` + `riffty_adapter_zig_semantic`) MUST use the permissive
+    `zig` toolchain (`zig ast-check` / Zig stdlib AST & semantic compiler diagnostics,
+    MIT) with SHA-256 verification and fail-closed fallback to Tier 1, emitting structured
+    type/compile-verified diagnostics (`ZIG-SEM-001`..`ZIG-SEM-003`).'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-006
+- id: R-010
+  statement: 'Enforce_REQ_CPP_001: REQ-CPP-001: ** The engine MUST recognize `Language::Cpp`
+    (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`) in `riffty_core`, `riffty_pipeline`,
+    and `riffty_cli`, powered by `tree-sitter-cpp` (MIT) in `riffty_adapter_cpp_fast`
+    with at least 12 built-in security, reliability, and performance rules (`CPP-001`..`CPP-012`)
+    including at least one `Applicability::Safe` autofix, executing in under 50 ms
+    on unit fixtures.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-007
+- id: R-011
+  statement: 'Enforce_REQ_CPP_002: REQ-CPP-002: ** The engine MUST evaluate Refaster
+    YAML rules targeting `language: cpp`, extract C++ `#include` architecture edges
+    in `riffty_pipeline`, detect `CMakeLists.txt`/`compile_commands.json`/`meson.build`/`Makefile`
+    runtimes in `riffty_verify`, and pass a 4-step Anti-Potemkin benchmark in `riffty-assets/benchmarks/cpp/case-01-tier1-security/`.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-008
+- id: R-012
+  statement: 'Enforce_REQ_CPP_003: REQ-CPP-003: ** The C++ Tier 2 semantic sidecar
+    (`plugins/riffty-cpp-runner` + `riffty_adapter_cpp_semantic`) MUST use LLVM/Clang
+    (`clang++ -fsyntax-only` / `libclang` AST/type diagnostics, Apache-2.0 WITH LLVM-exception
+    — zero GPL) with SHA-256 verification and fail-closed fallback to Tier 1, emitting
+    structured type/compiler-verified semantic diagnostics (`CPP-SEM-001`..`CPP-SEM-003`).'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-009
+- id: R-013
+  statement: 'Enforce_REQ_MIR_001: REQ-MIR-001: ** After Zig and C++ integration passes
+    workspace tests and L1/L2 reviews, changes MUST mirror cleanly to `sealdag-sh/sealdag`
+    via `rebrand_to_sealdag.py --apply --verify` with zero legacy brand residue and
+    passing `cargo test`, followed by a deep process validation and Lessons Learned
+    report in `riffty-assets/reports/`.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-010
+use_cases:
+- id: UC-001
+  name: SPEC_ZIG_CPP_SUPPORT
+  rules:
+  - R-001
+  - R-002
+  - R-003
+  - R-004
+  - R-005
+  - R-006
+  - R-007
+  - R-008
+  - R-009
+  - R-010
+  - R-011
+  - R-012
+  - R-013
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
