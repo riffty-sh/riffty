@@ -35,8 +35,122 @@ pub struct AstGrepGoAdapter;
 
 impl PatternMatcherPort for AstGrepGoAdapter {
     fn find_matches(&self, source: &str, pattern: &str) -> Result<Vec<PatternMatch>, String> {
-        find_matches_with_lang(Go, source, pattern)
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            return Err("pattern must not be empty".to_string());
+        }
+        // Try direct pattern first (works for top-level declarations and patterns ast-grep parses directly).
+        if let Ok(direct) = find_matches_with_lang(Go, source, trimmed)
+            && !direct.is_empty()
+        {
+            return Ok(direct);
+        }
+        // Fallback 1: Go struct keyed_element context (e.g. `MinVersion: tls.VersionTLS10`).
+        if trimmed.contains(':') && !trimmed.contains(":=") {
+            let ctx = format!("package p\nvar _ = T{{{trimmed}}}");
+            if let Ok(pat) = Pattern::contextual(&ctx, "keyed_element", Go) {
+                let matches = collect_matches_for_pattern(Go, source, trimmed, &pat);
+                if !matches.is_empty() {
+                    return Ok(matches);
+                }
+            }
+        }
+        // Fallback 2: Go function-body statement/expression context (e.g. `ioutil.ReadAll($R)`).
+        let fn_ctx = format!("package p\nfunc _() {{\n{trimmed}\n}}");
+        let preprocessed = ast_grep_core::Language::pre_process_pattern(&Go, &fn_ctx);
+        let parsed = Go.ast_grep(preprocessed.as_ref());
+        if let Some(block) = parsed.root().dfs().find(|n| n.kind() == "block") {
+            let first = block.children().find(|c| c.is_named());
+            let inner = match first {
+                Some(n) if n.kind() == "statement_list" => n.children().find(|c| c.is_named()),
+                other => other,
+            };
+            if let Some(stmt) = inner {
+                let target_kind = if stmt.kind() == "expression_statement" {
+                    stmt.children()
+                        .find(|c| c.is_named())
+                        .map(|c| c.kind().to_string())
+                        .unwrap_or_else(|| stmt.kind().to_string())
+                } else {
+                    stmt.kind().to_string()
+                };
+                if let Ok(pat) = Pattern::contextual(&fn_ctx, &target_kind, Go) {
+                    let matches = collect_matches_for_pattern(Go, source, trimmed, &pat);
+                    if !matches.is_empty() {
+                        return Ok(matches);
+                    }
+                }
+            }
+        }
+        Ok(Vec::new())
     }
+}
+
+fn collect_matches_for_pattern<L: LanguageExt + Copy>(
+    lang: L,
+    source: &str,
+    trimmed_pattern: &str,
+    pat: &Pattern,
+) -> Vec<PatternMatch> {
+    let (metavars, variadic_vars) = extract_pattern_variables(trimmed_pattern);
+    let grep = lang.ast_grep(source);
+    let mut results: Vec<PatternMatch> = Vec::new();
+    for node_match in grep.root().find_all(pat) {
+        let r = node_match.range();
+        let full_range = TextRange::new(r.start as u32, r.end as u32);
+        if results.iter().any(|existing| existing.range == full_range) {
+            continue;
+        }
+        let env = node_match.get_env();
+        let mut captures = HashMap::new();
+        for var in &metavars {
+            if let Some(m) = env.get_match(var) {
+                let mr = m.range();
+                let tr = TextRange::new(mr.start as u32, mr.end as u32);
+                captures.insert(
+                    var.clone(),
+                    CapturedMetavar {
+                        name: var.clone(),
+                        range: tr,
+                        is_variadic: false,
+                        item_ranges: vec![tr],
+                    },
+                );
+            }
+        }
+        for var in &variadic_vars {
+            let multi = env.get_multiple_matches(var);
+            let named_items: Vec<TextRange> = multi
+                .iter()
+                .filter(|n| n.is_named())
+                .map(|n| {
+                    let nr = n.range();
+                    TextRange::new(nr.start as u32, nr.end as u32)
+                })
+                .collect();
+            let span = match (multi.first(), multi.last()) {
+                (Some(first), Some(last)) => {
+                    TextRange::new(first.range().start as u32, last.range().end as u32)
+                }
+                _ => TextRange::new(full_range.end.0, full_range.end.0),
+            };
+            captures.insert(
+                var.clone(),
+                CapturedMetavar {
+                    name: var.clone(),
+                    range: span,
+                    is_variadic: true,
+                    item_ranges: named_items,
+                },
+            );
+        }
+        results.push(PatternMatch {
+            range: full_range,
+            captures,
+        });
+    }
+    results.sort_by_key(|m| (m.range.start, m.range.end));
+    results
 }
 
 /// JS/TS grammar dialect for `ast-grep-language`.

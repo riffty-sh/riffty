@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use ast_grep_language::{Go, LanguageExt};
-use riffty_adapter_refaster::RefasterYamlRule;
+use riffty_adapter_refaster::{RefasterYamlRule, evaluate_go_refaster_rules};
 use riffty_core::{
     AnalysisProvenance, AnalysisTier, AnalyzePassRequest, AnalyzePassResponse, Applicability,
     ByteOffset, Diagnostic, Edit, FileId, Fix, Language, LanguageAnalyzerPort, LineIndex, Severity,
@@ -212,8 +212,14 @@ impl LanguageAnalyzerPort for GoFastAnalyzer {
             if !is_go_test_path(&wf.relative_path) {
                 file_diags.extend(analyze_go_builtin(wf.file_id, &wf.source));
             }
-            // Refaster YAML evaluation for Go will be wired in GO-M2.
-            let _ = &self.refaster_rules;
+            if !self.refaster_rules.is_empty() {
+                file_diags.extend(evaluate_go_refaster_rules(
+                    wf.file_id,
+                    &wf.relative_path,
+                    &wf.source,
+                    &self.refaster_rules,
+                ));
+            }
 
             if let Some(scopes) = req.scoped_ranges {
                 let allowed = scopes.get(&wf.file_id).map(Vec::as_slice).unwrap_or(&[]);
@@ -1397,5 +1403,48 @@ func main() {
             elapsed.as_millis() < 200,
             "Tier 1 Go analysis took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn custom_go_refaster_yaml_rule_executes_and_fixes() {
+        let yaml = r#"
+rules:
+  - id: GO-CUSTOM-001
+    language: go
+    name: replace-ioutil-readall
+    severity: warning
+    applicability: safe
+    message: "Replace deprecated ioutil.ReadAll with io.ReadAll"
+    pattern: "ioutil.ReadAll($R)"
+    replace: "io.ReadAll($R)"
+    fix_title: "Use io.ReadAll"
+"#;
+        let rules = riffty_adapter_refaster::RefasterYamlRule::go_rules_from_str(yaml).unwrap();
+        assert_eq!(rules.len(), 1);
+        let analyzer = GoFastAnalyzer::with_refaster_rules(rules);
+        let src = "package main\nfunc f(r Reader) { _, _ = ioutil.ReadAll(r) }\n";
+        let wf = WorkspaceFile {
+            file_id: FileId(1),
+            path: PathBuf::from("/workspace/main.go"),
+            relative_path: "main.go".to_string(),
+            source: src.to_string(),
+        };
+        let files = vec![wf];
+        let req = AnalyzePassRequest {
+            workspace_root: std::path::Path::new("/workspace"),
+            files: &files,
+            rules_paths: &[],
+            scoped_ranges: None,
+            allow_unsafe: false,
+            pass_index: 0,
+        };
+        let resp = analyzer.analyze_pass(&req).expect("refaster pass");
+        let diag = resp
+            .diagnostics
+            .iter()
+            .find(|d| d.rule_id == "GO-CUSTOM-001")
+            .expect("expected GO-CUSTOM-001 diagnostic");
+        let fixed = apply_first_fix(src, diag);
+        assert!(fixed.contains("io.ReadAll(r)"));
     }
 }

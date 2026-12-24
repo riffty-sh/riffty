@@ -159,6 +159,47 @@ fn detect_rust_runtime(repo_root: &Path) -> Option<(String, String)> {
     Some((label, "Cargo.toml".to_string()))
 }
 
+fn detect_go_runtime(repo_root: &Path) -> Option<(String, String)> {
+    for manifest_name in ["go.work", "go.mod"] {
+        let path = repo_root.join(manifest_name);
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut go_version: Option<String> = None;
+        let mut toolchain: Option<String> = None;
+        for line in text.lines() {
+            let trimmed = line.split("//").next().unwrap_or("").trim();
+            if go_version.is_none()
+                && let Some(rest) = trimmed.strip_prefix("go ")
+            {
+                let v = rest.trim();
+                if !v.is_empty() {
+                    go_version = Some(v.to_string());
+                }
+            }
+            if toolchain.is_none()
+                && let Some(rest) = trimmed.strip_prefix("toolchain ")
+            {
+                let tc = rest.trim();
+                if !tc.is_empty() {
+                    toolchain = Some(tc.to_string());
+                }
+            }
+        }
+        let label = match (go_version, toolchain) {
+            (Some(v), Some(tc)) => format!("Go {v} (toolchain {tc})"),
+            (Some(v), None) => format!("Go {v}"),
+            (None, Some(tc)) => format!("Go (toolchain {tc})"),
+            (None, None) => format!("Go (unspecified in {manifest_name})"),
+        };
+        return Some((label, manifest_name.to_string()));
+    }
+    None
+}
+
 /// Gate 2: Deterministic target-runtime applicability check against project manifests.
 pub fn check_target_runtime(repo_root: &Path, rule_id: Option<&str>) -> RuntimeReport {
     let rule_upper = rule_id.unwrap_or("").to_ascii_uppercase();
@@ -171,6 +212,17 @@ pub fn check_target_runtime(repo_root: &Path, rule_id: Option<&str>) -> RuntimeR
             declared_runtime: Some(declared.clone()),
             manifest_path: Some(manifest),
             detail: format!("Target Rust runtime `{declared}` detected via Cargo.toml."),
+        };
+    }
+
+    if let Some((declared, manifest)) = detect_go_runtime(repo_root) {
+        return RuntimeReport {
+            status: GateStatus::Pass,
+            applicability: RuntimeApplicability::ActiveOnTargetRuntime,
+            detected_ecosystem: Some("go".to_string()),
+            declared_runtime: Some(declared.clone()),
+            manifest_path: Some(manifest.clone()),
+            detail: format!("Target Go runtime `{declared}` detected via {manifest}."),
         };
     }
 
@@ -247,7 +299,43 @@ pub fn check_target_runtime(repo_root: &Path, rule_id: Option<&str>) -> RuntimeR
         detected_ecosystem: None,
         declared_runtime: None,
         manifest_path: None,
-        detail: "No pom.xml, build.gradle, pyproject.toml, or package.json found at repo root."
+        detail: "No pom.xml, build.gradle, pyproject.toml, package.json, Cargo.toml, go.mod, or go.work found at repo root."
             .to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_go_mod_and_go_work_runtimes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "riffty-verify-go-rt-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        fs::write(tmp.join("go.mod"), "module example.com/app\n\ngo 1.24.2\n").unwrap();
+        let report = check_target_runtime(&tmp, None);
+        assert_eq!(report.detected_ecosystem.as_deref(), Some("go"));
+        assert_eq!(report.declared_runtime.as_deref(), Some("Go 1.24.2"));
+        assert_eq!(report.manifest_path.as_deref(), Some("go.mod"));
+
+        fs::write(
+            tmp.join("go.work"),
+            "go 1.24.2\ntoolchain go1.24.2\n\nuse ./svc\n",
+        )
+        .unwrap();
+        let work_report = check_target_runtime(&tmp, None);
+        assert_eq!(work_report.detected_ecosystem.as_deref(), Some("go"));
+        assert_eq!(
+            work_report.declared_runtime.as_deref(),
+            Some("Go 1.24.2 (toolchain go1.24.2)")
+        );
+        assert_eq!(work_report.manifest_path.as_deref(), Some("go.work"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

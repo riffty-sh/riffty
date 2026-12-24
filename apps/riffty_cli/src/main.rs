@@ -1364,6 +1364,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
     let mut jsts_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut java_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rust_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
+    let mut go_yaml_rules: Vec<RefasterYamlRule> = Vec::new();
     let mut rules_paths: Vec<PathBuf> = Vec::new();
     load_rules_from_inputs(
         &effective_rules,
@@ -1372,6 +1373,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
         &mut jsts_rules,
         &mut java_yaml_rules,
         &mut rust_yaml_rules,
+        &mut go_yaml_rules,
         &mut rules_paths,
     )?;
 
@@ -1393,7 +1395,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
         runtime_detail: py_detail,
     });
 
-    let mut all_extensions: Vec<&'static str> = vec!["py", "java", "rs"];
+    let mut all_extensions: Vec<&'static str> = vec!["py", "java", "rs", "go"];
     all_extensions.extend_from_slice(Language::JSTS_EXTENSIONS);
 
     // RSI-P0-01: In `--diff` mode, resolve changed + untracked files BEFORE walking the workspace
@@ -1554,7 +1556,7 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
     });
 
     registry.register(RustFastAnalyzer::with_refaster_rules(rust_yaml_rules));
-    registry.register(GoFastAnalyzer::default());
+    registry.register(GoFastAnalyzer::with_refaster_rules(go_yaml_rules));
 
     let scoped_ranges = if let Some(diff_entries) = precomputed_diff_entries {
         let path_to_id: HashMap<String, FileId> = workspace_files
@@ -2686,6 +2688,7 @@ fn expand_rule_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     Ok(expanded)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_rules_from_inputs(
     inputs: &[PathBuf],
     workspace_root_dir: &Path,
@@ -2693,6 +2696,7 @@ fn load_rules_from_inputs(
     jsts_rules: &mut Vec<RefasterYamlRule>,
     java_yaml_rules: &mut Vec<RefasterYamlRule>,
     rust_yaml_rules: &mut Vec<RefasterYamlRule>,
+    go_yaml_rules: &mut Vec<RefasterYamlRule>,
     loaded_paths: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let expanded = expand_rule_inputs(inputs)?;
@@ -2719,6 +2723,7 @@ fn load_rules_from_inputs(
             jsts_rules.extend(jsts_db);
             java_yaml_rules.extend(java_db);
             rust_yaml_rules.extend(riffty_adapter_refaster::rust_rules_from_query(&query));
+            go_yaml_rules.extend(riffty_adapter_refaster::go_rules_from_query(&query));
             loaded_paths.push(rules_path);
         } else {
             let yaml_rules =
@@ -2727,6 +2732,7 @@ fn load_rules_from_inputs(
             jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(&rules_path)?);
             java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(&rules_path)?);
             rust_yaml_rules.extend(RefasterYamlRule::rust_rules_from_file(&rules_path)?);
+            go_yaml_rules.extend(RefasterYamlRule::go_rules_from_file(&rules_path)?);
             loaded_paths.push(rules_path);
         }
     }
@@ -2744,6 +2750,7 @@ fn load_rules_from_inputs(
             jsts_rules.extend(RefasterYamlRule::jsts_rules_from_file(&local_rule_file)?);
             java_yaml_rules.extend(RefasterYamlRule::java_rules_from_file(&local_rule_file)?);
             rust_yaml_rules.extend(RefasterYamlRule::rust_rules_from_file(&local_rule_file)?);
+            go_yaml_rules.extend(RefasterYamlRule::go_rules_from_file(&local_rule_file)?);
             loaded_paths.push(local_rule_file);
         }
     }

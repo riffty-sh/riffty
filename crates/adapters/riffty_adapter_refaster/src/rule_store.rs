@@ -259,7 +259,7 @@ rules:
     severity: error
     applicability: safe
     intent: security
-    effect: tls
+    effect: authz
     confidence: high
     tags:
       - tls
@@ -1138,6 +1138,17 @@ pub fn rust_rules_from_query(query: &SqliteQueryResult) -> Vec<RefasterYamlRule>
         .activated_rules
         .iter()
         .filter(|spec| spec.language == Language::Rust)
+        .cloned()
+        .map(RefasterYamlRule::new)
+        .collect()
+}
+
+/// Extracts `Language::Go` Refaster rules from an already-queried SQLite result.
+pub fn go_rules_from_query(query: &SqliteQueryResult) -> Vec<RefasterYamlRule> {
+    query
+        .activated_rules
+        .iter()
+        .filter(|spec| spec.language == Language::Go)
         .cloned()
         .map(RefasterYamlRule::new)
         .collect()

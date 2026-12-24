@@ -37,7 +37,7 @@ pub fn evaluate_workspace_architecture(
             Language::JsTs => extract_jsts_edges(wf, &mut all_edges),
             Language::Java => extract_java_fallback_edges(wf, &mut all_edges),
             Language::Rust => extract_rust_edges(wf, &mut all_edges),
-            Language::Go => {}
+            Language::Go => extract_go_edges(wf, &mut all_edges),
         }
     }
 
@@ -374,6 +374,122 @@ fn extract_rust_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>) {
     }
 }
 
+fn go_module_from_rel_path(rel_path: &str) -> String {
+    let norm = rel_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string();
+    match norm.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir.to_string(),
+        _ => norm.strip_suffix(".go").unwrap_or(&norm).to_string(),
+    }
+}
+
+fn extract_go_edges(wf: &WorkspaceFile, out: &mut Vec<DependencyEdge>) {
+    let from_module = go_module_from_rel_path(&wf.relative_path);
+    let mut offset = 0usize;
+    let mut in_block_comment = false;
+    let mut in_import_block = false;
+
+    for raw_line in wf.source.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let leading = line.len() - line.trim_start().len();
+        let trimmed = line.trim();
+
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            offset += line_len;
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            offset += line_len;
+            continue;
+        }
+        if trimmed.starts_with("//") || trimmed.is_empty() {
+            offset += line_len;
+            continue;
+        }
+
+        let code = trimmed.split("//").next().unwrap_or("").trim();
+
+        if in_import_block {
+            if code.starts_with(')') {
+                in_import_block = false;
+                offset += line_len;
+                continue;
+            }
+            if let Some(pkg) = extract_go_quoted_import(code) {
+                let start = (offset + leading) as u32;
+                let end = (offset + line.len()) as u32;
+                out.push(DependencyEdge {
+                    file_id: wf.file_id,
+                    language: Language::Go,
+                    from_module: from_module.clone(),
+                    to_target: pkg,
+                    edge_kind: "import".to_string(),
+                    range: TextRange::new(start, end),
+                });
+            }
+            offset += line_len;
+            continue;
+        }
+
+        if let Some(rest) = code.strip_prefix("import ") {
+            let rest = rest.trim();
+            if rest.starts_with('(') {
+                if !rest.contains(')') {
+                    in_import_block = true;
+                } else if let Some(pkg) = extract_go_quoted_import(rest) {
+                    let start = (offset + leading) as u32;
+                    let end = (offset + line.len()) as u32;
+                    out.push(DependencyEdge {
+                        file_id: wf.file_id,
+                        language: Language::Go,
+                        from_module: from_module.clone(),
+                        to_target: pkg,
+                        edge_kind: "import".to_string(),
+                        range: TextRange::new(start, end),
+                    });
+                }
+            } else if let Some(pkg) = extract_go_quoted_import(rest) {
+                let start = (offset + leading) as u32;
+                let end = (offset + line.len()) as u32;
+                out.push(DependencyEdge {
+                    file_id: wf.file_id,
+                    language: Language::Go,
+                    from_module: from_module.clone(),
+                    to_target: pkg,
+                    edge_kind: "import".to_string(),
+                    range: TextRange::new(start, end),
+                });
+            }
+        } else if code == "import(" {
+            in_import_block = true;
+        }
+
+        offset += line_len;
+    }
+}
+
+fn extract_go_quoted_import(spec: &str) -> Option<String> {
+    let start = spec.find('"')?;
+    let rest = &spec[start + 1..];
+    let end = rest.find('"')?;
+    let pkg = rest[..end].trim();
+    if pkg.is_empty() {
+        None
+    } else {
+        Some(pkg.to_string())
+    }
+}
+
 /// Fast single-pass linear scanner extracting fully-qualified Java type references
 /// (e.g. `java.nio.file.Files` in `java.nio.file.Files.readString(...)` or `new com.acme.infra.DbClient()`)
 /// while skipping string/char literals and `//` or `/* */` comments.
@@ -621,5 +737,32 @@ public class OrderService {
             "expected exactly 2 FQN violations, got: {diags:#?}"
         );
         assert!(diags.iter().all(|d| d.rule_id == "ARCH-IO-001"));
+    }
+
+    #[test]
+    fn enforces_go_import_forbid_rules() {
+        let cfg = ArchitectureConfig {
+            forbid: vec![ArchForbidRule {
+                id: "ARCH-GO-001".to_string(),
+                from: "internal/domain".to_string(),
+                target: vec!["internal/infra/**".to_string()],
+                message: Some("domain must not import infra".to_string()),
+            }],
+            layers: Vec::new(),
+            forbid_cycles: false,
+            cycle_slice_depth: None,
+        };
+        let go_src = r#"package domain
+
+import (
+    "fmt"
+    // "internal/infra/commented"
+    db "internal/infra/postgres"
+)
+"#;
+        let files = vec![wf(1, "internal/domain/order.go", go_src)];
+        let diags = evaluate_workspace_architecture(&cfg, &files, &[]);
+        assert_eq!(diags.len(), 1, "expected 1 Go arch violation, got: {diags:#?}");
+        assert_eq!(diags[0].rule_id, "ARCH-GO-001");
     }
 }
