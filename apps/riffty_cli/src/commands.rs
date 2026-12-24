@@ -3,6 +3,7 @@ use std::process::Command;
 
 use riffty_adapter_fs::WorkspaceResolver;
 use riffty_adapter_cpp_fast::cpp_fast_rule_catalog;
+use riffty_adapter_cpp_semantic::cpp_tier2_rule_catalog;
 use riffty_adapter_csharp_fast::csharp_fast_rule_catalog;
 use riffty_adapter_csharp_semantic::csharp_tier2_rule_catalog;
 use riffty_adapter_java_fast::{RuleDoc, java_fast_rule_catalog};
@@ -157,7 +158,10 @@ fn all_rule_docs() -> Vec<RuleDoc> {
             reference_url: d.reference_url,
         });
     }
-    for d in cpp_fast_rule_catalog() {
+    for d in cpp_fast_rule_catalog()
+        .iter()
+        .chain(cpp_tier2_rule_catalog().iter())
+    {
         docs.push(RuleDoc {
             id: d.id,
             name: d.name,

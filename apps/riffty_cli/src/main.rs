@@ -24,6 +24,7 @@ use riffty_adapter_java_fast::JavaFastAnalyzer;
 use riffty_adapter_go_fast::GoFastAnalyzer;
 use riffty_adapter_go_semantic::GoSemanticAnalyzer;
 use riffty_adapter_cpp_fast::CppFastAnalyzer;
+use riffty_adapter_cpp_semantic::CppSemanticAnalyzer;
 use riffty_adapter_csharp_fast::CSharpFastAnalyzer;
 use riffty_adapter_csharp_semantic::{CSharpSemanticAnalyzer, discover_csharp_sidecar_bundle};
 use riffty_adapter_rust_fast::RustFastAnalyzer;
@@ -1591,7 +1592,17 @@ fn run_check(mut args: CheckArgs) -> Result<bool, String> {
     } else {
         registry.register(CSharpFastAnalyzer::with_refaster_rules(csharp_yaml_rules));
     }
-    registry.register(CppFastAnalyzer::with_refaster_rules(cpp_yaml_rules));
+    if !args.no_type_oracle
+        && let Some(cpp_runner_bin) = CppSemanticAnalyzer::discover_runner_binary()
+    {
+        registry.register(CppSemanticAnalyzer::new(
+            Some(cpp_runner_bin),
+            None,
+            cpp_yaml_rules,
+        ));
+    } else {
+        registry.register(CppFastAnalyzer::with_refaster_rules(cpp_yaml_rules));
+    }
 
     let scoped_ranges = if let Some(diff_entries) = precomputed_diff_entries {
         let path_to_id: HashMap<String, FileId> = workspace_files
