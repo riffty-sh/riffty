@@ -1,0 +1,901 @@
+version: '2.0'
+facilitator: Alberto Brandolini
+source_file: docs/SPEC_GO_CSHARP_SUPPORT.md
+source_hash: sha256:1edf6c67e940139d834b811b3b7ba6e2fee9f8dd0d767f3104371b7977f48c96
+generated_at: '2026-12-24T11:37:48.916375Z'
+spans:
+- id: SPAN-001
+  lines:
+  - 1
+  - 1
+  text: 'Specification: Deterministic Go and C# Language Support (Tier 1 & Tier 2)'
+  sha256: sha256:d6ed11f0c7c0052311a522e8cdd12b719cc02778a9dc8aefda50cbb077419195
+- id: SPAN-002
+  lines:
+  - 3
+  - 3
+  text: 1. Objective
+  sha256: sha256:2d6868cfa0e2647834e4f5450fc0a284074f4e14241d3f6fe56f60241c0621a8
+- id: SPAN-003
+  lines:
+  - 4
+  - 4
+  text: Extend the `riffty` / `sealdag` deterministic analysis engine to support **Go**
+    (`.go`) and **C#** (`.cs`) across both `AnalysisTier::Tier1Syntactic` (in-process
+    Rust/Tree-sitter + Refaster YAML) and `AnalysisTier::Tier2Semantic` (compiler-verified
+    sidecars using 100% permissive licenses).
+  sha256: sha256:554bfd7617b69243f571eca4dd6b4bec6c63bd05d8d9a29134d6faa572584d69
+- id: SPAN-004
+  lines:
+  - 6
+  - 6
+  text: 2. Requirements (`REQ-xxx`)
+  sha256: sha256:46caf865c56ce633a9f9ec1c164f2cdeee178b9105780a4bb6931389be4b4782
+- id: SPAN-005
+  lines:
+  - 8
+  - 8
+  text: License & Determinism Invariants
+  sha256: sha256:699d15016c17e6dfb55288621f5465176c3298af2096f6af41e10a288d6f9b4c
+- id: SPAN-006
+  lines:
+  - 9
+  - 9
+  text: '**REQ-PLT-001:** All runtime dependencies for Go and C# adapters MUST strictly
+    comply with the 3-Tier Fail-Closed License Policy (`MIT`, `Apache-2.0`, `BSD-2/3`,
+    `ISC`); copyleft and source-available tools (`golangci-lint` GPL-3.0, `SecurityCodeScan`
+    LGPL-3.0, `SonarAnalyzer.CSharp` SSAL) MUST NEVER be embedded or linked.'
+  sha256: sha256:16f5c26073fa87dd62d1e271a81906b7549ecab75b9b8913d365ea94715a1b83
+- id: SPAN-007
+  lines:
+  - 10
+  - 10
+  text: '**REQ-PLT-002:** All Tier 1 and Tier 2 diagnostics and autofix patches MUST
+    be 100% deterministic across repeated runs on identical source inputs.'
+  sha256: sha256:237e2e17833192201663fca7c375c0652d2afd74a0265b28dba2eb6377d38517
+- id: SPAN-008
+  lines:
+  - 11
+  - 11
+  text: '**REQ-PLT-003:** When Tier 2 runtime or project restore state is unavailable,
+    analysis MUST degrade gracefully to Tier 1 with explicit `AnalysisProvenance.degraded_reason`
+    and `remediation_hint`.'
+  sha256: sha256:87cf6e3f1469d855cb869b62f9f00d4b0c02353e2f5d9902d0ffba1127c9a5b1
+- id: SPAN-009
+  lines:
+  - 13
+  - 13
+  text: Go Support (`feat/lang-go`)
+  sha256: sha256:6e403f7f040d7cb0fd3ed9d1a32b727c2ab54a612dcb05033bd356708671381f
+- id: SPAN-010
+  lines:
+  - 14
+  - 14
+  text: '**REQ-GO-001:** The engine MUST recognize `Language::Go` (`.go`) in `riffty_core`,
+    `riffty_pipeline`, and `riffty_cli`, powered by `tree-sitter-go` (MIT) in `riffty_adapter_go_fast`
+    with at least 12 built-in security, reliability, and performance rules (`GO-001`..`GO-012`)
+    executing in under 50 ms on unit fixtures.'
+  sha256: sha256:dd191192bbb5b0833c32881c9799529ac180b20d68af28d3e81f654b4a999474
+- id: SPAN-011
+  lines:
+  - 15
+  - 15
+  text: '**REQ-GO-002:** The engine MUST evaluate Refaster YAML rules targeting `language:
+    go`, extract Go package/import architecture edges in `riffty_pipeline`, and detect
+    `go.mod`/`go.work` runtimes in `riffty_verify`.'
+  sha256: sha256:333cffec7eecfa7f9eac59e46c2ce0990a5907393c0f4995e39f859caa292b15
+- id: SPAN-012
+  lines:
+  - 16
+  - 16
+  text: '**REQ-GO-003:** The Go Tier 2 semantic sidecar (`plugins/riffty-go-runner`)
+    MUST use `golang.org/x/tools/go/analysis` (BSD-3-Clause) and permissive analyzers
+    to perform type-checked semantic analysis and emit structured diagnostics/fixes
+    integrated via `riffty_adapter_go_semantic`.'
+  sha256: sha256:803346ea119d51b05162343878b43b9f01080e762346b6ba4437d018d85126fb
+- id: SPAN-013
+  lines:
+  - 18
+  - 18
+  text: C# Support (`feat/lang-csharp`)
+  sha256: sha256:24b09c6b48e22b047f5f552ed4f04a8a8a8646a42f189ffc773e7234d47b1c8d
+- id: SPAN-014
+  lines:
+  - 19
+  - 19
+  text: '**REQ-CS-001:** The engine MUST recognize `Language::CSharp` (`.cs`) in `riffty_core`,
+    `riffty_pipeline`, and `riffty_cli`, powered by `tree-sitter-c-sharp` (MIT) in
+    `riffty_adapter_csharp_fast` with at least 12 built-in security, reliability,
+    and performance rules (`CS-001`..`CS-012`) executing in under 50 ms on unit fixtures.'
+  sha256: sha256:bc84f6f19897902fe4bfbe30aab0e69159f294e70a9ef172055402e99d01e698
+- id: SPAN-015
+  lines:
+  - 20
+  - 20
+  text: '**REQ-CS-002:** The engine MUST evaluate Refaster YAML rules targeting `language:
+    csharp`, extract C# `using`/`namespace` architecture edges in `riffty_pipeline`,
+    and detect `*.csproj`/`*.sln`/`global.json` runtimes in `riffty_verify`.'
+  sha256: sha256:54ac52d5b39d1fae40098450fbfb09d535a0fa6df9750f630d482c5bbc0db078
+- id: SPAN-016
+  lines:
+  - 21
+  - 21
+  text: '**REQ-CS-003:** The C# Tier 2 semantic sidecar (`plugins/riffty-csharp-runner`)
+    MUST use Roslyn (`Microsoft.CodeAnalysis.CSharp`, MIT) and permissive analyzers
+    to perform semantic compilation analysis and emit structured diagnostics/fixes
+    integrated via `riffty_adapter_csharp_semantic`.'
+  sha256: sha256:f5f1ef6a4acae6fbc821791932d2697fd93a742c92798e7d2244cb4458791c2d
+- id: SPAN-017
+  lines:
+  - 23
+  - 23
+  text: Mirroring & Governance
+  sha256: sha256:c67d34684d556bb922612b6abd99283878b6bba075226584e373cf4ae4ec2290
+- id: SPAN-018
+  lines:
+  - 24
+  - 24
+  text: '**REQ-MIR-001:** After Go and C# integration passes workspace tests and L1/L2
+    reviews, changes MUST mirror cleanly to `sealdag-sh/sealdag` via `rebrand_to_sealdag.py
+    --apply --verify` with zero legacy brand residue and passing `cargo test`.'
+  sha256: sha256:452f3a531580f5cebfcb9798f62b2870d5c39cdd1e7b480049d469deb5d90a67
+bounded_contexts:
+- id: BC-01
+  name: LicenseDeterminismInvariants
+  description: Bounded context for LicenseDeterminismInvariants
+- id: BC-02
+  name: GoSupportFeatLangGo
+  description: Bounded context for GoSupportFeatLangGo
+- id: BC-03
+  name: CSupportFeatLangCsharp
+  description: Bounded context for CSupportFeatLangCsharp
+- id: BC-04
+  name: MirroringGovernance
+  description: Bounded context for MirroringGovernance
+stickies:
+- id: EVT-001
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-PLT-001_Verified
+  description: '** All runtime dependencies for Go and C# adapters MUST strictly comply
+    with the 3-Tier Fail-Closed License Policy (`MIT`, `Apache-2.0`, `BSD-2/3`, `ISC`);
+    copyleft and source-available tools (`golangci-lint` GPL-3.0, `SecurityCodeScan`
+    LGPL-3.0, `SonarAnalyzer.CSharp` SSAL) MUST NEVER be embedded or linked.'
+  timeline_order: 1
+  bounded_context: LicenseDeterminismInvariants
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-001
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_PLT_001
+  description: 'REQ-PLT-001: ** All runtime dependencies for Go and C# adapters MUST
+    strictly comply with the 3-Tier Fail-Closed License Policy (`MIT`, `Apache-2.0`,
+    `BSD-2/3`, `ISC`); copyleft and source-available tools (`golangci-lint` GPL-3.0,
+    `SecurityCodeScan` LGPL-3.0, `SonarAnalyzer.CSharp` SSAL) MUST NEVER be embedded
+    or linked.'
+  timeline_order: 1
+  bounded_context: LicenseDeterminismInvariants
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: HOT-001
+  type: HOTSPOT
+  color: pink
+  author: QA Engineer
+  label: Hotspot_REQ_PLT_001
+  description: 'REQ-PLT-001: ** All runtime dependencies for Go and C# adapters MUST
+    strictly comply with the 3-Tier Fail-Closed License Policy (`MIT`, `Apache-2.0`,
+    `BSD-2/3`, `ISC`); copyleft and source-available tools (`golangci-lint` GPL-3.0,
+    `SecurityCodeScan` LGPL-3.0, `SonarAnalyzer.CSharp` SSAL) MUST NEVER be embedded
+    or linked.'
+  timeline_order: 1
+  bounded_context: LicenseDeterminismInvariants
+  related_stickies:
+  - EVT-001
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-002
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-PLT-002_Verified
+  description: '** All Tier 1 and Tier 2 diagnostics and autofix patches MUST be 100%
+    deterministic across repeated runs on identical source inputs.'
+  timeline_order: 2
+  bounded_context: LicenseDeterminismInvariants
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-002
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_PLT_002
+  description: 'REQ-PLT-002: ** All Tier 1 and Tier 2 diagnostics and autofix patches
+    MUST be 100% deterministic across repeated runs on identical source inputs.'
+  timeline_order: 2
+  bounded_context: LicenseDeterminismInvariants
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-003
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-PLT-003_Verified
+  description: '** When Tier 2 runtime or project restore state is unavailable, analysis
+    MUST degrade gracefully to Tier 1 with explicit `AnalysisProvenance.degraded_reason`
+    and `remediation_hint`.'
+  timeline_order: 3
+  bounded_context: LicenseDeterminismInvariants
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-003
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_PLT_003
+  description: 'REQ-PLT-003: ** When Tier 2 runtime or project restore state is unavailable,
+    analysis MUST degrade gracefully to Tier 1 with explicit `AnalysisProvenance.degraded_reason`
+    and `remediation_hint`.'
+  timeline_order: 3
+  bounded_context: LicenseDeterminismInvariants
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-004
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-GO-001_Verified
+  description: '** The engine MUST recognize `Language::Go` (`.go`) in `riffty_core`,
+    `riffty_pipeline`, and `riffty_cli`, powered by `tree-sitter-go` (MIT) in `riffty_adapter_go_fast`
+    with at least 12 built-in security, reliability, and performance rules (`GO-001`..`GO-012`)
+    executing in under 50 ms on unit fixtures.'
+  timeline_order: 4
+  bounded_context: GoSupportFeatLangGo
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-004
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_GO_001
+  description: 'REQ-GO-001: ** The engine MUST recognize `Language::Go` (`.go`) in
+    `riffty_core`, `riffty_pipeline`, and `riffty_cli`, powered by `tree-sitter-go`
+    (MIT) in `riffty_adapter_go_fast` with at least 12 built-in security, reliability,
+    and performance rules (`GO-001`..`GO-012`) executing in under 50 ms on unit fixtures.'
+  timeline_order: 4
+  bounded_context: GoSupportFeatLangGo
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-005
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-GO-002_Verified
+  description: '** The engine MUST evaluate Refaster YAML rules targeting `language:
+    go`, extract Go package/import architecture edges in `riffty_pipeline`, and detect
+    `go.mod`/`go.work` runtimes in `riffty_verify`.'
+  timeline_order: 5
+  bounded_context: GoSupportFeatLangGo
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-005
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_GO_002
+  description: 'REQ-GO-002: ** The engine MUST evaluate Refaster YAML rules targeting
+    `language: go`, extract Go package/import architecture edges in `riffty_pipeline`,
+    and detect `go.mod`/`go.work` runtimes in `riffty_verify`.'
+  timeline_order: 5
+  bounded_context: GoSupportFeatLangGo
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-006
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-GO-003_Verified
+  description: '** The Go Tier 2 semantic sidecar (`plugins/riffty-go-runner`) MUST
+    use `golang.org/x/tools/go/analysis` (BSD-3-Clause) and permissive analyzers to
+    perform type-checked semantic analysis and emit structured diagnostics/fixes integrated
+    via `riffty_adapter_go_semantic`.'
+  timeline_order: 6
+  bounded_context: GoSupportFeatLangGo
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-006
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_GO_003
+  description: 'REQ-GO-003: ** The Go Tier 2 semantic sidecar (`plugins/riffty-go-runner`)
+    MUST use `golang.org/x/tools/go/analysis` (BSD-3-Clause) and permissive analyzers
+    to perform type-checked semantic analysis and emit structured diagnostics/fixes
+    integrated via `riffty_adapter_go_semantic`.'
+  timeline_order: 6
+  bounded_context: GoSupportFeatLangGo
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-007
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-CS-001_Verified
+  description: '** The engine MUST recognize `Language::CSharp` (`.cs`) in `riffty_core`,
+    `riffty_pipeline`, and `riffty_cli`, powered by `tree-sitter-c-sharp` (MIT) in
+    `riffty_adapter_csharp_fast` with at least 12 built-in security, reliability,
+    and performance rules (`CS-001`..`CS-012`) executing in under 50 ms on unit fixtures.'
+  timeline_order: 7
+  bounded_context: CSupportFeatLangCsharp
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-007
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_CS_001
+  description: 'REQ-CS-001: ** The engine MUST recognize `Language::CSharp` (`.cs`)
+    in `riffty_core`, `riffty_pipeline`, and `riffty_cli`, powered by `tree-sitter-c-sharp`
+    (MIT) in `riffty_adapter_csharp_fast` with at least 12 built-in security, reliability,
+    and performance rules (`CS-001`..`CS-012`) executing in under 50 ms on unit fixtures.'
+  timeline_order: 7
+  bounded_context: CSupportFeatLangCsharp
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-008
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-CS-002_Verified
+  description: '** The engine MUST evaluate Refaster YAML rules targeting `language:
+    csharp`, extract C# `using`/`namespace` architecture edges in `riffty_pipeline`,
+    and detect `*.csproj`/`*.sln`/`global.json` runtimes in `riffty_verify`.'
+  timeline_order: 8
+  bounded_context: CSupportFeatLangCsharp
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-008
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_CS_002
+  description: 'REQ-CS-002: ** The engine MUST evaluate Refaster YAML rules targeting
+    `language: csharp`, extract C# `using`/`namespace` architecture edges in `riffty_pipeline`,
+    and detect `*.csproj`/`*.sln`/`global.json` runtimes in `riffty_verify`.'
+  timeline_order: 8
+  bounded_context: CSupportFeatLangCsharp
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-009
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-CS-003_Verified
+  description: '** The C# Tier 2 semantic sidecar (`plugins/riffty-csharp-runner`)
+    MUST use Roslyn (`Microsoft.CodeAnalysis.CSharp`, MIT) and permissive analyzers
+    to perform semantic compilation analysis and emit structured diagnostics/fixes
+    integrated via `riffty_adapter_csharp_semantic`.'
+  timeline_order: 9
+  bounded_context: CSupportFeatLangCsharp
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-009
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_CS_003
+  description: 'REQ-CS-003: ** The C# Tier 2 semantic sidecar (`plugins/riffty-csharp-runner`)
+    MUST use Roslyn (`Microsoft.CodeAnalysis.CSharp`, MIT) and permissive analyzers
+    to perform semantic compilation analysis and emit structured diagnostics/fixes
+    integrated via `riffty_adapter_csharp_semantic`.'
+  timeline_order: 9
+  bounded_context: CSupportFeatLangCsharp
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: EVT-010
+  type: DOMAIN_EVENT
+  color: orange
+  author: Senior Developer
+  label: REQ-MIR-001_Verified
+  description: '** After Go and C# integration passes workspace tests and L1/L2 reviews,
+    changes MUST mirror cleanly to `sealdag-sh/sealdag` via `rebrand_to_sealdag.py
+    --apply --verify` with zero legacy brand residue and passing `cargo test`.'
+  timeline_order: 10
+  bounded_context: MirroringGovernance
+  source_spans:
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+- id: CMD-010
+  type: COMMAND
+  color: blue
+  author: Product Owner
+  label: Enforce_REQ_MIR_001
+  description: 'REQ-MIR-001: ** After Go and C# integration passes workspace tests
+    and L1/L2 reviews, changes MUST mirror cleanly to `sealdag-sh/sealdag` via `rebrand_to_sealdag.py
+    --apply --verify` with zero legacy brand residue and passing `cargo test`.'
+  timeline_order: 10
+  bounded_context: MirroringGovernance
+  source_spans:
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+edges:
+- from: HOT-001
+  to: EVT-001
+  type: CONSTRAINS
+rules:
+- id: R-001
+  statement: 'Enforce_REQ_PLT_001: REQ-PLT-001: ** All runtime dependencies for Go
+    and C# adapters MUST strictly comply with the 3-Tier Fail-Closed License Policy
+    (`MIT`, `Apache-2.0`, `BSD-2/3`, `ISC`); copyleft and source-available tools (`golangci-lint`
+    GPL-3.0, `SecurityCodeScan` LGPL-3.0, `SonarAnalyzer.CSharp` SSAL) MUST NEVER
+    be embedded or linked.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-001
+- id: R-002
+  statement: 'Hotspot_REQ_PLT_001: REQ-PLT-001: ** All runtime dependencies for Go
+    and C# adapters MUST strictly comply with the 3-Tier Fail-Closed License Policy
+    (`MIT`, `Apache-2.0`, `BSD-2/3`, `ISC`); copyleft and source-available tools (`golangci-lint`
+    GPL-3.0, `SecurityCodeScan` LGPL-3.0, `SonarAnalyzer.CSharp` SSAL) MUST NEVER
+    be embedded or linked.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - HOT-001
+  - EVT-001
+- id: R-003
+  statement: 'Enforce_REQ_PLT_002: REQ-PLT-002: ** All Tier 1 and Tier 2 diagnostics
+    and autofix patches MUST be 100% deterministic across repeated runs on identical
+    source inputs.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-002
+- id: R-004
+  statement: 'Enforce_REQ_PLT_003: REQ-PLT-003: ** When Tier 2 runtime or project
+    restore state is unavailable, analysis MUST degrade gracefully to Tier 1 with
+    explicit `AnalysisProvenance.degraded_reason` and `remediation_hint`.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-003
+- id: R-005
+  statement: 'Enforce_REQ_GO_001: REQ-GO-001: ** The engine MUST recognize `Language::Go`
+    (`.go`) in `riffty_core`, `riffty_pipeline`, and `riffty_cli`, powered by `tree-sitter-go`
+    (MIT) in `riffty_adapter_go_fast` with at least 12 built-in security, reliability,
+    and performance rules (`GO-001`..`GO-012`) executing in under 50 ms on unit fixtures.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-004
+- id: R-006
+  statement: 'Enforce_REQ_GO_002: REQ-GO-002: ** The engine MUST evaluate Refaster
+    YAML rules targeting `language: go`, extract Go package/import architecture edges
+    in `riffty_pipeline`, and detect `go.mod`/`go.work` runtimes in `riffty_verify`.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-005
+- id: R-007
+  statement: 'Enforce_REQ_GO_003: REQ-GO-003: ** The Go Tier 2 semantic sidecar (`plugins/riffty-go-runner`)
+    MUST use `golang.org/x/tools/go/analysis` (BSD-3-Clause) and permissive analyzers
+    to perform type-checked semantic analysis and emit structured diagnostics/fixes
+    integrated via `riffty_adapter_go_semantic`.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-006
+- id: R-008
+  statement: 'Enforce_REQ_CS_001: REQ-CS-001: ** The engine MUST recognize `Language::CSharp`
+    (`.cs`) in `riffty_core`, `riffty_pipeline`, and `riffty_cli`, powered by `tree-sitter-c-sharp`
+    (MIT) in `riffty_adapter_csharp_fast` with at least 12 built-in security, reliability,
+    and performance rules (`CS-001`..`CS-012`) executing in under 50 ms on unit fixtures.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-007
+- id: R-009
+  statement: 'Enforce_REQ_CS_002: REQ-CS-002: ** The engine MUST evaluate Refaster
+    YAML rules targeting `language: csharp`, extract C# `using`/`namespace` architecture
+    edges in `riffty_pipeline`, and detect `*.csproj`/`*.sln`/`global.json` runtimes
+    in `riffty_verify`.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-008
+- id: R-010
+  statement: 'Enforce_REQ_CS_003: REQ-CS-003: ** The C# Tier 2 semantic sidecar (`plugins/riffty-csharp-runner`)
+    MUST use Roslyn (`Microsoft.CodeAnalysis.CSharp`, MIT) and permissive analyzers
+    to perform semantic compilation analysis and emit structured diagnostics/fixes
+    integrated via `riffty_adapter_csharp_semantic`.'
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-009
+- id: R-011
+  statement: 'Enforce_REQ_MIR_001: REQ-MIR-001: ** After Go and C# integration passes
+    workspace tests and L1/L2 reviews, changes MUST mirror cleanly to `sealdag-sh/sealdag`
+    via `rebrand_to_sealdag.py --apply --verify` with zero legacy brand residue and
+    passing `cargo test`.'
+  source_spans:
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
+  stickies:
+  - CMD-010
+use_cases:
+- id: UC-001
+  name: SPEC_GO_CSHARP_SUPPORT
+  rules:
+  - R-001
+  - R-002
+  - R-003
+  - R-004
+  - R-005
+  - R-006
+  - R-007
+  - R-008
+  - R-009
+  - R-010
+  - R-011
+  source_spans:
+  - SPAN-001
+  - SPAN-003
+  - SPAN-006
+  - SPAN-007
+  - SPAN-008
+  - SPAN-010
+  - SPAN-011
+  - SPAN-012
+  - SPAN-014
+  - SPAN-015
+  - SPAN-016
+  - SPAN-018
